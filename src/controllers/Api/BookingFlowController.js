@@ -277,8 +277,9 @@ const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUs
 module.exports = {
   price, META,
   meta(req, res) {
-    const rows = META[req.params.key];
+    let rows = META[req.params.key];
     if (!rows) throw new ApiError(404, 'Unknown lookup.');
+    if (req.query.country) rows = rows.filter((r) => !r.country || String(r.country).toUpperCase() === String(req.query.country).toUpperCase());
     const s = norm(req.query.search); ok(res, (s ? rows.filter((r) => norm(r.name).includes(s) || norm(r.id).includes(s)) : rows).map((r) => ({ ...r, code: r.id, label: r.name, description: r.description || null, ...(req.params.key === 'compliance-documents' ? { required: ['un_classification', 'msds'].includes(r.id) } : {}) })));
   },
 

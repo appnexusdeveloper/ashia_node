@@ -45,9 +45,11 @@ function validateBooking(b) {
     if (load === 'FCL') { if (!F.CONTAINERS.includes(str(b.container_size))) errs.container_size = [`container_size must be one of: ${F.CONTAINERS.join(', ')}.`]; d.container_size = str(b.container_size); }
     if (!(Number(b.volume_cbm) > 0)) errs.volume_cbm = ['Cargo volume (CBM) must be a positive number.'];
     need('port_of_loading'); need('port_of_discharge'); Object.assign(d, { load_type: load, volume_cbm: Number(b.volume_cbm), port_of_loading: str(b.port_of_loading), port_of_discharge: str(b.port_of_discharge) });
-  } else if (mode === 'air') { need('origin_airport'); need('destination_airport'); Object.assign(d, { origin_airport: str(b.origin_airport).toUpperCase(), destination_airport: str(b.destination_airport).toUpperCase() }); }
+  } else if (mode === 'air') { need('origin_airport'); need('destination_airport'); if (str(b.origin_airport) && str(b.origin_airport).toUpperCase() === str(b.destination_airport).toUpperCase()) errs.destination_airport = ['Destination airport must differ from origin airport.']; Object.assign(d, { origin_airport: str(b.origin_airport).toUpperCase(), destination_airport: str(b.destination_airport).toUpperCase() }); }
   if (trade !== 'none') {
     need('supplier_name', 'Supplier / consignee name is required.'); need('origin_country'); need('destination_country');
+    const norm = (v) => { const x = str(v).toLowerCase(); const c = require('../../support/MobileReference').COUNTRIES.find((y) => y.code.toLowerCase() === x || y.name.toLowerCase() === x); return c ? c.code : x; };
+    if (str(b.origin_country) && norm(b.origin_country) === norm(b.destination_country)) errs.destination_country = ['Destination country must differ from origin country for an international booking.'];
     if (str(b.hs_code) && !/^\d{4}(\.?\d{2}){0,3}$/.test(str(b.hs_code))) errs.hs_code = ['The HS code must be 4 to 10 digits.'];
     Object.assign(d, { supplier_name: str(b.supplier_name), origin_country: str(b.origin_country), destination_country: str(b.destination_country), hs_code: str(b.hs_code) || null });
   }
@@ -56,7 +58,7 @@ function validateBooking(b) {
     for (const [ak, ck, label] of [['origin_airport', 'origin_country', 'origin'], ['destination_airport', 'destination_country', 'destination']]) {
       if (!str(b[ak]) || errs[ak]) continue; const ap = F.airportByCode(b[ak]);
       if (!ap || ap.status !== 'Active') errs[ak] = [`${str(b[ak]).toUpperCase()} is not a valid, active airport code.`];
-      else if (str(b[ck]) && !errs[ck]) { const c = cc(b[ck]); if (!c) errs[ck] = [`${ck} is not a recognised country.`]; else if (c !== ap.country) errs[ak] = [`${ap.code} (${ap.name}) is not in the ${label} country ${c}.`]; }
+      else if (str(b[ck]) && !errs[ck]) { const c = cc(b[ck]); if (c && c !== ap.country) errs[ak] = [`${ap.code} (${ap.name}) is not in the ${label} country ${c}.`]; }
     }
   }
   for (const k of ['dimensions', 'special_handling', 'delivery_requirements', 'cargo_type', 'delivery_time_window']) if (str(b[k])) d[k] = str(b[k]).slice(0, 255);
@@ -78,7 +80,13 @@ async function bookingView(b) {
   const need = d.category ? F.requiredDocs({ scope: b.scope, mode: b.mode, trade_type: b.trade_type, category: d.category }) : [];
   const have = new Set(docs.map((x) => x.doc_type));
   const quotes = await q('SELECT id, number, amount, currency, status, valid_until, lines, terms FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
+  const FS = require('../../services/FreightAdminSync');
+  const quote = await one('SELECT id, number, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
+  const cs = b.scope === 'international' ? FS.customerStatus(b, quote) : null;
   return {
+    customer_status: cs && cs.label, customer_status_key: cs && cs.key, customer_status_text: cs && cs.text,
+    quotation_id: quote ? quote.id : null, quotation_number: quote ? quote.number : null, quotation_status: quote ? quote.status : null,
+    quoted_amount: quote && Number(quote.amount) > 0 ? Number(quote.amount) : null, payment_status: b.payment_status || 'Unpaid', approval_status: b.approval_status || 'Not Submitted',
     id: b.id, number: b.number, service: b.service, scope: b.scope, mode: b.mode, trade_type: b.trade_type, origin: b.origin, destination: b.destination, pickup_date: b.pickup_date,
     cargo_description: b.cargo_description, weight_kg: b.weight_kg, status: b.status, amount: Number(b.amount || 0), info_request: b.info_request, details: d, documents: docs,
     required_documents: F.docList(need).map((r) => ({ ...r, uploaded: have.has(r.id) })), missing_documents: need.filter((r) => !have.has(r)),
@@ -102,7 +110,17 @@ async function deliveryView(s) {
 
 module.exports = {
   config: (req, res) => ok(res, { modes: F.MODES, categories: Object.entries(F.CATEGORIES).map(([id, v]) => ({ id, label: v.label, required_documents: F.docList(v.docs) })), documents: F.DOCS, containers: F.CONTAINERS, airports: F.AIRPORTS, seaports: F.SEAPORTS, required_fields: F.requiredFieldMatrix(), optional_fields: F.OPTIONAL_FIELDS }),
-  airports: (req, res) => ok(res, F.AIRPORTS),
+  airports: (req, res) => { const c = str(req.query.country).toUpperCase(); const s = str(req.query.search || req.query.q).toLowerCase(); ok(res, F.AIRPORTS.filter((a) => (!c || a.country === c) && (!s || `${a.code} ${a.name} ${a.city || ''}`.toLowerCase().includes(s)))); },
+  /** All airports grouped by country: [{ country_code, country, count, airports: [{code,name,city}] }]; ?country=FR or ?search= narrows it. */
+  airportsByCountry: (req, res) => {
+    const R = require('../../support/MobileReference'); const nm = Object.fromEntries(R.COUNTRIES.map((x) => [x.code, x.name]));
+    const c = str(req.query.country).toUpperCase(); const s = str(req.query.search || req.query.q).toLowerCase(); const g = new Map();
+    for (const a of F.AIRPORTS) {
+      if (c && a.country !== c) continue; if (s && !`${a.code} ${a.name} ${a.city || ''}`.toLowerCase().includes(s)) continue;
+      if (!g.has(a.country)) g.set(a.country, []); g.get(a.country).push({ code: a.code, name: a.name, city: a.city || null });
+    }
+    ok(res, [...g].map(([code, list]) => ({ country_code: code, country: nm[code] || code, count: list.length, airports: list.sort((x, y) => x.code.localeCompare(y.code)) })).sort((x, y) => x.country.localeCompare(y.country)));
+  },
   seaports: (req, res) => ok(res, F.SEAPORTS),
   cargoCategories: (req, res) => ok(res, Object.entries(F.CATEGORIES).map(([id, v]) => ({ id, label: v.label, required_documents: F.docList(v.docs) }))),
 
@@ -113,11 +131,13 @@ module.exports = {
     if (dup) throw new ApiError(409, `Duplicate submission: booking ${dup.number} was just created.`, {}, 'CONFLICT');
     const [{ n }] = await q('SELECT COUNT(*) n FROM bookings'); const number = `BKG-${String(92000 + Number(n) + 1)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`; const t = new Date();
     await sequelize.transaction(async (transaction) => {
-      await sequelize.query("INSERT INTO bookings (number, customer_id, service, origin, destination, pickup_date, amount, status, cargo_description, weight_kg, pickup_address, delivery_address, scope, mode, trade_type, details, request_key, created_at, updated_at) VALUES (:n,:c,:sv,:o,:d,:p,0,'Pending',:cd,:w,:pa,:da,:sc,:m,:tt,:dt,:k,:t,:t)",
-        { transaction, replacements: { n: number, c: c.id, sv: serviceLabel(v), o: str(req.body.origin).slice(0, 80), d: str(req.body.destination).slice(0, 80), p: v.pick, cd: str(req.body.cargo_description).slice(0, 255), w: v.wt, pa: str(req.body.pickup_address) || null, da: str(req.body.delivery_address) || null, sc: v.scope, m: v.mode, tt: v.trade, dt: JSON.stringify(v.d), k: key, t } });
+      await sequelize.query("INSERT INTO bookings (number, customer_id, service, origin, destination, pickup_date, amount, status, cargo_description, weight_kg, pickup_address, delivery_address, scope, mode, trade_type, transport_mode, details, request_key, created_at, updated_at) VALUES (:n,:c,:sv,:o,:d,:p,0,'Pending',:cd,:w,:pa,:da,:sc,:m,:tt,:tm,:dt,:k,:t,:t)",
+        { transaction, replacements: { n: number, c: c.id, sv: serviceLabel(v), o: str(req.body.origin).slice(0, 80), d: str(req.body.destination).slice(0, 80), p: v.pick, cd: str(req.body.cargo_description).slice(0, 255), w: v.wt, pa: str(req.body.pickup_address) || null, da: str(req.body.delivery_address) || null, sc: v.scope, m: v.mode, tt: v.trade, tm: v.mode === 'air' ? 'Air' : 'Sea', dt: JSON.stringify(v.d), k: key, t } });
       await sequelize.query("INSERT INTO notifications (customer_id, type, title, body, data, created_at, updated_at) VALUES (:c,'booking','Booking submitted',:b,:d,:t,:t)", { transaction, replacements: { c: c.id, b: `Booking ${number} is pending review.`, d: JSON.stringify({ booking: number }), t } });
     });
-    ok(res, await bookingView(await one('SELECT * FROM bookings WHERE number=:n', { n: number })), 'Booking submitted for review.', 201);
+    const created = await one('SELECT * FROM bookings WHERE number=:n', { n: number });
+    await require('../../services/FreightAdminSync').ensureRecords(created.id);   // admin detail records + linked quote ("Quote under review")
+    ok(res, await bookingView(created), 'Booking submitted for review.', 201);
   }),
   getBooking: wrap(async (req, res, c) => ok(res, await bookingView(await mine(req, c)))),
   updateBooking: wrap(async (req, res, c) => {

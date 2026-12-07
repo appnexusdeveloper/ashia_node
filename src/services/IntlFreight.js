@@ -250,7 +250,12 @@ S.ensureReference = async () => {
   const META = require('../support/MobileReference').META || {};
   const cid = async (iso) => { const c = await one('SELECT id FROM countries WHERE iso2 = :c', { c: iso }); return c && c.id; };
   const [{ a }] = await q('SELECT COUNT(*) a FROM airports'); const [{ p }] = await q('SELECT COUNT(*) p FROM sea_ports');
-  if (!Number(a)) { let i = 0; for (const x of META.airports || []) { const c = await cid(x.country); if (!c) continue; await run('INSERT INTO airports (ref,name,iata_code,country_id,cargo_capable,status,created_at,updated_at) VALUES (:r,:n,:i,:c,1,:st,:t,:t)', { st: 'Operational', r: 'APT-' + String(++i).padStart(5, '0'), n: x.name, i: x.id, c, t }); } }
+  if (!Number(a)) {
+    // Bulk insert (thousands of worldwide airports): one country lookup, chunked multi-row inserts inside a single transaction.
+    const iso = new Map((await q('SELECT id, iso2 FROM countries')).map((c) => [c.iso2, c.id])); const seen = new Set(); const rows = []; let i = 0;
+    for (const x of META.airports || []) { const c = iso.get(x.country); if (!c || !x.id || seen.has(x.id)) continue; seen.add(x.id); rows.push({ ref: 'APT-' + String(++i).padStart(5, '0'), name: x.name, iata_code: x.id, country_id: c, cargo_capable: true, status: 'Operational', created_at: t, updated_at: t }); }
+    await sq.transaction(async (tx) => { for (let k = 0; k < rows.length; k += 500) await sq.getQueryInterface().bulkInsert('airports', rows.slice(k, k + 500), { transaction: tx }); });
+  }
   if (!Number(p)) { let i = 0; for (const x of META.ports || []) { const c = await cid(x.country); if (!c) continue; await run('INSERT INTO sea_ports (ref,name,port_code,country_id,port_type,status,created_at,updated_at) VALUES (:r,:n,:i,:c,:pt,:st,:t,:t)', { pt: 'Seaport', st: 'Operational', r: 'PORT-' + String(++i).padStart(5, '0'), n: x.name, i: x.id, c, t }); } }
 };
 

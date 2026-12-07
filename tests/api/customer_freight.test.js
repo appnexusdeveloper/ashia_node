@@ -195,3 +195,16 @@ test('Smart Warehouse link: Received at Warehouse opens a WMS receipt for the bo
   const again = await models.sequelize.query('SELECT id FROM wms_receipts WHERE po_ref=:p', { replacements: { p: imp.number }, type: 'SELECT' }); assert.equal(again.length, 1, 'one receipt per booking');
   await run('DELETE FROM wms_receipt_items WHERE receipt_id IN (SELECT id FROM wms_receipts WHERE po_ref=:p)', { p: imp.number }); await run('DELETE FROM wms_receipts WHERE po_ref=:p', { p: imp.number }); await run("DELETE FROM wms_products WHERE sku LIKE 'FRT-%'"); await run('DELETE FROM warehouses WHERE code=:c', { c: code });   // keep the shared test DB clean for the WMS suite
 });
+
+test('server-side freight validation: same country/airport, airport-country mismatch, airport lookup filter + country field', async () => {
+  const intl = { scope: 'international', mode: 'air', trade_type: 'export', category: 'general', origin: 'Douala', destination: 'Mumbai', origin_airport: 'DLA', destination_airport: 'BOM', pickup_date: day(4), weight_kg: 50, packages: 2, cargo_description: 'Cocoa samples', supplier_name: 'Mumbai Foods', origin_country: 'CM', destination_country: 'IN' };
+  const bad = async (patch, key) => { const r = await api('POST', '/customer/freight/bookings', { tok: A, body: { ...intl, ...patch } }); assert.equal(r.status, 422, JSON.stringify(r.body)); assert.ok(r.body.error.field_errors[key], `${key} expected in ${JSON.stringify(r.body.error.field_errors)}`); };
+  await bad({ destination_country: 'CM' }, 'destination_country');
+  await bad({ destination_airport: 'DLA' }, 'destination_airport');
+  await bad({ destination_airport: 'NDJ' }, 'destination_airport');
+  await bad({ supplier_name: '' }, 'supplier_name');
+  await bad({ origin_country: '' }, 'origin_country');
+  const r = await api('GET', '/airports?country=IN'); assert.equal(r.status, 200);
+  assert.ok(r.body.data.length > 0 && r.body.data.every((a) => a.country === 'IN'), 'only Indian airports');
+  assert.ok(r.body.data.some((a) => a.code === 'BOM'));
+});

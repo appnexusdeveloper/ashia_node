@@ -28,7 +28,12 @@ const AIRPORT_ROWS = [
   ['HKG', 'Hong Kong International', 'HK'], ['BOM', 'Mumbai Chhatrapati Shivaji', 'IN'], ['SIN', 'Singapore Changi', 'SG'],
   ['JFK', 'New York John F. Kennedy', 'US'], ['ATL', 'Atlanta Hartsfield-Jackson', 'US'], ['YYZ', 'Toronto Pearson', 'CA'], ['GRU', 'São Paulo Guarulhos', 'BR'],
 ];
-const AIRPORTS = AIRPORT_ROWS.map(([code, name, country]) => ({ code, name, country, status: 'Active' }));
+// Worldwide IATA airports (OurAirports, public domain): [iata, name, ISO country, city]. The curated rows above are kept first and override same-code entries.
+const WORLD = require('./data/airports.json');
+const curated = new Set(AIRPORT_ROWS.map((x) => x[0]));
+const worldCity = new Map(WORLD.map((x) => [x[0], x[3]]));
+const AIRPORTS = [...AIRPORT_ROWS.map(([code, name, country]) => ({ code, name, country, city: worldCity.get(code) || null, status: 'Active' })),
+  ...WORLD.filter((x) => !curated.has(x[0])).map(([code, name, country, city]) => ({ code, name, country, city, status: 'Active' }))];
 const SEAPORTS = [['CMDLA', 'Douala'], ['CMKBI', 'Kribi'], ['GALBV', 'Libreville Owendo'], ['CNSHA', 'Shanghai'], ['AEJEA', 'Jebel Ali'], ['FRLEH', 'Le Havre'], ['BEANR', 'Antwerp']].map(([code, name]) => ({ code, name }));
 const CONTAINERS = ['20GP', '40GP', '40HC', '20RF', '40RF'];
 
@@ -48,5 +53,6 @@ function requiredFields({ scope, mode, trade_type }) {
 }
 const OPTIONAL_FIELDS = ['hs_code', 'dimensions', 'special_handling', 'delivery_requirements', 'cargo_type', 'delivery_time_window'];
 const requiredFieldMatrix = () => { const o = {}; for (const mode of ['air', 'sea']) for (const trade_type of ['import', 'export']) o[`international.${mode}.${trade_type}`] = requiredFields({ scope: 'international', mode, trade_type }); o['domestic.air.none'] = requiredFields({ scope: 'domestic', mode: 'air', trade_type: 'none' }); return o; };
-const airportByCode = (c) => AIRPORTS.find((a) => a.code === String(c || '').trim().toUpperCase());
+const AIRPORT_INDEX = new Map(AIRPORTS.map((a) => [a.code, a]));
+const airportByCode = (c) => AIRPORT_INDEX.get(String(c || '').trim().toUpperCase());
 module.exports = { airportByCode, requiredFields, requiredFieldMatrix, OPTIONAL_FIELDS, DOCS, CATEGORIES, MODES, AIRPORTS, SEAPORTS, CONTAINERS, requiredDocs, docList: (ids) => ids.map((id) => ({ id, label: DOCS[id] })) };

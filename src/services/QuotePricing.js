@@ -54,6 +54,7 @@ async function price(id, body, user) {
   lines.line_items = [{ code: 'base', label: 'Base freight', amount: base }, { code: 'fuel', label: 'Fuel surcharge', amount: fuel }, { code: 'handling', label: 'Handling', amount: handling }, { code: 'tax', label: `VAT (${rate}%)`, amount: tax }];
   await sequelize.query("UPDATE quotations SET amount=:a, currency=:c, valid_until=:v, status='Approved', lines=:l, decided_by=:u, updated_at=:t WHERE id=:i", { replacements: { a: total, c: cur, v: valid, l: JSON.stringify(lines), u: (user && user.id) || null, t, i: r.id } });
   await sequelize.query('INSERT INTO quote_events (quotation_id, kind, amount, note, created_at, updated_at) VALUES (:q,:k,:a,:n,:t,:t)', { replacements: { q: r.id, k: 'quote', a: total, n: str(body.note).slice(0, 255) || 'Priced by operations.', t } });
+  await require('./FreightAdminSync').applyQuotePrice({ ...r, amount: total, currency: cur, lines: JSON.stringify(lines) });
   try { await require('./Notifier').notify(r.customer_id, 'quote', 'Quote ready', `Quote ${r.number} is ready: ${total} ${cur}, valid until ${valid}.`, { quote_id: r.id, booking_id: r.booking_id || null }); } catch (e) { /* notification is best effort */ }
   return { id: r.id, number: r.number, status: 'Approved', customer_status: 'Quoted', amount: total, currency: cur, valid_until: `${valid}T23:59:59+01:00`, valid_until_date: valid, line_items: lines.line_items };
 }
@@ -71,6 +72,7 @@ async function respondOffer(id, body, user) {
   }
   await sequelize.query("UPDATE quotations SET amount=:a, valid_until=:v, status='Approved', lines=:l, decided_by=:u, updated_at=:t WHERE id=:i", { replacements: { a: amount, v: valid, l: JSON.stringify(lines), u: (user && user.id) || null, t, i: id } });
   await sequelize.query('INSERT INTO quote_events (quotation_id, kind, amount, note, created_at, updated_at) VALUES (:q,:k,:a,:n,:t,:t)', { replacements: { q: id, k: 'quote', a: amount, n: note || (action === 'accept' ? 'Your offer was accepted.' : 'Your offer was declined; the quoted price stands.'), t } });
+  await require('./FreightAdminSync').applyQuotePrice({ ...r, amount, lines: JSON.stringify(lines) });
   try { await require('./Notifier').notify(r.customer_id, 'quote', action === 'accept' ? 'Offer accepted' : 'Offer declined', action === 'accept' ? `Your offer on quote ${r.number} was accepted: ${amount} ${r.currency || 'XAF'}.` : `Your offer on quote ${r.number} was declined; the quoted price of ${amount} ${r.currency || 'XAF'} stands.`, { quote_id: id, booking_id: r.booking_id || null }); } catch (e) { /* best effort */ }
   return { id, number: r.number, status: 'Approved', customer_status: 'Quoted', amount, currency: r.currency || 'XAF', valid_until: `${valid}T23:59:59+01:00`, valid_until_date: valid, action };
 }

@@ -182,6 +182,7 @@ module.exports = { validAt,
         require('../../services/Notifier').notify(c.id, 'booking', 'Quote accepted', `Quote ${r.number} was accepted. Booking ${bk.number} is approved; pay the invoice to confirm it.`, { booking_id: bk.id, quote_id: r.id }).catch(() => {});
       }
     }
+    if (r.booking_id) await require('../../services/FreightAdminSync').raiseInvoiceIfReady(r.booking_id);   // international air/sea: invoice once the booking is also approved
     ok(res, quoteView({ ...r, status: 'Accepted' }), 'Quote accepted.');
   }),
 

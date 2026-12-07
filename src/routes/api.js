@@ -73,6 +73,8 @@ v1.patch('/mobile/device/preferences', wrap(D.save));
 // Customer freight application (air/sea/import/export bookings, customs, delivery) - registered before the generic /customer/bookings/:id patterns.
 v1.get('/freight/config', wrap(FR.config));
 v1.get('/seaports', wrap(FR.seaports));
+v1.get('/airports/by-country', wrap(FR.airportsByCountry));
+v1.get('/freight/airports', wrap(FR.airports));
 v1.get('/cargo-categories', wrap(FR.cargoCategories));
 v1.get('/customer/portal-dashboard', authApi, wrap(FR.portalDashboard));
 v1.get('/customer/freight/bookings', authApi, wrap(FR.listBookings));

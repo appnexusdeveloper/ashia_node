@@ -29,7 +29,10 @@ async function findByLogin(login) {
   if (!l) return null;
   if (l.includes('@')) return models.User.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), l.toLowerCase()) });
   const d = normPhone(l).replace(/^\+/, '');
-  return models.User.findOne({ where: { phone: { [require('sequelize').Op.in]: [d, '+' + d] } } });
+  const c = new Set([d]);
+  for (let k = 1; k <= 3; k++) if (d.length - k >= 8 && d.slice(0, k) === d.slice(k, 2 * k)) c.add(d.slice(k));   // app sent the country code twice (e.g. +91 + 91XXXXXXXXXX)
+  const list = [...c]; list.push(...list.map((x) => '+' + x));
+  return models.User.findOne({ where: { phone: { [require('sequelize').Op.in]: list } } });
 }
 
 async function issueTokens(user, req) {

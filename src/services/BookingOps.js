@@ -31,6 +31,9 @@ const UPLOAD_ROOT = path.resolve(__dirname, '..', '..', 'storage', 'app', 'priva
 const S = { ...C };
 S.STATUS_SQL = "CASE WHEN b.status = 'Pending' THEN 'Submitted' ELSE b.status END";
 const SERVICE_TYPES = ['Warehousing', 'Parcel Express', 'Project & Heavy Lift', 'Specialised & Hazardous', 'Bulk Cargo'];   // customer-app services: shown under their own name, not as Domestic Freight
+S.MODE_SQL = "COALESCE(b.transport_mode, CASE b.mode WHEN 'air' THEN 'Air' WHEN 'sea' THEN 'Sea' END, 'Road')";
+// Wording shared with the customer app: international air/sea bookings read 'Air Freight' / 'Sea Freight'.
+S.LABEL_SQL = "CASE WHEN b.scope = 'international' AND b.mode = 'air' THEN 'Air Freight' WHEN b.scope = 'international' AND b.mode = 'sea' THEN 'Sea Freight' ELSE b.service END";
 S.TYPE_SQL = `CASE WHEN b.service IN (${SERVICE_TYPES.map((x) => `'${x}'`).join(', ')}) THEN REPLACE(b.service, 'Parcel Express', 'Parcel & Express') ELSE COALESCE(b.booking_type, CASE WHEN b.service = 'International' OR b.scope = 'international' THEN 'International Freight' ELSE 'Domestic Freight' END) END`;
 // Keep both COALESCE operands the same type on PostgreSQL (booking_date is DATE,
 // while the created_at fallback is sliced text). The ISO text still sorts and
@@ -223,6 +226,10 @@ async function requiredDocs(b, cargo, tr, addr, t) {
       for (const r of rules) { const lb = label(r.doc_type); if (r.action === 'require') add(lb); else { const i = req.findIndex((x) => x.doc_type === lb); if (i >= 0) req.splice(i, 1); } }
     }
   }
+  if (type === 'International Freight' && b.scope === 'international' && ['air', 'sea'].includes(b.mode)) {   // same list the customer app shows
+    const FC = require('../support/FreightConfig'); const d = js(b.details) || {};
+    if (FC.MODES[b.mode]) for (const id of FC.requiredDocs({ scope: b.scope, mode: b.mode, trade_type: b.trade_type, category: d.category })) add(FC.DOCS[id] || id);
+  }
   if ((type === 'Special Cargo' || type === 'Heavy Transport') && cargo) {
     for (const d of C.SPECIAL_DOCS[cargo.special_category] || []) add(d, true);
     if (cargo.permit_required) add('Route Permit', true);
@@ -231,9 +238,14 @@ async function requiredDocs(b, cargo, tr, addr, t) {
   return req;
 }
 async function assess(id, t) {
+  await require('./FreightAdminSync').ensureRecords(id, t);   // international air/sea bookings made in the customer app: build the admin detail records + quote once
   const b = await mustBook(id, t); const cargo = await one('SELECT * FROM booking_cargo_details WHERE booking_id = :id', { id }, t); const tr = await one('SELECT * FROM booking_transport_requirements WHERE booking_id = :id', { id }, t);
   const addr = {}; for (const a of await rows('SELECT * FROM booking_addresses WHERE booking_id = :id', { id }, t)) addr[a.type] = a;
-  const docs = await rows('SELECT doc_type, status FROM booking_documents WHERE booking_id = :id', { id }, t); const kind = kindOf(b.service); const ex = js(cargo && cargo.extra) || {}; const req = kind === 'freight' ? await requiredDocs(b, cargo, tr, addr, t) : [];
+  const docs = await rows('SELECT doc_type, status FROM booking_documents WHERE booking_id = :id', { id }, t); const kind = kindOf(b.service);
+  if (b.scope === 'international') {   // documents the customer uploaded on the freight booking count towards the admin checklist
+    const FD = require('../support/FreightConfig').DOCS;
+    for (const d of await rows("SELECT doc_type, status FROM freight_documents WHERE owner_type = 'booking' AND owner_id = :id AND deleted_at IS NULL", { id }, t)) docs.push({ doc_type: FD[d.doc_type] || d.doc_type, status: /^(approved|verified|accepted)$/i.test(d.status) ? 'Verified' : d.status });
+  } const ex = js(cargo && cargo.extra) || {}; const req = kind === 'freight' ? await requiredDocs(b, cargo, tr, addr, t) : [];
   const missing = [];
   const cu = await one('SELECT status, kyc_status FROM customers WHERE id = :id', { id: b.customer_id }, t); if (!cu || cu.status !== 'Active') missing.push('Customer account is not active.');
   if (kind === 'warehousing') {
@@ -253,8 +265,14 @@ async function assess(id, t) {
     if (!d.address) missing.push('Delivery address is missing.'); if (!d.city && !b.destination) missing.push('Delivery city is missing.');
     if (!b.pickup_date) missing.push('Pickup date is missing.');
   } else {
-    for (const [k, l] of [['Pickup', 'Pickup'], ['Delivery', 'Delivery']]) { const a = addr[k]; if (!a || !a.address || !a.city || !a.name || !a.phone) missing.push(`${l} contact, city and address are incomplete.`); }
-    if (!cargo || !cargo.description || !(num(cargo.weight) > 0)) missing.push('Cargo description and weight are required.');
+    const FA = require('./FreightAdminSync');
+    if (FA.isFreight(b)) {   // air/sea freight is airport/port based: the form collects origin/destination (+ airports), not pickup/delivery contacts or street addresses
+      if (!str(b.origin) || !str(b.destination)) missing.push('Origin and destination are required.');
+      const fd = js(b.details) || {};
+      if (b.mode === 'air' && (!fd.origin_airport || !fd.destination_airport)) missing.push('Origin and destination airports are required.');
+      if (b.mode === 'sea' && (!fd.port_of_loading || !fd.port_of_discharge)) missing.push('Port of loading and discharge are required.');
+    } else for (const [k, l] of [['Pickup', 'Pickup'], ['Delivery', 'Delivery']]) { const a = addr[k]; if (!a || !a.address || !a.city || !a.name || !a.phone) missing.push(`${l} contact, city and address are incomplete.`); }
+    if (!(cargo && cargo.description || b.cargo_description) || !(num(cargo && cargo.weight) > 0 || num(b.weight_kg) > 0)) missing.push('Cargo description and weight are required.');   // freight bookings keep these on the booking itself
     if (!b.pickup_date) missing.push('Preferred pickup date is missing.');
   }
   if (b.service === 'Specialised & Hazardous') { const f = ex.service_details || {}; if (/hazard|dangerous|explosive|flammable|toxic/i.test(String(f.nature || ''))) { const have = Array.isArray(f.compliance_documents) ? f.compliance_documents : []; for (const k of ['un_classification', 'msds']) if (!have.includes(k)) missing.push(`Hazardous cargo: ${k === 'msds' ? 'MSDS' : 'UN classification'} is missing.`); } }
@@ -283,7 +301,7 @@ S.stats = async () => {
 const SORT = { number: 'b.number', booking_date: S.DATE_SQL, customer: 'c.name', amount: 'b.amount', status: S.STATUS_SQL, weight: 'b.weight_kg', origin: 'b.origin', destination: 'b.destination', created_at: 'b.created_at', booking_type: S.TYPE_SQL };
 const BASE = 'FROM bookings b LEFT JOIN customers c ON c.id = b.customer_id LEFT JOIN users u ON u.id = b.created_by';
 const COLS = `b.id, b.number, b.booking_reference, b.customer_id, c.code customer_code, c.name customer_name, COALESCE(b.customer_type, 'Individual') customer_type, ${S.DATE_SQL} booking_date, ${S.TYPE_SQL} booking_type,
-  b.cargo_category, b.origin pickup_location, b.destination, CASE WHEN b.service IN ('Project & Heavy Lift', 'Specialised & Hazardous', 'Bulk Cargo') THEN NULL ELSE b.weight_kg END total_weight, COALESCE(b.transport_mode, 'Road') transport_mode, b.amount quoted_amount, b.currency, b.payment_status, ${S.STATUS_SQL} status, b.approval_status, b.priority,
+  b.cargo_category, b.origin pickup_location, b.destination, CASE WHEN b.service IN ('Project & Heavy Lift', 'Specialised & Hazardous', 'Bulk Cargo') THEN NULL ELSE b.weight_kg END total_weight, ${S.MODE_SQL} transport_mode, ${S.LABEL_SQL} service_label, b.amount quoted_amount, b.currency, b.payment_status, ${S.STATUS_SQL} status, b.approval_status, b.priority,
   b.pickup_date, b.expected_delivery_date, COALESCE(u.name, CASE WHEN b.source = 'customer_app' OR b.created_by IS NULL THEN 'Customer / System' END) created_by_name, b.created_at`;
 S.list = async (qs = {}) => {
   const w = ['b.deleted_at IS NULL']; const r = {};
@@ -312,10 +330,12 @@ async function paymentSnapshot(t, b) {
   return { invoices: inv, payments: pay, invoiced: r2(amount), paid: r2(paid), status };
 }
 S.get = async (id, c) => {
-  const b = await one(`SELECT b.*, ${S.TYPE_SQL} booking_type_v, ${S.DATE_SQL} booking_date_v, c.code customer_code, c.name customer_name, c.phone customer_phone, c.city customer_city, c.kyc_status customer_kyc, u.name created_by_name ${BASE} WHERE b.id = :id AND b.deleted_at IS NULL`, { id });
+  const b = await one(`SELECT b.*, ${S.TYPE_SQL} booking_type_v, ${S.DATE_SQL} booking_date_v, ${S.MODE_SQL} transport_mode_v, ${S.LABEL_SQL} service_label, c.code customer_code, c.name customer_name, c.phone customer_phone, c.city customer_city, c.kyc_status customer_kyc, u.name created_by_name ${BASE} WHERE b.id = :id AND b.deleted_at IS NULL`, { id });
   if (!b) throw err(404, 'Booking not found.');
-  b.status = normStatus(b.status); b.booking_type = b.booking_type_v; b.booking_date = b.booking_date_v; delete b.booking_type_v; delete b.booking_date_v;
+  b.status = normStatus(b.status); b.booking_type = b.booking_type_v; b.booking_date = b.booking_date_v; b.transport_mode = b.transport_mode_v; b.booking_type_label = b.service_label && require('./FreightAdminSync').isFreight(b) ? b.service_label : b.booking_type; if (!b.service_type && require('./FreightAdminSync').isFreight(b)) b.service_type = b.service_label; delete b.transport_mode_v; delete b.booking_type_v; delete b.booking_date_v;
   const a = await assess(id); const ps = await paymentSnapshot(null, b);
+  const lq = await one('SELECT id, number, status, amount FROM quotations WHERE booking_id = :id AND deleted_at IS NULL ORDER BY id DESC', { id });
+  if (lq) { b.quotation_id = b.quotation_id || lq.id; b.quotation_number = lq.number; b.quotation_status = lq.status; b.quoted_amount = lq.amount; }
   if (ps.status !== b.payment_status) { await run('UPDATE bookings SET payment_status = :s WHERE id = :id', { s: ps.status, id }); b.payment_status = ps.status; }
   const addr = a.addr;
   for (const key of ['Pickup', 'Delivery']) if (addr[key] && addr[key].warehouse_id) {
@@ -501,6 +521,7 @@ S.approve = async (id, b, c) => {
   });
   const approved = await models.Booking.findByPk(id);
   if (approved) await require('../utils/serviceKit').dispatchEvent('BookingApproved', approved);
+  await require('./FreightAdminSync').raiseInvoiceIfReady(id);   // international freight: invoice once the customer has also accepted the quote
   return { id, status: 'Approved' };
 };
 S.reject = async (id, b, c) => {
