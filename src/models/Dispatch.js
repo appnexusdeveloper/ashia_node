@@ -19,5 +19,6 @@ module.exports = (sequelize) => {
     dispatched_at: { type: D.DATE },
     completed_at: { type: D.DATE },
   }, { sequelize, modelName: 'Dispatch', tableName: 'dispatches' });
+  require('./Concerns/AttributesBranch')(Dispatch);
   return Dispatch;
 };

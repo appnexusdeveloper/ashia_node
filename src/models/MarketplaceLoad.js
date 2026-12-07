@@ -15,5 +15,6 @@ module.exports = (sequelize) => {
     insurance_premium: { type: D.DECIMAL(14, 2) }, other_deductions: { type: D.DECIMAL(14, 2) },
     booking_id: { type: D.BIGINT }, shipment_id: { type: D.BIGINT }, awarded_bid_id: { type: D.INTEGER },
   }, { sequelize, modelName: 'MarketplaceLoad', tableName: 'marketplace_loads' });
+  require('./Concerns/AttributesBranch')(MarketplaceLoad);
   return MarketplaceLoad;
 };

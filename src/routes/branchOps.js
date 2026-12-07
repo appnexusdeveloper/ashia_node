@@ -18,7 +18,13 @@ const wrap = (fn, status = 200) => async (req, res) => {
 };
 const body = (req) => req.body || {};
 const sendCsv = (res, name, text) => { res.setHeader('Content-Type', 'text/csv; charset=utf-8'); res.setHeader('Content-Disposition', `attachment; filename="${name}"`); res.send(text); };
-const sendPdf = (res, name, title, rows) => { res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', `attachment; filename="${name}"`); res.send(require('../support/SimplePdf').render(title, rows.map((x) => x.join('   |   ').slice(0, 110)))); };
+const sendXlsx = (res, name, title, rows) => { res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'); res.setHeader('Content-Disposition', `attachment; filename="${name}"`); res.send(require('../support/Xlsx').build(rows, title)); };
+const sendPdf = (res, name, title, rows) => {
+  const PDF = require('pdfkit'); const doc = new PDF({ size: 'A4', layout: 'landscape', margin: 36 }); res.setHeader('Content-Type', 'application/pdf'); res.setHeader('Content-Disposition', `attachment; filename="${name}"`); doc.pipe(res);
+  doc.fontSize(16).fillColor('#123B78').text('ASHIA Logistics - ' + title); doc.fontSize(9).fillColor('#555').text('Generated ' + new Date().toISOString().slice(0, 16).replace('T', ' ')); doc.moveDown(0.6);
+  const cols = rows[0] ? rows[0].length : 1; const w = (doc.page.width - 72) / cols; const line = (r, bold) => { const y = doc.y; if (y > doc.page.height - 60) { doc.addPage(); } const yy = doc.y; r.forEach((c, i) => doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(8).fillColor('#202B3C').text(String(c == null ? '' : c), 36 + i * w, yy, { width: w - 4, height: 22, ellipsis: true })); doc.y = yy + 20; doc.moveTo(36, doc.y - 3).lineTo(doc.page.width - 36, doc.y - 3).strokeColor('#dde5f0').stroke(); };
+  rows.forEach((r, i) => line(r, i === 0)); if (rows.length < 2) doc.fontSize(10).text('No records for the selected filters.'); doc.end();
+};
 const guard = (fn) => async (req, res) => { try { await fn(req, res); } catch (e) { res.status(e.status || 500).json({ success: false, message: e.status ? e.message : 'Unexpected server error.' }); } };
 
 r.use(auth, portalAccess, (req, res, next) => (Access.can(req.user, 'branches') ? next() : res.status(403).json({ success: false, message: 'You do not have access to Branches & Regions.' })));
@@ -65,14 +71,16 @@ r.get('/reports/transactions', wrap((req) => B.transactions(req.query, req.user)
 r.get('/reports/export/:kind/:fmt', guard(async (req, res) => {
   const { kind, fmt } = req.params; if (!['financial', 'operational'].includes(kind)) return res.status(404).json({ success: false, message: 'Unknown report.' });
   const rows = await B.exportReport(req.query, req.user, kind); const name = `branch-${kind}-report`;
-  if (fmt === 'pdf') return sendPdf(res, name + '.pdf', `Branch ${kind} report`, rows); if (fmt !== 'excel' && fmt !== 'csv') return res.status(404).json({ success: false, message: 'Unknown format.' });
-  return sendCsv(res, name + '.csv', B.csv(rows));
+  if (fmt === 'pdf') return sendPdf(res, name + '.pdf', `Branch ${kind} report`, rows);
+  if (fmt === 'excel' || fmt === 'xlsx') return sendXlsx(res, name + '.xlsx', `${kind} report`, rows);
+  if (fmt === 'csv') return sendCsv(res, name + '.csv', B.csv(rows));
+  return res.status(404).json({ success: false, message: 'Unknown format.' });
 }));
 r.get('/assignments', wrap((req) => B.assignmentList(req.query, req.user)));
 // branch directory
 r.get('/', wrap((req) => B.list(req.query, req.user)));
 r.post('/', wrap((req) => B.branchCreate(body(req), req.user, req.files || []), 201));
-r.get('/export', guard(async (req, res) => sendCsv(res, 'branch-directory.csv', await B.exportDirectory(req.query, req.user))));
+r.get('/export', guard(async (req, res) => { const rows = await B.exportDirectoryRows(req.query, req.user); if (req.query.format === 'csv') return sendCsv(res, 'branch-directory.csv', B.csv(rows)); if (req.query.format === 'pdf') return sendPdf(res, 'branch-directory.pdf', 'Branch directory', rows); return sendXlsx(res, 'branch-directory.xlsx', 'Branch directory', rows); }));
 // per-branch
 r.get('/:id', wrap((req) => B.detail(req.params.id, req.user)));
 r.put('/:id', wrap((req) => B.branchUpdate(req.params.id, body(req), req.user)));

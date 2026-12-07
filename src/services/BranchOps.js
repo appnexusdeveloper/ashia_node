@@ -341,7 +341,7 @@ S.list = async (qs, u) => {
   const rows = await q(`SELECT ${BR_COLS} FROM branches b LEFT JOIN regions r ON r.id = b.region_id WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ${per} OFFSET ${(page - 1) * per}`, rep);
   return { rows: rows.map(norm), total, page, per, pages: Math.max(1, Math.ceil(total / per)) };
 };
-S.exportDirectory = async (qs, u) => { const r = await S.list({ ...qs, per: 100000, page: 1 }, u); return csv([['Branch ID', 'Name', 'Code', 'Type', 'Country', 'Region', 'State', 'City', 'Manager', 'Phone', 'Email', 'Employees', 'Departments', 'Status', 'Created']].concat(r.rows.map((b) => [b.ref, b.name, b.code, b.type, b.country, b.region_name, b.state, b.city, b.manager_name, b.phone, b.email, b.employees, b.departments, b.status, ymd(b.created_at)]))); };
+S.exportDirectoryRows = async (qs, u) => { const r = await S.list({ ...qs, per: 100000, page: 1 }, u); return [['Branch ID', 'Name', 'Code', 'Type', 'Country', 'Region', 'State', 'City', 'Manager', 'Phone', 'Email', 'Employees', 'Departments', 'Status', 'Created']].concat(r.rows.map((b) => [b.ref, b.name, b.code, b.type, b.country, b.region_name, b.state, b.city, b.manager_name, b.phone, b.email, b.employees, b.departments, b.status, ymd(b.created_at)])); };
 const csv = (rows) => '﻿' + rows.map((r) => r.map((c) => { const s = c === null || c === undefined ? '' : String(c); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n');
 S.csv = csv;
 
@@ -620,11 +620,40 @@ S.regionPerformance = async (id, qs, u) => {
 // ── financial + operational reports ─────────────────────────────────────────────
 /** Fills branch_id / currency on rows created by modules that don't set them (idempotent). */
 S.attribute = async (t) => {
-  await ex('UPDATE invoices SET branch_id = COALESCE((SELECT branch_id FROM bookings WHERE bookings.id = invoices.booking_id), (SELECT branch_id FROM shipments WHERE shipments.id = invoices.shipment_id), (SELECT branch_id FROM customers WHERE customers.id = invoices.customer_id)) WHERE branch_id IS NULL', {}, t);
-  await ex('UPDATE payments SET branch_id = COALESCE((SELECT branch_id FROM invoices WHERE invoices.id = payments.invoice_id), (SELECT branch_id FROM customers WHERE customers.id = payments.customer_id)) WHERE branch_id IS NULL', {}, t);
-  await ex("UPDATE expenses SET branch_id = (SELECT id FROM branches WHERE LOWER(expenses.branch) LIKE LOWER(branches.city) || '%' ORDER BY id LIMIT 1) WHERE branch_id IS NULL AND branch IS NOT NULL");
-  await ex('UPDATE bookings SET responsible_branch_id = branch_id WHERE responsible_branch_id IS NULL AND branch_id IS NOT NULL', {}, t);
-  for (const tb of ['invoices', 'payments', 'expenses']) await ex(`UPDATE ${tb} SET currency = (SELECT currency FROM branches WHERE branches.id = ${tb}.branch_id) WHERE currency IS NULL AND branch_id IS NOT NULL`, {}, t);
+  const run = (sql) => ex(sql, {}, t).catch((e) => { if (!/no such (table|column)|does not exist/i.test(String(e.message))) throw e; });
+  await run('UPDATE invoices SET branch_id = COALESCE((SELECT branch_id FROM bookings WHERE bookings.id = invoices.booking_id), (SELECT branch_id FROM shipments WHERE shipments.id = invoices.shipment_id), (SELECT branch_id FROM customers WHERE customers.id = invoices.customer_id)) WHERE branch_id IS NULL');
+  await run('UPDATE payments SET branch_id = COALESCE((SELECT branch_id FROM invoices WHERE invoices.id = payments.invoice_id), (SELECT branch_id FROM customers WHERE customers.id = payments.customer_id)) WHERE branch_id IS NULL');
+  await run("UPDATE expenses SET branch_id = (SELECT id FROM branches WHERE LOWER(expenses.branch) LIKE LOWER(branches.city) || '%' ORDER BY id LIMIT 1) WHERE branch_id IS NULL AND branch IS NOT NULL");
+  await run('UPDATE bookings SET responsible_branch_id = branch_id WHERE responsible_branch_id IS NULL AND branch_id IS NOT NULL');
+  // logistics modules inherit the branch of the shipment / booking / order they belong to
+  await run('UPDATE dispatches SET branch_id = (SELECT branch_id FROM shipments WHERE shipments.id = dispatches.shipment_id) WHERE branch_id IS NULL');
+  await run("UPDATE marketplace_loads SET branch_id = COALESCE((SELECT branch_id FROM bookings WHERE bookings.id = marketplace_loads.booking_id), (SELECT branch_id FROM shipments WHERE shipments.id = marketplace_loads.shipment_id), (SELECT branch_id FROM customers WHERE customers.id = marketplace_loads.customer_id), (SELECT id FROM branches WHERE LOWER(marketplace_loads.origin) LIKE LOWER(branches.city) || '%' ORDER BY id LIMIT 1)) WHERE branch_id IS NULL");
+  await run('UPDATE marketplace_awards SET branch_id = COALESCE((SELECT branch_id FROM marketplace_loads WHERE marketplace_loads.id = marketplace_awards.load_id), (SELECT branch_id FROM bookings WHERE bookings.id = marketplace_awards.booking_id)) WHERE branch_id IS NULL');
+  for (const tb of ['air_freight_bookings', 'sea_freight_bookings']) await run(`UPDATE ${tb} SET branch_id = COALESCE((SELECT branch_id FROM shipments WHERE shipments.id = ${tb}.shipment_id), (SELECT branch_id FROM bookings WHERE bookings.id = ${tb}.booking_id)) WHERE branch_id IS NULL`);
+  await run('UPDATE trade_orders SET branch_id = COALESCE((SELECT branch_id FROM bookings WHERE bookings.id = trade_orders.booking_id), (SELECT branch_id FROM customers WHERE customers.id = trade_orders.customer_id)) WHERE branch_id IS NULL');
+  await run('UPDATE ie_freight_bookings SET branch_id = COALESCE((SELECT branch_id FROM shipments WHERE shipments.id = ie_freight_bookings.shipment_id), (SELECT branch_id FROM trade_orders WHERE trade_orders.id = ie_freight_bookings.order_id)) WHERE branch_id IS NULL');
+  await run('UPDATE ie_clearances SET branch_id = COALESCE((SELECT branch_id FROM shipments WHERE shipments.id = ie_clearances.shipment_id), (SELECT branch_id FROM trade_orders WHERE trade_orders.id = ie_clearances.order_id)) WHERE branch_id IS NULL');
+  // money rows that still have no branch fall back to the head-office branch so they are never invisible
+  const hq = await one('SELECT id FROM branches WHERE is_hq = :h AND deleted_at IS NULL ORDER BY id LIMIT 1', { h: true }, t);
+  if (hq) {
+    for (const tb of ['invoices', 'expenses']) await ex(`UPDATE ${tb} SET branch_id = :h WHERE branch_id IS NULL`, { h: hq.id }, t);
+    await ex('UPDATE payments SET branch_id = COALESCE((SELECT branch_id FROM invoices WHERE invoices.id = payments.invoice_id), :h) WHERE branch_id IS NULL', { h: hq.id }, t);
+  }
+  for (const tb of ['invoices', 'payments', 'expenses']) await run(`UPDATE ${tb} SET currency = (SELECT currency FROM branches WHERE branches.id = ${tb}.branch_id) WHERE currency IS NULL AND branch_id IS NOT NULL`);
+  await S.normalizeLegacyTargets(t);
+};
+/** Targets saved through the old generic form (no category) become monthly Revenue / Shipment targets so they show on the Targets page. */
+S.normalizeLegacyTargets = async (t) => {
+  const rows = await q('SELECT t.id, t.branch_id, t.period, t.revenue_target, t.shipments_target, b.currency FROM branch_targets t JOIN branches b ON b.id = t.branch_id WHERE t.category IS NULL AND t.deleted_at IS NULL', {}, t);
+  for (const r of rows) {
+    const start = r.period + '-01'; const e = new Date(start + 'T00:00:00Z'); e.setUTCMonth(e.getUTCMonth() + 1); e.setUTCDate(0); const end = ymd(e);
+    const rev = num(r.revenue_target); const shp = num(r.shipments_target); const cat = rev > 0 || shp === 0 ? 'Revenue Target' : 'Shipment Target';
+    await ex("UPDATE branch_targets SET category = :c, period_type = 'Monthly', start_date = :s, end_date = :e, target_value = :v, unit = :u, name = :n, approval_status = 'Approved', ref = :ref WHERE id = :i", { c: cat, s: start, e: end, v: cat === 'Revenue Target' ? rev : shp, u: cat === 'Revenue Target' ? r.currency || 'XAF' : 'shipments', n: 'Monthly ' + (cat === 'Revenue Target' ? 'revenue' : 'shipment') + ' target ' + r.period, ref: 'TGT-' + String(r.id).padStart(6, '0'), i: r.id }, t);
+    if (rev > 0 && shp > 0) {
+      await ex("INSERT INTO branch_targets (branch_id, region_id, period, revenue_target, shipments_target, name, category, period_type, start_date, end_date, target_value, unit, approval_status, revision, allow_duplicate, created_at, updated_at) VALUES (:b, (SELECT region_id FROM branches WHERE id = :b), :p, 0, :v, :n, 'Shipment Target', 'Monthly', :s, :e, :v, 'shipments', 'Approved', 1, :al, :now, :now)", { b: r.branch_id, p: r.period, v: shp, n: 'Monthly shipment target ' + r.period, s: start, e: end, al: true, now: now() }, t);
+      await ex('UPDATE branch_targets SET shipments_target = 0 WHERE id = :i', { i: r.id }, t);
+    }
+  }
 };
 const range = (qs) => { let from = str(qs.from, 10); let to = str(qs.to, 10); if (qs.fy && /^\d{4}$/.test(String(qs.fy))) { from = qs.fy + '-01-01'; to = qs.fy + '-12-31'; } if (!from) from = ymd(new Date(now().getFullYear(), 0, 1)); if (!to) to = ymd(now()); return { from, to }; };
 const branchFilter = async (qs, u, col = 'b.id') => {
@@ -670,10 +699,14 @@ S.operational = async (qs, u) => {
     (SELECT COUNT(*) FROM vehicles x WHERE x.branch_id = b.id AND x.deleted_at IS NULL AND x.status IN ('Available','Active','Assigned','On Trip','In Use')) vehicles_active,
     (SELECT COUNT(*) FROM drivers x WHERE x.branch_id = b.id AND x.deleted_at IS NULL AND x.status IN ('Available','Active','On Trip','Assigned')) drivers,
     (SELECT COUNT(*) FROM customers x WHERE x.branch_id = b.id AND x.deleted_at IS NULL) customers,
-    (SELECT COUNT(*) FROM wms_movements m JOIN warehouses w ON w.id = m.warehouse_id WHERE w.branch_id = b.id AND m.deleted_at IS NULL AND m.created_at >= :from AND m.created_at <= :to) warehouse_ops
+    (SELECT COUNT(*) FROM wms_movements m JOIN warehouses w ON w.id = m.warehouse_id WHERE w.branch_id = b.id AND m.deleted_at IS NULL AND m.created_at >= :from AND m.created_at <= :to) warehouse_ops,
+    (SELECT COUNT(*) FROM dispatches x WHERE x.branch_id = b.id AND x.created_at >= :from AND x.created_at <= :to) dispatches,
+    (SELECT COUNT(*) FROM marketplace_loads x WHERE x.branch_id = b.id AND x.created_at >= :from AND x.created_at <= :to) marketplace_loads,
+    (SELECT COUNT(*) FROM air_freight_bookings x WHERE x.branch_id = b.id AND x.created_at >= :from AND x.created_at <= :to) + (SELECT COUNT(*) FROM sea_freight_bookings x WHERE x.branch_id = b.id AND x.created_at >= :from AND x.created_at <= :to) intl_freight,
+    (SELECT COUNT(*) FROM trade_orders x WHERE x.branch_id = b.id AND x.deleted_at IS NULL AND x.created_at >= :from AND x.created_at <= :to) + (SELECT COUNT(*) FROM ie_freight_bookings x WHERE x.branch_id = b.id AND x.created_at >= :from AND x.created_at <= :to) trade_ops
     FROM branches b LEFT JOIN regions r ON r.id = b.region_id WHERE b.deleted_at IS NULL AND ${f.sql} ORDER BY b.name`, { ...rep, st: qs.status });
   const out = rows.map((r) => Object.fromEntries(Object.entries(r).map(([k, v]) => [k, ['branch', 'region', 'country'].includes(k) ? v : num(v)])));
-  const sum = (k) => out.reduce((s, r) => s + r[k], 0); const keys = ['bookings', 'bookings_completed', 'bookings_cancelled', 'shipments', 'shipments_completed', 'shipments_pending', 'shipments_on_time', 'transporters', 'vehicles', 'vehicles_active', 'drivers', 'customers', 'warehouse_ops'];
+  const sum = (k) => out.reduce((s, r) => s + r[k], 0); const keys = ['bookings', 'bookings_completed', 'bookings_cancelled', 'shipments', 'shipments_completed', 'shipments_pending', 'shipments_on_time', 'transporters', 'vehicles', 'vehicles_active', 'drivers', 'customers', 'warehouse_ops', 'dispatches', 'marketplace_loads', 'intl_freight', 'trade_ops'];
   const totals = Object.fromEntries(keys.map((k) => [k, sum(k)])); totals.delivery_performance = totals.shipments_completed ? Math.round(totals.shipments_on_time / totals.shipments_completed * 1000) / 10 : null;
   const rg = {}; for (const r of out) { const g = rg[r.region || 'Unassigned'] = rg[r.region || 'Unassigned'] || { region: r.region || 'Unassigned', branches: 0, bookings: 0, shipments: 0, shipments_completed: 0, warehouse_ops: 0 }; g.branches++; g.bookings += r.bookings; g.shipments += r.shipments; g.shipments_completed += r.shipments_completed; g.warehouse_ops += r.warehouse_ops; }
   return { from, to: to, totals, branches: out, regions: Object.values(rg) };

@@ -89,7 +89,9 @@ test('branch registration: validation, duplicates, draft → submit → approve 
   assert.equal((await a.api('PUT', '/' + S.b1.id, { email: 'not-an-email' })).s, 422);
   const dir = await a.api('GET', '/?search=' + encodeURIComponent('Test Branch') + '&status=Active&sort=name'); assert.equal(dir.d.total, 2); assert.equal(dir.d.rows[0].region_name, 'Test Region');
   assert.equal((await a.api('GET', '/?region_id=' + S.region.id + '&type=Warehouse%20Branch')).d.total, 0);
-  const csv = await (await a.raw('/export?status=Active')).text(); assert.ok(csv.includes(S.b1.code));
+  const csv = await (await a.raw('/export?status=Active&format=csv')).text(); assert.ok(csv.includes(S.b1.code));
+  const dx = Buffer.from(await (await a.raw('/export?status=Active')).arrayBuffer()); assert.equal(dx.slice(0, 2).toString(), 'PK', 'directory export is a real .xlsx (zip)');
+  assert.ok(Buffer.from(await (await a.raw('/export?format=pdf')).arrayBuffer()).slice(0, 4).toString() === '%PDF', 'directory PDF');
   const hist = await a.api('GET', '/' + S.b1.id + '/history'); assert.ok(hist.d.some((h) => h.action === 'branch.approved') && hist.d.some((h) => h.action === 'branch.rejected'));
   assert.ok((await a.api('GET', '/' + S.b1.id)).d.status_history.length >= 4);
 });
@@ -190,8 +192,8 @@ test('finance: branch attribution, currency separation, no double counting, regi
   const iNew = await ins('invoices', { number: 'IF5' + stamp, customer_id: cust, issued_on: today(), due_on: today(), amount: 50, paid: 0 }); await a.api('GET', '/reports/financial');
   assert.equal((await q('SELECT branch_id FROM invoices WHERE id = :i', { i: iNew }))[0].branch_id, id, 'attributed from customer branch');
   // exports
-  const xl = await a.raw('/reports/export/financial/excel?branch_id=' + id); assert.equal(xl.status, 200); assert.ok((await xl.text()).includes(S.b1.name));
-  const pdf = await a.raw('/reports/export/operational/pdf'); assert.equal(pdf.status, 200); assert.equal(pdf.headers.get('content-type'), 'application/pdf');
+  const xl = await a.raw('/reports/export/financial/excel?branch_id=' + id); assert.equal(xl.status, 200); assert.ok(xl.headers.get('content-type').includes('spreadsheetml')); const xb = Buffer.from(await xl.arrayBuffer()); assert.equal(xb.slice(0, 2).toString(), 'PK'); assert.ok(xb.length > 500 && xb.includes(Buffer.from('xl/worksheets/sheet1.xml')), 'valid xlsx package');
+  const pdf = await a.raw('/reports/export/operational/pdf'); assert.equal(pdf.status, 200); assert.equal(pdf.headers.get('content-type'), 'application/pdf'); assert.equal(Buffer.from(await pdf.arrayBuffer()).slice(0, 4).toString(), '%PDF');
   assert.equal((await a.raw('/reports/export/bogus/pdf')).status, 404);
   // viewer cannot see money
   const v = await mkUser('hr', 'hr_manager'); const vc = client(); await vc.login(v.email, 'Branch@12345');
@@ -265,4 +267,28 @@ test('organizational integrity: region change keeps history + transactions; susp
   assert.equal((await a.api('GET', '/' + id + '/financial-reports')).s, 200, 'closed branch history still reportable');
   const audit = (await a.api('GET', '/' + id + '/history')).d.map((h) => h.action); for (const x of ['branch.region_changed', 'branch.status_suspended', 'employee.transferred_in'].slice(0, 2)) assert.ok(audit.includes(x), x);
   assert.equal((await a.api('GET', '/branches-that-do-not-exist')).s, 404);
+});
+
+test('legacy targets are normalised; logistics modules inherit the branch; unattributed money falls back to head office', async () => {
+  const a = S.admin; const hq = (await q('SELECT id FROM branches WHERE is_hq = :h ORDER BY id LIMIT 1', { h: true }))[0].id; const id = S.b2.id;
+  const cust = await ins('customers', { code: 'CL' + stamp, name: 'Logi Customer', phone: '+237622', city: 'Douala', kyc_status: 'Approved', status: 'Active', branch_id: id });
+  // legacy target saved without a category (old generic form)
+  const per = today().slice(0, 7); await ins('branch_targets', { branch_id: id, period: per + '', revenue_target: 5000, shipments_target: 3 }).catch(async () => ins('branch_targets', { branch_id: id, period: '2099-01', revenue_target: 5000, shipments_target: 3 }));
+  // shipment -> dispatch, marketplace load, intl freight, trade order, clearance
+  const sh = await ins('shipments', { number: 'SL1' + stamp, customer_id: cust, service: 'Road', origin: 'Douala', destination: 'X', status: 'In Transit', branch_id: id });
+  const dsp = await ins('dispatches', { shipment_id: sh, status: 'Assigned' });
+  const load = await ins('marketplace_loads', { number: 'LD' + stamp, customer_id: cust, cargo: 'Cement', origin: 'Douala', destination: 'Y', weight_t: 5, budget: 100, closes_at: now(), status: 'Open', shipment_id: sh });
+  const to = await ins('trade_orders', { ref: 'TO' + stamp, direction: 'Import', customer_id: cust, category: 'General', stage: 'Draft', transport_method: 'Road', origin_country: 'Cameroon', destination_country: 'Gabon', expected_date: today(), order_ref: 'OR' + stamp });
+  await a.api('GET', '/reports/operational');
+  assert.equal((await q('SELECT branch_id FROM dispatches WHERE id = :i', { i: dsp }))[0].branch_id, id, 'dispatch inherits the shipment branch');
+  assert.equal((await q('SELECT branch_id FROM marketplace_loads WHERE id = :i', { i: load }))[0].branch_id, id, 'load inherits the branch');
+  assert.equal((await q('SELECT branch_id FROM trade_orders WHERE id = :i', { i: to }))[0].branch_id, id, 'trade order inherits the customer branch');
+  const o = (await a.api('GET', '/' + id + '/operational-reports')).d.totals; assert.equal(o.dispatches, 1); assert.equal(o.marketplace_loads, 1); assert.equal(o.trade_ops, 1); assert.equal(o.intl_freight, 0);
+  // legacy target normalised
+  const t = (await a.api('GET', '/targets?branch_id=' + id)).d; assert.ok(t.some((x) => x.name.startsWith('Monthly revenue target') && x.target_value === 5000 && x.category === 'Revenue Target'), 'legacy revenue target now visible');
+  assert.ok(t.some((x) => x.category === 'Shipment Target' && x.target_value === 3), 'legacy shipment target split out');
+  // unattributed money -> head office
+  const emp = await ins('users', { name: 'Fallback User', email: 'fb' + stamp + '@x.com', password: 'x', role: 'viewer', is_active: true });
+  const ex1 = await ins('expenses', { number: 'EX9' + stamp, category: 'Office', user_id: emp, branch: 'Nowhereville', amount: 12, spent_on: today(), status: 'Approved' });
+  await a.api('GET', '/reports/financial'); assert.equal((await q('SELECT branch_id FROM expenses WHERE id = :i', { i: ex1 }))[0].branch_id, hq, 'falls back to head office');
 });
