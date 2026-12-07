@@ -53,7 +53,7 @@ const config = {
     timezone: env('APP_TIMEZONE', 'UTC'),
     host: env('HOST', '0.0.0.0'),
     port: int(env('PORT', env('APP_PORT')), 8000),
-    trust_proxy: env('TRUST_PROXY', '') === '' ? false : (/^\d+$/.test(env('TRUST_PROXY')) ? int(env('TRUST_PROXY'), 1) : (['true', 'false'].includes(env('TRUST_PROXY')) ? bool(env('TRUST_PROXY')) : env('TRUST_PROXY'))),
+    trust_proxy: env('TRUST_PROXY', '') === '' ? (process.env.RENDER || appEnv === 'production' ? 1 : false) : (/^\d+$/.test(env('TRUST_PROXY')) ? int(env('TRUST_PROXY'), 1) : (['true', 'false'].includes(env('TRUST_PROXY')) ? bool(env('TRUST_PROXY')) : env('TRUST_PROXY'))),
     bcrypt_rounds: int(env('BCRYPT_ROUNDS'), 12),
   },
   db: {
