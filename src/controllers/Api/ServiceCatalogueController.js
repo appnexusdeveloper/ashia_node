@@ -37,7 +37,9 @@ module.exports = {
       const sv = CATALOGUE.filter((s) => s.id.startsWith('domestic_road_freight_')).map(brief);
       return ok(res, { id: 'domestic_road_freight', name: 'Domestic Road Freight', description: 'Truck transport within Cameroon and Central Africa: full or shared loads, door to door.', services: sv });
     }
-    ok(res, find(req.params.id));
+    const svc = find(req.params.id);
+    if (['international_freight', 'air_freight', 'sea_freight'].includes(svc.id)) { const F = require('../../support/FreightConfig'); return ok(res, { ...svc, required_fields: F.requiredFieldMatrix(), optional_fields: F.OPTIONAL_FIELDS }); }
+    ok(res, svc);
   },
   subServices(req, res) { ok(res, find(req.params.id).sub_services); },
 };

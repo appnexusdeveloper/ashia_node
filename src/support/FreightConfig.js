@@ -24,4 +24,14 @@ function requiredDocs({ scope, mode, trade_type, category }) {
   if (scope === 'international') { set.add(MODES[mode].transport); if (trade_type === 'import') set.add('import_permit'); if (trade_type === 'export') set.add('export_permit'); }
   return [...set];
 }
-module.exports = { DOCS, CATEGORIES, MODES, AIRPORTS, SEAPORTS, CONTAINERS, requiredDocs, docList: (ids) => ids.map((id) => ({ id, label: DOCS[id] })) };
+/** Required request fields per scope/mode/trade_type; mirrors validateBooking so the app never has to hard-code them. */
+function requiredFields({ scope, mode, trade_type }) {
+  const f = ['scope', 'mode', 'trade_type', 'category', 'origin', 'destination', 'cargo_description', 'weight_kg', 'packages', 'pickup_date'];
+  if (mode === 'sea') f.push('load_type', 'volume_cbm', 'port_of_loading', 'port_of_discharge');
+  if (mode === 'air') f.push('origin_airport', 'destination_airport');
+  if (scope === 'international' && trade_type && trade_type !== 'none') f.push('supplier_name', 'origin_country', 'destination_country');
+  return f;
+}
+const OPTIONAL_FIELDS = ['hs_code', 'dimensions', 'special_handling', 'delivery_requirements', 'cargo_type', 'delivery_time_window'];
+const requiredFieldMatrix = () => { const o = {}; for (const mode of ['air', 'sea']) for (const trade_type of ['import', 'export']) o[`international.${mode}.${trade_type}`] = requiredFields({ scope: 'international', mode, trade_type }); o['domestic.air.none'] = requiredFields({ scope: 'domestic', mode: 'air', trade_type: 'none' }); return o; };
+module.exports = { requiredFields, requiredFieldMatrix, OPTIONAL_FIELDS, DOCS, CATEGORIES, MODES, AIRPORTS, SEAPORTS, CONTAINERS, requiredDocs, docList: (ids) => ids.map((id) => ({ id, label: DOCS[id] })) };

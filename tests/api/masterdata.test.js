@@ -133,5 +133,6 @@ test('branch targets: achievement computed from the branch invoices', async () =
   const now = new Date().toISOString();
   await models.sequelize.query('INSERT INTO invoices (number, customer_id, shipment_id, issued_on, due_on, amount, paid, created_at, updated_at) VALUES (:n, :c, :s, :d, :d, 400000, 0, :t, :t)', { replacements: { n: 'INV-G' + u, c: c.id, s: sh.id, d: off(0), t: now } });
   const pg = await html('/admin/branches/branch-targets');
-  assert.ok(pg.includes(br.name) && pg.includes('400,000') && pg.includes('40%'), 'achieved 400,000 of 1,000,000 = 40%');
+  // The targets page is now the client-rendered Branches app (see tests/api/branches.test.js for achievement maths).
+  assert.ok(pg.includes('id="br-root"'), 'branch targets page renders the branches app');
 });

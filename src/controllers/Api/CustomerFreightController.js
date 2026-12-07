@@ -93,7 +93,7 @@ async function deliveryView(s) {
 }
 
 module.exports = {
-  config: (req, res) => ok(res, { modes: F.MODES, categories: Object.entries(F.CATEGORIES).map(([id, v]) => ({ id, label: v.label, required_documents: F.docList(v.docs) })), documents: F.DOCS, containers: F.CONTAINERS, airports: F.AIRPORTS, seaports: F.SEAPORTS }),
+  config: (req, res) => ok(res, { modes: F.MODES, categories: Object.entries(F.CATEGORIES).map(([id, v]) => ({ id, label: v.label, required_documents: F.docList(v.docs) })), documents: F.DOCS, containers: F.CONTAINERS, airports: F.AIRPORTS, seaports: F.SEAPORTS, required_fields: F.requiredFieldMatrix(), optional_fields: F.OPTIONAL_FIELDS }),
   airports: (req, res) => ok(res, F.AIRPORTS),
   seaports: (req, res) => ok(res, F.SEAPORTS),
   cargoCategories: (req, res) => ok(res, Object.entries(F.CATEGORIES).map(([id, v]) => ({ id, label: v.label, required_documents: F.docList(v.docs) }))),
