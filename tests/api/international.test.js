@@ -104,8 +104,10 @@ test('sea ports, airports, shipping line, vessel, air carrier registration', asy
   r = await admin.api('POST', '/ports', { name: 'Dup', port_code: 'deham', country_id: S.de }); assert.equal(r.s, 422);
   r = await admin.api('POST', '/ports', { name: 'Bad', port_code: 'X1', country_id: S.de }); assert.equal(r.s, 422);
   S.dlaPort = (await admin.api('GET', '/ports?search=CMDLA')).d.items[0].id;
-  r = await admin.api('POST', '/airports', { name: 'Frankfurt', iata_code: 'FRA', country_id: S.de, city: 'Frankfurt', cargo_capable: true }); assert.equal(r.s, 201); S.fra = r.d.id;
-  S.dla = (await admin.api('GET', '/airports?search=DLA')).d.items[0].id;
+  r = await admin.api('POST', '/airports', { name: 'Frankfurt', iata_code: 'FRA', country_id: S.de, city: 'Frankfurt', cargo_capable: true });
+  // The airport reference list may already contain FRA (worldwide seed); either way it must exist exactly once.
+  assert.ok([201, 422].includes(r.s), JSON.stringify(r.j)); S.fra = r.s === 201 ? r.d.id : (await admin.api('GET', '/airports?search=FRA&per_page=100')).d.items.find((x) => x.iata_code === 'FRA').id;
+  S.dla = (await admin.api('GET', '/airports?search=DLA&per_page=100')).d.items.find((x) => x.iata_code === 'DLA').id;
   r = await admin.api('POST', '/shipping-lines', { name: `Test Line ${stamp}`, country_id: S.de, status: 'Active' }); assert.equal(r.s, 201); S.line = r.d.id;
   r = await admin.api('POST', '/shipping-lines', { name: `Test Line ${stamp}`, country_id: S.de }); assert.equal(r.s, 422);
   r = await admin.api('POST', '/vessels', { name: 'MV Test', vessel_no: 'IMO9999991', line_id: S.line }); assert.equal(r.s, 201); S.vessel = r.d.id;
