@@ -14,7 +14,21 @@ const CATEGORIES = {
   general: { label: 'General merchandise', docs: ['commercial_invoice', 'packing_list'] },
 };
 const MODES = { air: { label: 'Air Freight', transport: 'air_waybill' }, sea: { label: 'Sea Freight', transport: 'bill_of_lading' } };
-const AIRPORTS = [['DLA', 'Douala International'], ['NSI', 'Yaoundé Nsimalen'], ['LBV', 'Libreville Léon-Mba'], ['BGF', 'Bangui M\'Poko'], ['CDG', 'Paris Charles de Gaulle'], ['DXB', 'Dubai International'], ['PVG', 'Shanghai Pudong'], ['JFK', 'New York JFK']].map(([code, name]) => ({ code, name }));
+const AIRPORT_ROWS = [
+  ['DLA', 'Douala International', 'CM'], ['NSI', 'Yaoundé Nsimalen International', 'CM'], ['GOU', 'Garoua International', 'CM'],
+  ['LBV', 'Libreville Léon-Mba International', 'GA'], ['POG', 'Port-Gentil International', 'GA'], ['NDJ', "N'Djamena Hassan Djamous International", 'TD'],
+  ['BGF', "Bangui M'Poko International", 'CF'], ['BZV', 'Brazzaville Maya-Maya', 'CG'], ['PNR', 'Pointe-Noire Agostinho-Neto', 'CG'],
+  ['SSG', 'Malabo International', 'GQ'], ['LOS', 'Lagos Murtala Muhammed International', 'NG'], ['ABV', 'Abuja Nnamdi Azikiwe International', 'NG'],
+  ['ACC', 'Accra Kotoka International', 'GH'], ['ABJ', 'Abidjan Félix-Houphouët-Boigny', 'CI'], ['DSS', 'Dakar Blaise Diagne', 'SN'],
+  ['ADD', 'Addis Ababa Bole International', 'ET'], ['NBO', 'Nairobi Jomo Kenyatta International', 'KE'], ['JNB', 'Johannesburg O.R. Tambo International', 'ZA'],
+  ['CAI', 'Cairo International', 'EG'], ['CMN', 'Casablanca Mohammed V International', 'MA'], ['FIH', "Kinshasa N'djili International", 'CD'],
+  ['CDG', 'Paris Charles de Gaulle', 'FR'], ['LHR', 'London Heathrow', 'GB'], ['AMS', 'Amsterdam Schiphol', 'NL'], ['FRA', 'Frankfurt am Main', 'DE'],
+  ['BRU', 'Brussels', 'BE'], ['MAD', 'Madrid Barajas', 'ES'], ['FCO', 'Rome Fiumicino', 'IT'], ['IST', 'Istanbul', 'TR'],
+  ['DXB', 'Dubai International', 'AE'], ['DOH', 'Doha Hamad International', 'QA'], ['PVG', 'Shanghai Pudong', 'CN'], ['CAN', 'Guangzhou Baiyun', 'CN'],
+  ['HKG', 'Hong Kong International', 'HK'], ['BOM', 'Mumbai Chhatrapati Shivaji', 'IN'], ['SIN', 'Singapore Changi', 'SG'],
+  ['JFK', 'New York John F. Kennedy', 'US'], ['ATL', 'Atlanta Hartsfield-Jackson', 'US'], ['YYZ', 'Toronto Pearson', 'CA'], ['GRU', 'São Paulo Guarulhos', 'BR'],
+];
+const AIRPORTS = AIRPORT_ROWS.map(([code, name, country]) => ({ code, name, country, status: 'Active' }));
 const SEAPORTS = [['CMDLA', 'Douala'], ['CMKBI', 'Kribi'], ['GALBV', 'Libreville Owendo'], ['CNSHA', 'Shanghai'], ['AEJEA', 'Jebel Ali'], ['FRLEH', 'Le Havre'], ['BEANR', 'Antwerp']].map(([code, name]) => ({ code, name }));
 const CONTAINERS = ['20GP', '40GP', '40HC', '20RF', '40RF'];
 
@@ -34,4 +48,5 @@ function requiredFields({ scope, mode, trade_type }) {
 }
 const OPTIONAL_FIELDS = ['hs_code', 'dimensions', 'special_handling', 'delivery_requirements', 'cargo_type', 'delivery_time_window'];
 const requiredFieldMatrix = () => { const o = {}; for (const mode of ['air', 'sea']) for (const trade_type of ['import', 'export']) o[`international.${mode}.${trade_type}`] = requiredFields({ scope: 'international', mode, trade_type }); o['domestic.air.none'] = requiredFields({ scope: 'domestic', mode: 'air', trade_type: 'none' }); return o; };
-module.exports = { requiredFields, requiredFieldMatrix, OPTIONAL_FIELDS, DOCS, CATEGORIES, MODES, AIRPORTS, SEAPORTS, CONTAINERS, requiredDocs, docList: (ids) => ids.map((id) => ({ id, label: DOCS[id] })) };
+const airportByCode = (c) => AIRPORTS.find((a) => a.code === String(c || '').trim().toUpperCase());
+module.exports = { airportByCode, requiredFields, requiredFieldMatrix, OPTIONAL_FIELDS, DOCS, CATEGORIES, MODES, AIRPORTS, SEAPORTS, CONTAINERS, requiredDocs, docList: (ids) => ids.map((id) => ({ id, label: DOCS[id] })) };

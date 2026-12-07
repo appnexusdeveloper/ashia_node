@@ -51,6 +51,14 @@ function validateBooking(b) {
     if (str(b.hs_code) && !/^\d{4}(\.?\d{2}){0,3}$/.test(str(b.hs_code))) errs.hs_code = ['The HS code must be 4 to 10 digits.'];
     Object.assign(d, { supplier_name: str(b.supplier_name), origin_country: str(b.origin_country), destination_country: str(b.destination_country), hs_code: str(b.hs_code) || null });
   }
+  if (mode === 'air' && trade !== 'none') {
+    const R = require('../../support/MobileReference'); const cc = (v) => { const x = str(v).toLowerCase(); const c = R.COUNTRIES.find((y) => y.code.toLowerCase() === x || y.name.toLowerCase() === x); return c && c.code; };
+    for (const [ak, ck, label] of [['origin_airport', 'origin_country', 'origin'], ['destination_airport', 'destination_country', 'destination']]) {
+      if (!str(b[ak]) || errs[ak]) continue; const ap = F.airportByCode(b[ak]);
+      if (!ap || ap.status !== 'Active') errs[ak] = [`${str(b[ak]).toUpperCase()} is not a valid, active airport code.`];
+      else if (str(b[ck]) && !errs[ck]) { const c = cc(b[ck]); if (!c) errs[ck] = [`${ck} is not a recognised country.`]; else if (c !== ap.country) errs[ak] = [`${ap.code} (${ap.name}) is not in the ${label} country ${c}.`]; }
+    }
+  }
   for (const k of ['dimensions', 'special_handling', 'delivery_requirements', 'cargo_type', 'delivery_time_window']) if (str(b[k])) d[k] = str(b[k]).slice(0, 255);
   d.packages = pk; d.category = cat;
   if (Object.keys(errs).length) throw E(errs);
