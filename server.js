@@ -8,10 +8,12 @@ async function main() {
   try {
     const models = require('./src/models');
     await models.sequelize.authenticate();
-    console.log(`[db] connected (${models.sequelize.getDialect()} / ${config.db.database})`);
+    let where = config.db.database;
+    try { if (config.db.url) { const u = new URL(config.db.url); where = `${u.hostname} / ${u.pathname.slice(1)}`; } else where = `${config.db.host} / ${config.db.database}`; } catch (_) { /* keep default */ }
+    console.log(`[db] DATABASE CONNECTED SUCCESSFULLY (${models.sequelize.getDialect()} @ ${where}, ssl=${config.db.ssl ? 'on' : 'off'})`);
   } catch (err) {
     if (err.code === 'MODULE_NOT_FOUND' && /models/.test(err.message)) console.warn('[db] src/models is not available yet - starting without a database (login and data screens will answer 503).');
-    else console.warn(`[db] could not connect: ${err.message}\n     Check DB_* in .env, then run "npm run migrate" and "npm run seed". Starting anyway.`);
+    else console.warn(`[db] could not connect: ${err.message}\n     ${process.env.RENDER && !config.db.url ? 'DATABASE_URL is NOT set in the Render Environment tab. ' : ''}Check DATABASE_URL / DB_* settings, then run "npm run migrate" and "npm run seed". Starting anyway.`);
   }
   try { await require('./src/middleware/session').init(); } catch (err) { console.warn('[session] init failed:', err.message); }
 

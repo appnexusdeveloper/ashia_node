@@ -17,7 +17,10 @@ try { require('dotenv').config({ path: path.resolve(__dirname, '../../.env'), qu
 const { Sequelize, Op } = require('sequelize');
 
 const env = process.env;
-const dialect = (env.DB_DIALECT || env.DB_CONNECTION || 'postgres').toLowerCase().replace(/^pgsql$/, 'postgres');
+const dialect = (env.DB_DIALECT || env.DB_CONNECTION || 'postgres').trim().toLowerCase().replace(/^pgsql$/, 'postgres');
+// Prefer the provider's pooled URL for app traffic (serverless/hosted Postgres).
+// Fall back to the direct URL, then the individual DB_* settings used locally.
+const databaseUrl = env.DATABASE_URL_POOLED || env.DATABASE_URL || '';
 
 const options = { dialect };
 if (dialect === 'sqlite') {
@@ -26,12 +29,27 @@ if (dialect === 'sqlite') {
   // Several pooled connections write concurrently (requests + background logs): wait for the lock instead of failing with SQLITE_BUSY.
   options.hooks = { afterConnect: (conn) => new Promise((resolve) => conn.exec('PRAGMA busy_timeout = 8000;' + (options.storage === ':memory:' ? '' : 'PRAGMA journal_mode = WAL;'), () => resolve())) };
 } else {
-  options.host = env.DB_HOST || '127.0.0.1';
-  options.port = Number(env.DB_PORT || (dialect === 'mysql' ? 3306 : 5432));
-  options.database = env.DB_DATABASE || 'ashia_logistics';
-  options.username = env.DB_USERNAME || (dialect === 'mysql' ? 'root' : 'postgres');
-  options.password = env.DB_PASSWORD !== undefined ? env.DB_PASSWORD : '';
-  if (/^(1|true|yes)$/i.test(env.DB_SSL || '')) {
+  if (databaseUrl && dialect === 'postgres') {
+    // Sequelize/pg parse sslmode=require from the connection string. Setting an
+    // explicit SSL object also handles providers that omit it from the URL.
+    options.url = databaseUrl;
+    let urlRequiresSsl = false;
+    try {
+      const u = new URL(databaseUrl);
+      urlRequiresSsl = ['require', 'verify-ca', 'verify-full', 'prefer'].includes(u.searchParams.get('sslmode')) || !/^(localhost|127\.0\.0\.1|::1|\[::1\])$/.test(u.hostname);
+    } catch (_) { /* invalid URL is reported by Sequelize */ }
+    if (/^(0|false|no)$/i.test(env.DB_SSL || '')) urlRequiresSsl = false;
+    if (urlRequiresSsl || /^(1|true|yes)$/i.test(env.DB_SSL || '')) {
+      options.dialectOptions = { ssl: { require: true, rejectUnauthorized: false } };
+    }
+  } else {
+    options.host = env.DB_HOST || '127.0.0.1';
+    options.port = Number(env.DB_PORT || (dialect === 'mysql' ? 3306 : 5432));
+    options.database = env.DB_DATABASE || 'ashia_logistics';
+    options.username = env.DB_USERNAME || (dialect === 'mysql' ? 'root' : 'postgres');
+    options.password = env.DB_PASSWORD !== undefined ? env.DB_PASSWORD : '';
+  }
+  if (!databaseUrl && /^(1|true|yes)$/i.test(env.DB_SSL || '')) {
     options.dialectOptions = { ssl: { require: true, rejectUnauthorized: false } };
   }
 }
@@ -64,6 +82,8 @@ const clsNamespace = {
 };
 Sequelize.useCLS(clsNamespace);
 
-const sequelize = new Sequelize(options);
+const sequelize = options.url
+  ? new Sequelize(options.url, { ...options, url: undefined })
+  : new Sequelize(options);
 
 module.exports = { dialect, options, sequelize, Sequelize, Op, clsNamespace };

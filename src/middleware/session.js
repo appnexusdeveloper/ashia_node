@@ -32,7 +32,7 @@ async function init() {
   if (config.session.store === 'memory' || process.env.SESSION_TABLE) return;
   try {
     const { Client } = require('pg');
-    const c = new Client(config.db.url ? { connectionString: config.db.url } : { host: config.db.host, port: config.db.port, database: config.db.database, user: config.db.username, password: config.db.password });
+    const c = new Client({ ...(config.db.url ? { connectionString: config.db.url } : { host: config.db.host, port: config.db.port, database: config.db.database, user: config.db.username, password: config.db.password }), ssl: config.db.ssl ? { rejectUnauthorized: false } : undefined });
     await c.connect();
     try {
       const r = await c.query("select column_name from information_schema.columns where table_name = $1 and table_schema = current_schema()", [config.session.table]);

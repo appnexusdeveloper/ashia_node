@@ -23,7 +23,14 @@ if (!secret) {
   if (appEnv === 'production') console.warn('[config] APP_KEY / SESSION_SECRET not set - using a random secret (sessions will not survive a restart).');
 }
 
-const dialect = env('DB_DIALECT', env('DB_CONNECTION') === 'mysql' ? 'mysql' : (env('DB_CONNECTION') === 'sqlite' ? 'sqlite' : 'postgres'));
+const dialect = env('DB_DIALECT', env('DB_CONNECTION') === 'mysql' ? 'mysql' : (env('DB_CONNECTION') === 'sqlite' ? 'sqlite' : 'postgres')).trim().toLowerCase().replace(/^pgsql$/, 'postgres');
+const databaseUrl = env('DATABASE_URL_POOLED', env('DATABASE_URL'));
+let databaseUrlRequiresSsl = false;
+// Hosted Postgres (Render etc.) needs TLS: enable it for any non-local URL host unless DB_SSL=false is set explicitly.
+try {
+  const u = new URL(databaseUrl);
+  databaseUrlRequiresSsl = ['require', 'verify-ca', 'verify-full', 'prefer'].includes(u.searchParams.get('sslmode')) || !/^(localhost|127\.0\.0\.1|::1|\[::1\])$/.test(u.hostname);
+} catch (_) { /* absent or invalid URL is handled by the database client */ }
 
 const config = {
   paths: {
@@ -51,14 +58,14 @@ const config = {
   },
   db: {
     dialect,
-    url: env('DATABASE_URL'),
+    url: databaseUrl,
     host: env('DB_HOST', '127.0.0.1'),
     port: int(env('DB_PORT'), dialect === 'mysql' ? 3306 : 5432),
     database: env('DB_DATABASE', 'ashia_logistics'),
     username: env('DB_USERNAME', dialect === 'mysql' ? 'root' : 'postgres'),
     password: env('DB_PASSWORD', ''),
     storage: env('DB_STORAGE', path.join(root, 'storage', 'database.sqlite')), // sqlite only
-    ssl: bool(env('DB_SSL'), false),
+    ssl: bool(env('DB_SSL'), databaseUrlRequiresSsl),
     logging: bool(env('DB_LOGGING'), false),
     pool: { max: int(env('DB_POOL_MAX'), 10), min: 0, idle: 10000 },
     // source MySQL (scripts/copy-mysql-to-postgres.js)
