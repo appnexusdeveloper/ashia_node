@@ -1,0 +1,17 @@
+<div class="card">
+    <div class="card-h"><h3><%= b['title'] %></h3></div>
+    <div class="cgrid" style="grid-template-columns:repeat(auto-fill,minmax(<%= b['cols'] >= 4 ? 250 : 300 %>px,1fr))">
+        <% for (const i of b['items']) { %>
+            <div class="mini">
+                <div class="tile"><%- icon(i['icon'], {style: 'width:22px;height:22px'}) %></div>
+                <div style="flex:1;min-width:0">
+                    <b><%= i['title'] %></b><small><%= i['sub'] %></small>
+                    <div class="flex items-center">
+                        <% if (i['status']) { %><span class="pill <%= Mock.statusColor(i['status']) %>"><%= i['status'] %></span><% } %>
+                        <span class="m"><%= i['metric'] %></span>
+                    </div>
+                </div>
+            </div>
+        <% } %>
+    </div>
+</div>

@@ -1,0 +1,546 @@
+'use strict';
+/**
+ * Customer app booking flow (spec steps 9-11): reference lookups, route/cargo/price calculators and the booking-draft wizard.
+ * Prices and distances come from the admin-managed `tariffs` table (Active rows); with no matching tariff the API answers 422,
+ * it never invents a price. Submitting a draft creates a Pending booking that the admin workflow approves.
+ */
+const { sequelize } = require('../../models');
+const { ApiError, ok } = require('../../utils/apiResponse');
+const { CATALOGUE } = require('./ServiceCatalogueController');
+const { customerOf } = require('./CustomerAppController');
+const R = require('../../support/MobileReference');
+
+const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
+const one = async (sql, r) => (await q(sql, r))[0];
+const E = (field, msg) => new ApiError(422, 'The given data was invalid.', { [field]: [msg] });
+const str = (v) => (v == null ? '' : String(v).trim());
+const list = (...a) => a.map(([id, name, extra]) => ({ id, name, ...(extra || {}) }));
+
+// ── reference data (enumerations the app renders as pickers) ───────────────────────────
+const VEHICLE_CLASSES = { light: ['Light', 1.5], medium: ['Medium', 5], heavy: ['Heavy', 15], extra_heavy: ['Extra Heavy', 30] };
+const ADDONS = { insurance: ['Cargo insurance', 15000], packaging: ['Packaging', 8000], tracking_plus: ['Priority tracking', 5000], escort: ['Security escort', 60000], sms_alerts: ['SMS delivery alerts', 1000] };
+const LOADING = list(['dock', 'Loading dock'], ['forklift', 'Forklift'], ['manual', 'Manual loading'], ['crane', 'Crane']);
+const META = {
+  'delivery-types': list(['door_to_door', 'Door to door'], ['depot_to_depot', 'Depot to depot'], ['door_to_depot', 'Door to depot'], ['depot_to_door', 'Depot to door']),
+  'cargo-categories': list(['general', 'General cargo'], ['food', 'Food & beverages'], ['construction', 'Construction materials'], ['electronics', 'Electronics'], ['agricultural', 'Agricultural produce'], ['fuel_chemicals', 'Fuel & chemicals'], ['machinery', 'Machinery & equipment']),
+  'cargo-natures': list(['palletised', 'Palletised'], ['boxed', 'Boxed / crated'], ['bagged', 'Bagged'], ['loose', 'Loose / bulk'], ['liquid', 'Liquid']),
+  'special-handling': list(['fragile', 'Fragile'], ['temperature', 'Temperature controlled'], ['hazardous', 'Hazardous'], ['oversized', 'Oversized'], ['this_way_up', 'This way up']),
+  'vehicle-types': Object.entries(VEHICLE_CLASSES).map(([id, [name, cap]]) => ({ id, name, capacity_tonnes: cap })),
+  'loading-options': LOADING,
+  'unloading-options': LOADING.map((o) => ({ ...o, id: o.id })),
+  'additional-services': Object.entries(ADDONS).map(([id, [name, price]]) => ({ id, name, price_xaf: price })),
+};
+
+Object.assign(META, require('../../support/MobileReference').META);
+const WB = require('../../support/WarehouseBooking');
+Object.assign(META, WB.META);
+// lookups for the quote-only services (project / heavy, specialised / hazardous, bulk)
+const HAZ = /hazard|dangerous|explosive|flammable|toxic/i;
+const L = (a) => a.map((id) => ({ id, name: id.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()) }));
+META['heavy-cargo-types'] = [...META['specialized-cargo-types'].filter((o) => ['project', 'heavy_lift', 'oversized', 'vehicles'].includes(o.id)), ...META['cargo-categories'].filter((o) => o.id === 'machinery' || o.id === 'construction')];
+META['cargo-options'] = L(['hazardous', 'dangerous', 'oversized', 'fragile', 'temperature_controlled', 'livestock', 'high_value', 'project']);
+META['handling-options'] = [...META['lifting-requirements'], ...META['special-handling'], ...L(['escort', 'police_escort', 'night_move', 'tarpaulin'])];
+META['compliance-documents'] = L(['un_classification', 'msds', 'hazmat_permit', 'transport_permit', 'insurance_certificate', 'safety_plan', 'permit']);
+
+// ── pricing ──────────────────────────────────────────────────────────────────────────
+const norm = (s) => str(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();   // "Yaoundé" == "Yaounde"
+async function findTariff(origin, destination, classId) {
+  const cls = VEHICLE_CLASSES[classId]; if (!cls) throw E('vehicle_class', `The vehicle class must be one of: ${Object.keys(VEHICLE_CLASSES).join(', ')}.`);
+  const rows = await q("SELECT * FROM tariffs WHERE status='Active' AND vehicle_class=:c AND deleted_at IS NULL ORDER BY valid_from DESC", { c: cls[0] });
+  const a = norm(origin); const b = norm(destination);
+  const t = rows.find((r) => { const [x, y] = String(r.route).split(/\s*(?:→|->)\s*|\s+(?:-|to)\s+/i).map(norm); return (x === a && y === b) || (x === b && y === a); });
+  if (!t) throw new ApiError(422, 'No active tariff is available for this route and vehicle class.', { route: ['No active tariff is available for this route and vehicle class.'] });
+  return t;
+}
+async function price(origin, destination, classId, addons = []) {
+  const t = await findTariff(origin, destination, classId);
+  const bad = addons.filter((a) => !ADDONS[a]); if (bad.length) throw E('addons', `Unknown add-on(s): ${bad.join(', ')}.`);
+  const freight = Number(t.base_rate) + Number(t.per_km) * Number(t.distance_km);
+  const extras = [...new Set(addons)].map((a) => ({ id: a, name: ADDONS[a][0], amount: ADDONS[a][1] }));
+  const addonTotal = extras.reduce((s, x) => s + x.amount, 0);
+  return { currency: 'XAF', distance_km: t.distance_km, base_rate: Number(t.base_rate), per_km: Number(t.per_km), freight, addons: extras, total: freight + addonTotal, tariff_id: t.id };
+}
+const STOPS = { 'ndjamena|moundou': ['Guelendeng', 'Bongor', 'Kelo'], 'ndjamena|sarh': ['Guelendeng', 'Bousso', 'Kyabe'], 'ndjamena|abeche': ['Massakory', 'Ati', 'Oum Hadjer'], 'moundou|sarh': ['Kelo', 'Koumra'], 'moundou|abeche': ['Kelo', 'Bongor', 'Ati'], 'sarh|abeche': ['Kyabe', 'Mongo'] };
+const stopsFor = (a, b) => { const k = (x) => norm(x).replace(/[^a-z]/g, ''); const x = k(a); const y = k(b); return STOPS[`${x}|${y}`] || (STOPS[`${y}|${x}`] || []).slice().reverse(); };
+const need = (b,...f) => { const e = {}; f.forEach((k) => { if (!str(b[k])) e[k] = [`The ${k} field is required.`]; }); if (Object.keys(e).length) throw new ApiError(422, 'The given data was invalid.', e); };
+const parse = (v) => { if (!v) return {}; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch (e) { return {}; } };
+
+// ── drafts ───────────────────────────────────────────────────────────────────────────
+// quote-only services: every booking is created Pending with a quote request for staff to price. service id -> its draft section name
+const QUOTE_ONLY = { project_heavy: 'project', specialized_hazardous: 'hazardous', bulk: 'bulk' };
+const PARCEL_CATEGORIES = ['documents', 'clothing', 'medical', 'fragile', 'other'];
+const PARCEL_MAX_KG = 50; const PARCEL_MAX_CM = 150;
+const SECTIONS = ['route', 'cargo', 'vehicle', 'schedule', 'handling'];
+const routeComplete = (r) => !!(r && r.origin && r.destination && r.pickup_contact_name && r.pickup_contact_phone && r.pickup_address && r.delivery_contact_name && r.delivery_contact_phone && r.delivery_address);
+const APP_SECTION = { project_heavy: 'heavy', specialized_hazardous: 'specialized', bulk: 'bulk' };
+const sectionList = (data) => (WB.isWarehousing(data) ? ['warehouse', 'storage'] : data.route && APP_SECTION[data.route.service] ? ['route', 'request', APP_SECTION[data.route.service]] : SECTIONS);
+const missing = (data) => SECTIONS.filter((s) => !data[s] || (s === 'route' && !routeComplete(data.route)));
+const routeDone = (r) => !!(r && r.origin && r.destination);
+async function loadDraft(req, c, open = true) {
+  const id = parseInt(req.params.id, 10);
+  const d = id && await one('SELECT * FROM booking_drafts WHERE id=:i AND customer_id=:c', { i: id, c: c.id });
+  if (!d) throw new ApiError(404, 'Draft not found.');
+  if (open && d.status !== 'Draft') throw new ApiError(409, 'This booking has already been submitted.', {}, 'CONFLICT');
+  return { ...d, data: parse(d.data) };
+}
+const saveDraft = async (d, patch) => {
+  const data = { ...d.data, ...patch };
+  await sequelize.query('UPDATE booking_drafts SET data=:j, updated_at=:t WHERE id=:i', { replacements: { j: JSON.stringify(data), t: new Date(), i: d.id } });
+  return { id: d.id, status: d.status, sections_done: sectionList(data).filter((s) => data[s]), data };
+};
+const PR = require('../../support/ParcelRates');
+const ps = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+async function distanceKm(origin, destination) {
+  for (const k of Object.keys(VEHICLE_CLASSES)) { try { return Number((await findTariff(origin, destination, k)).distance_km); } catch (e) { /* next class */ } }
+  return null;
+}
+/** Parcel price with an add-on list; throws a 422 ApiError when there is no route distance (manual quote) or the level is not offered. */
+async function parcelPrice({ origin, destination, weight_kg, dimensions, service_level, addons = [] }) {
+  const km = await distanceKm(origin, destination);
+  if (km === null) throw new ApiError(422, 'No active route found between these locations.', { route: ['No active route found between these locations.'] });
+  let r; try { r = PR.price({ km, weight_kg, dimensions, service_level }); } catch (e) { throw E('service_level', e.message); }
+  const bad = addons.filter((a) => !ADDONS[a]); if (bad.length) throw E('addons', `Unknown add-on(s): ${bad.join(', ')}.`);
+  const extras = [...new Set(addons)].map((a) => ({ id: a, name: ADDONS[a][0], amount: ADDONS[a][1] }));
+  return { currency: 'XAF', pricing_model: 'parcel', distance_km: km, zone: r.zone, weight_band_kg: r.band_kg, chargeable_kg: r.chargeable_kg, service_level, base_rate: r.base, level_multiplier: r.multiplier, freight: r.freight, addons: extras, total: r.freight + extras.reduce((t, x) => t + x.amount, 0), tariff_id: null, source: 'parcel' };
+}
+/**
+ * Project/Heavy, Specialised/Hazardous and Bulk: PATCH { request: {origin, destination, pickup_date, cargo_description, weight_kg, contact_name,
+ * contact_phone, notes?, pickup_address?, delivery_address?} } (flat fields also accepted) and { <section>: {...service-specific...} }.
+ * The common fields fill the standard draft sections, so review / documents / submit work as usual; submit always raises a quote request.
+ */
+const SEC_ALIAS = { project: 'heavy', hazardous: 'specialized' };   // the app's section keys; stored under the canonical key
+async function saveQuoteOnly(d, b, sec) {
+  const alias = SEC_ALIAS[sec]; if (alias && b[alias] !== undefined && b[sec] === undefined) b = { ...b, [sec]: b[alias] };
+  if (sec === 'hazardous' && b[sec] && typeof b[sec] === 'object' && !Array.isArray(b[sec])) {   // documents already uploaded to this draft count as provided
+    const up = (await q("SELECT doc_type FROM draft_files WHERE draft_id=:d AND doc_type IS NOT NULL", { d: d.id })).map((x) => x.doc_type);
+    if (up.length) b = { ...b, [sec]: { ...b[sec], compliance_documents: [...new Set([...(Array.isArray(b[sec].compliance_documents) ? b[sec].compliance_documents : []), ...up.filter((c2) => META['compliance-documents'].some((o) => o.id === c2))])] } };
+  }
+  const prev = d.data.request || {}; const r = { ...prev, ...(b.request || {}) };
+  for (const k of ['origin', 'destination', 'pickup_date', 'cargo_description', 'weight_kg', 'contact_name', 'contact_phone', 'notes', 'pickup_address', 'delivery_address']) if (b[k] !== undefined) r[k] = b[k];
+  const e = {}; const s2 = (v) => str(v);
+  if (r.origin !== undefined && !s2(r.origin)) e.origin = ['The origin is required.']; if (r.destination !== undefined && !s2(r.destination)) e.destination = ['The destination is required.'];
+  if (s2(r.origin) && s2(r.destination) && norm(r.origin) === norm(r.destination)) e.destination = ['The destination must differ from the origin.'];
+  if (r.pickup_date !== undefined && (!/^\d{4}-\d{2}-\d{2}$/.test(s2(r.pickup_date)) || Number.isNaN(Date.parse(r.pickup_date)))) e.pickup_date = ['A valid pickup_date (YYYY-MM-DD) is required.']; else if (r.pickup_date && s2(r.pickup_date) < new Date().toISOString().slice(0, 10)) e.pickup_date = ['The pickup date cannot be in the past.'];
+  if (r.cargo_description !== undefined && !s2(r.cargo_description)) e.cargo_description = ['The cargo description is required.'];
+  if (r.weight_kg !== undefined && !(Number(r.weight_kg) > 0)) e.weight_kg = ['The weight must be a positive number.'];
+  if (r.contact_name !== undefined && !s2(r.contact_name)) e.contact_name = ['The contact name is required.'];
+  if (r.contact_phone !== undefined && !/^\+?[0-9][0-9 ()-]{6,18}$/.test(s2(r.contact_phone))) e.contact_phone = ['A valid contact phone is required.'];
+  if (b[sec] !== undefined && (typeof b[sec] !== 'object' || Array.isArray(b[sec]) || !b[sec])) e[sec] = ['The section must be an object.'];
+  else if (b[sec]) {
+    const x = b[sec]; const pos = (k, label) => { if (x[k] !== undefined && !(Number(x[k]) > 0)) e[`${sec}.${k}`] = [`The ${label} must be a positive number.`]; };
+    const arr = (k) => { if (x[k] !== undefined && !Array.isArray(x[k])) e[`${sec}.${k}`] = [`${k} must be a list.`]; };
+    const ids = (k) => META[k].map((o) => o.id); const one = (k, key, label) => { if (x[key] !== undefined && !ids(k).includes(s2(x[key]))) e[`${sec}.${key}`] = [`Unknown ${label}. Use one of: ${ids(k).join(', ')}.`]; };
+    const codes = (key, k, label) => { if (Array.isArray(x[key])) { const bad = x[key].map(s2).filter((c) => !ids(k).includes(c)); if (bad.length) e[`${sec}.${key}`] = [`Unknown ${label}: ${bad.join(', ')}.`]; } };
+    if (sec === 'project') { one('heavy-cargo-types', 'cargo_type', 'cargo type'); pos('weight_kg', 'weight'); pos('length_m', 'length'); pos('width_m', 'width'); pos('height_m', 'height'); arr('handling'); codes('handling', 'handling-options', 'handling option(s)'); }
+    if (sec === 'hazardous') {
+      if (b.specialized !== undefined && !s2(x.nature)) e['hazardous.nature'] = ['Choose the nature of the cargo.']; else one('cargo-options', 'nature', 'nature');
+      arr('compliance_documents'); codes('compliance_documents', 'compliance-documents', 'compliance document(s)');
+      if (!e['hazardous.nature'] && HAZ.test(s2(x.nature))) { const have = Array.isArray(x.compliance_documents) ? x.compliance_documents.map(s2) : []; const miss = ['un_classification', 'msds'].filter((c) => !have.includes(c)); if (miss.length) e['hazardous.compliance_documents'] = [`Hazardous cargo requires: ${miss.join(', ')}.`]; }
+    }
+    if (sec === 'bulk') { one('bulk-cargo-types', 'bulk_type', 'bulk type'); pos('volume', 'volume'); if (x.volume_unit !== undefined && !['ton', 'm3'].includes(s2(x.volume_unit))) e['bulk.volume_unit'] = ['The unit must be ton or m3.']; arr('additional_services'); codes('additional_services', 'additional-services', 'additional service(s)'); }
+  }
+  if (Object.keys(e).length) throw new ApiError(422, 'The given data was invalid.', e);
+  const patch = { request: r };
+  if (b[sec] !== undefined) { patch[sec] = b[sec]; if (SEC_ALIAS[sec]) patch[SEC_ALIAS[sec]] = b[sec]; }
+  const route = { ...(d.data.route || {}) };
+  if (r.origin) route.origin = s2(r.origin); if (r.destination) route.destination = s2(r.destination);
+  if (route.origin) route.pickup_address = s2(r.pickup_address) || route.pickup_address || route.origin; if (route.destination) route.delivery_address = s2(r.delivery_address) || route.delivery_address || route.destination;
+  if (r.contact_name) { route.pickup_contact_name = s2(r.contact_name); route.delivery_contact_name = s2(r.contact_name); }
+  if (r.contact_phone) { route.pickup_contact_phone = s2(r.contact_phone); route.delivery_contact_phone = s2(r.contact_phone); }
+  patch.route = route;
+  // the quote-only forms do not fill the road-freight cargo section: derive it. weight = request.weight_kg, else heavy.weight_kg, else bulk volume (1 ton = 1000 kg; 1 m3 = 1000 kg), else 1 kg (the quote is priced by staff)
+  const sx = patch[sec] || d.data[sec] || {}; const volKg = Number(sx.volume) > 0 ? Number(sx.volume) * 1000 : 0;
+  const wkg = Number(r.weight_kg) > 0 ? Number(r.weight_kg) : (Number(sx.weight_kg) > 0 ? Number(sx.weight_kg) : (volKg || 1));
+  if (s2(r.cargo_description)) patch.cargo = { category: 'general', nature: null, description: s2(r.cargo_description).slice(0, 255), weight_kg: wkg, quantity: 1, special_handling: sec === 'hazardous' ? ['hazardous'] : [], packages: [] };
+  if (r.pickup_date) patch.schedule = { pickup_date: s2(r.pickup_date), slot: null };
+  patch.vehicle = { vehicle_class: 'heavy', name: VEHICLE_CLASSES.heavy[0] }; patch.handling = { loading: 'manual', unloading: 'manual', instructions: s2(r.notes).slice(0, 255) };
+  return saveDraft(d, patch);
+}
+async function draftPrice(data) {
+  if (data.parcel || (data.route && data.route.service === 'parcel_express')) {   // parcels never use the truck tariff, whichever steps the app used to fill the draft
+    const pc = data.parcel || {}; const pk = (data.cargo && data.cargo.packages && data.cargo.packages[0]) || {};
+    const dimensions = pc.dimensions || { length_cm: ps(pk.length_m) * 100, width_cm: ps(pk.width_m) * 100, height_cm: ps(pk.height_m) * 100 };
+    return parcelPrice({ origin: data.route.origin, destination: data.route.destination, weight_kg: pc.weight_kg !== undefined ? pc.weight_kg : (data.cargo && data.cargo.weight_kg), dimensions, service_level: pc.service_level || (data.schedule && data.schedule.service_level) || 'standard', addons: data.addons || [] });
+  }
+  return price(data.route.origin, data.route.destination, data.vehicle.vehicle_class, data.addons || []);
+}
+
+function routeSection(b, prev = {}) {
+  const m = { ...prev, ...b }; const pickup = { ...(prev.pickup || {}), ...(b.pickup || {}) }; const delivery = { ...(prev.delivery || {}), ...(b.delivery || {}) };
+  need(m, 'service');                                   // origin / destination may be added later via PATCH (pickup is captured first)
+  if (!CATALOGUE.some((s) => s.id === m.service)) throw E('service', 'Unknown service.');
+  const origin = str(b.origin || b.pickup_city || pickup.city || prev.origin); const destination = str(b.destination || b.delivery_city || delivery.city || prev.destination);
+  if (origin && destination && norm(origin) === norm(destination)) throw E('destination', 'The destination must differ from the origin.');
+  const dt = m.delivery_type || 'door_to_door';
+  if (!META['delivery-types'].some((x) => x.id === dt)) throw E('delivery_type', 'Unknown delivery type.');
+  return {
+    service: m.service,
+    origin,
+    destination,
+    pickup_address: str(b.pickup_address || pickup.address || prev.pickup_address),
+    pickup_contact_name: str(b.pickup_contact_name || pickup.contact_name || pickup.name || prev.pickup_contact_name),
+    pickup_contact_phone: str(b.pickup_contact_phone || pickup.contact_phone || pickup.phone || prev.pickup_contact_phone),
+    pickup_country: str(b.pickup_country || pickup.country || prev.pickup_country),
+    delivery_address: str(b.delivery_address || delivery.address || prev.delivery_address),
+    delivery_contact_name: str(b.delivery_contact_name || delivery.contact_name || delivery.name || prev.delivery_contact_name),
+    delivery_contact_phone: str(b.delivery_contact_phone || delivery.contact_phone || delivery.phone || prev.delivery_contact_phone),
+    delivery_country: str(b.delivery_country || delivery.country || prev.delivery_country),
+    delivery_type: dt,
+  };
+}
+
+function routeErrors(r) {
+  const e = {};
+  for (const [k, label] of [['origin', 'Pickup city'], ['pickup_contact_name', 'Pickup contact name'], ['pickup_contact_phone', 'Pickup contact phone'], ['pickup_address', 'Pickup address'], ['destination', 'Delivery city'], ['delivery_contact_name', 'Delivery contact name'], ['delivery_contact_phone', 'Delivery contact phone'], ['delivery_address', 'Delivery address']]) {
+    if (!str(r && r[k])) e[`route.${k}`] = [`${label} is required.`];
+  }
+  return e;
+}
+
+function requiredErrors(data) {
+  const e = routeErrors(data.route);
+  if (!data.cargo || !str(data.cargo.description)) e['cargo.description'] = ['Cargo description is required.'];
+  if (!data.cargo || !Number.isFinite(Number(data.cargo.weight_kg)) || !(Number(data.cargo.weight_kg) > 0)) e['cargo.weight_kg'] = ['The weight must be a positive number.'];
+  if (!data.cargo || !Number.isInteger(Number(data.cargo.quantity)) || Number(data.cargo.quantity) < 1) e['cargo.quantity'] = ['The package quantity must be a whole number greater than zero.'];
+  if (!data.vehicle || !VEHICLE_CLASSES[data.vehicle.vehicle_class]) e['vehicle.vehicle_class'] = ['Select a valid vehicle class.'];
+  if (!data.schedule || !data.schedule.pickup_date) e['schedule.pickup_date'] = ['A pickup date is required.'];
+  if (!data.handling || !data.handling.loading) e['handling.loading'] = ['Select a loading option.'];
+  if (!data.handling || !data.handling.unloading) e['handling.unloading'] = ['Select an unloading option.'];
+  return e;
+}
+
+/** A warehousing booking: no pickup/delivery; the warehouse is the place, the storage start date is the booking date. */
+async function persistWarehousing(tx, customerId, x, p, svc) {
+  const t = new Date(); const w = x.warehouse; const st = x.storage;
+  const [{ n }] = await q('SELECT COALESCE(MAX(id), 0) n FROM bookings');
+  const number = `BKG-${92000 + Number(n) + 1}-${Date.now().toString(36).slice(-3).toUpperCase()}`;
+  const desc = `Storage ${st.space} ${st.space_unit} · ${w.storage_type} · ${st.duration_months} month(s) at ${w.name}`.slice(0, 255);
+  await sequelize.query(`INSERT INTO bookings (number, customer_id, service, origin, destination, pickup_date, amount, status, cargo_description, weight_kg, pickup_address, delivery_address, handling, load_type,
+     booking_type, booking_date, approval_status, payment_status, transport_mode, currency, total_packages, created_at, updated_at)
+    VALUES (:n,:c,:sv,:o,:d,:p,:a,'Pending',:cd,0,:pa,:da,:h,NULL,'Domestic Freight',:bd,'Not Submitted','Unpaid',NULL,:cur,1,:t,:t)`,
+  { transaction: tx, replacements: { n: number, c: customerId, sv: svc.name, o: w.city || w.name, d: w.name, p: st.start_date, a: p.total, cd: desc, pa: w.address || w.name, da: w.address || w.name, h: st.handling_requests.join(', ').slice(0, 190) || null, bd: t.toISOString().slice(0, 10), cur: p.currency, t } });
+  const [b] = await sequelize.query('SELECT id FROM bookings WHERE number=:n', { transaction: tx, replacements: { n: number }, type: 'SELECT' }); const id = b.id;
+  for (const type of ['Pickup', 'Delivery']) await sequelize.query('INSERT INTO booking_addresses (booking_id,type,name,phone,country,city,address,scheduled_date,scheduled_time,created_at,updated_at) VALUES (:id,:type,:name,NULL,NULL,:city,:address,:date,NULL,:t,:t)', { transaction: tx, replacements: { id, type, name: w.name, city: w.city || null, address: w.address || w.name, date: type === 'Pickup' ? st.start_date : null, t } });
+  await sequelize.query("INSERT INTO booking_cargo_details (booking_id,description,category,packages,weight,weight_unit,extra,created_at,updated_at) VALUES (:id,:d,'storage',1,0,'kg',:x,:t,:t)", { transaction: tx, replacements: { id, d: desc, x: JSON.stringify({ warehouse: w, storage: st }), t } });
+  await sequelize.query('INSERT INTO booking_pricing (booking_id,version,is_current,freight,additional,total,currency,source,tariff_id,locked,created_at,updated_at) VALUES (:id,1,:cur,:f,:ad,:tot,:c,:src,NULL,false,:t,:t)', { transaction: tx, replacements: { id, cur: true, f: p.storage_fee, ad: p.handling_total, tot: p.total, c: p.currency, src: 'warehouse', t } });
+  if (x.id) await sequelize.query("UPDATE booking_drafts SET status='Submitted', booking_id=:b, updated_at=:t WHERE id=:i", { transaction: tx, replacements: { b: id, t, i: x.id } });
+  return { id, number, status: 'Pending', amount: p.total, currency: p.currency, service: svc.name };
+}
+
+async function persistBooking(tx, customerId, x, p, svc) {
+  const t = new Date();
+  const [{ n }] = await q('SELECT COALESCE(MAX(id), 0) n FROM bookings'); // MAX(id), never COUNT: counts shrink after deletes and would reuse numbers
+  const number = `BKG-${92000 + Number(n) + 1}-${Date.now().toString(36).slice(-3).toUpperCase()}`;
+  const route = x.route; const cargo = x.cargo; const vehicle = x.vehicle; const schedule = x.schedule; const handling = x.handling || {};
+  const bookingType = svc.group === 'international' ? 'International Freight' : 'Domestic Freight';
+  const mode = bookingType === 'International Freight' ? null : 'Road';
+  await sequelize.query(`INSERT INTO bookings
+    (number, customer_id, service, origin, destination, pickup_date, amount, status, cargo_description, weight_kg, pickup_address, delivery_address, handling, load_type,
+     booking_type, booking_date, approval_status, payment_status, transport_mode, currency, total_packages, created_at, updated_at)
+    VALUES (:n,:c,:sv,:o,:d,:p,:a,'Pending',:cd,:w,:pa,:da,:h,:lt,:bt,:bd,'Not Submitted','Unpaid',:tm,:cur,:pk,:t,:t)`,
+  { transaction: tx, replacements: { n: number, c: customerId, sv: svc.name.slice(0, 40), o: route.origin, d: route.destination, p: schedule.pickup_date, a: p.total,
+    cd: cargo.description, w: cargo.weight_kg, pa: route.pickup_address, da: route.delivery_address,
+    h: [ ...(cargo.special_handling || []), handling.loading ].filter(Boolean).join(', ').slice(0, 24), lt: vehicle.vehicle_class === 'light' ? 'LTL' : 'FTL',
+    bt: bookingType, bd: t.toISOString().slice(0, 10), tm: mode, cur: p.currency, pk: cargo.quantity, t } });
+  const [b] = await sequelize.query('SELECT id FROM bookings WHERE number=:n', { transaction: tx, replacements: { n: number }, type: 'SELECT' });
+  const id = b.id;
+  for (const a of [
+    { type: 'Pickup', name: route.pickup_contact_name, phone: route.pickup_contact_phone, country: route.pickup_country, city: route.origin, address: route.pickup_address, date: schedule.pickup_date, time: null },
+    { type: 'Delivery', name: route.delivery_contact_name, phone: route.delivery_contact_phone, country: route.delivery_country, city: route.destination, address: route.delivery_address, date: null, time: null },
+  ]) {
+    await sequelize.query(`INSERT INTO booking_addresses (booking_id,type,name,phone,country,city,address,scheduled_date,scheduled_time,created_at,updated_at)
+      VALUES (:id,:type,:name,:phone,:country,:city,:address,:date,:time,:t,:t)`, { transaction: tx, replacements: { id, ...a, t } });
+  }
+  await sequelize.query(`INSERT INTO booking_cargo_details (booking_id,description,category,packages,weight,weight_unit,extra,created_at,updated_at)
+    VALUES (:id,:description,:category,:quantity,:weight,'kg',:extra,:t,:t)`,
+  { transaction: tx, replacements: { id, description: cargo.description, category: cargo.category, quantity: cargo.quantity, weight: cargo.weight_kg,
+    extra: JSON.stringify({ nature: cargo.nature, special_handling: cargo.special_handling, packages: cargo.packages, service_details: x.project || x.hazardous || x.bulk || null, parcel: x.parcel || null, pricing: p.pricing_model === 'parcel' ? { service_level: p.service_level, zone: p.zone, weight_band_kg: p.weight_band_kg, chargeable_kg: p.chargeable_kg, distance_km: p.distance_km, base_rate: p.base_rate, level_multiplier: p.level_multiplier, freight: p.freight } : null }), t } });
+  await sequelize.query(`INSERT INTO booking_transport_requirements (booking_id,transport_mode,vehicle_type,load_type,handling,loading_equipment,unloading_equipment,created_at,updated_at)
+    VALUES (:id,:mode,:vehicle,:load_type,:handling,:loading,:unloading,:t,:t)`,
+  { transaction: tx, replacements: { id, mode, vehicle: vehicle.name, load_type: vehicle.vehicle_class === 'light' ? 'LTL' : 'FTL',
+    handling: handling.instructions || null, loading: handling.loading || null, unloading: handling.unloading || null, t } });
+  await sequelize.query(`INSERT INTO booking_pricing (booking_id,version,is_current,freight,additional,total,currency,source,tariff_id,locked,created_at,updated_at)
+    VALUES (:id,1,:current,:freight,:additional,:total,:currency,:source,:tariff,false,:t,:t)`,
+  { transaction: tx, replacements: { id, current: true, freight: p.freight, additional: p.addons.reduce((sum, item) => sum + Number(item.amount), 0),
+    total: p.total, currency: p.currency, tariff: p.tariff_id || null, source: p.manual ? 'manual' : (p.source || 'tariff'), t } });
+  if (schedule.slot) {
+    await sequelize.query('UPDATE booking_addresses SET scheduled_time=:time, updated_at=:t WHERE booking_id=:id AND type=:type',
+      { transaction: tx, replacements: { time: schedule.slot.split('-')[0], t, id, type: 'Pickup' } });
+  }
+  if (x.id) await sequelize.query("UPDATE booking_drafts SET status='Submitted', booking_id=:b, updated_at=:t WHERE id=:i",
+    { transaction: tx, replacements: { b: id, t, i: x.id } });
+  return { id, number, status: 'Pending', amount: Number(p.total), currency: p.currency };
+}
+
+const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUser));
+
+module.exports = {
+  price, META,
+  meta(req, res) {
+    const rows = META[req.params.key];
+    if (!rows) throw new ApiError(404, 'Unknown lookup.');
+    const s = norm(req.query.search); ok(res, (s ? rows.filter((r) => norm(r.name).includes(s) || norm(r.id).includes(s)) : rows).map((r) => ({ ...r, code: r.id, label: r.name, description: r.description || null, ...(req.params.key === 'compliance-documents' ? { required: ['un_classification', 'msds'].includes(r.id) } : {}) })));
+  },
+
+  async availability(req, res) {
+    const src = { ...req.query, ...(req.body || {}) };   // GET query or POST body
+    need(src, 'origin', 'destination');
+    const cls = Object.entries(VEHICLE_CLASSES).map(([id, [name]]) => ({ id, name }));
+    const open = [];
+    for (const c of cls) { try { const t = await findTariff(src.origin, src.destination, c.id); open.push({ ...c, distance_km: t.distance_km }); } catch (e) { /* no tariff for this class */ } }
+    ok(res, { available: open.length > 0, vehicle_classes: open });
+  },
+
+  async popularRoutes(req, res) {
+    const rows = await q("SELECT route, MIN(distance_km) distance_km, MIN(base_rate) from_rate FROM tariffs WHERE status='Active' AND deleted_at IS NULL GROUP BY route ORDER BY route LIMIT 10");
+    ok(res, rows.map((r) => { const [origin, destination] = String(r.route).split(/\s*(?:→|->)\s*/); return { origin, destination, distance_km: Number(r.distance_km), from_rate_xaf: Number(r.from_rate), currency: 'XAF' }; }));
+  },
+
+  /** POST /parcel/quote {origin, destination, weight_kg, dimensions, [addons]} -> price per service level (or one level via service_level). */
+  async parcelQuote(req, res) {
+    const b = req.body || {}; need(b, 'origin', 'destination');
+    const dim = b.dimensions && typeof b.dimensions === 'object' ? b.dimensions : b; const dimensions = { length_cm: ps(dim.length_cm), width_cm: ps(dim.width_cm), height_cm: ps(dim.height_cm) };
+    if (!(ps(b.weight_kg) > 0)) throw E('weight_kg', 'The weight must be a positive number.');
+    const levels = b.service_level ? [str(b.service_level)] : Object.keys(PR.LEVELS); const out = [];
+    for (const id of levels) {
+      if (!PR.LEVELS[id]) throw E('service_level', `The service level must be one of: ${Object.keys(PR.LEVELS).join(', ')}.`);
+      try { const p = await parcelPrice({ origin: str(b.origin), destination: str(b.destination), weight_kg: ps(b.weight_kg), dimensions, service_level: id, addons: Array.isArray(b.addons) ? b.addons : [] }); out.push({ service_level: id, name: PR.LEVELS[id].name, eta: PR.LEVELS[id].days, available: true, ...p }); }
+      catch (e) { if (b.service_level || !(e instanceof ApiError) || e.status !== 422 || (e.fieldErrors && e.fieldErrors.route)) throw e; out.push({ service_level: id, name: PR.LEVELS[id].name, eta: PR.LEVELS[id].days, available: false, reason: (e.fieldErrors && e.fieldErrors.service_level && e.fieldErrors.service_level[0]) || e.message }); }
+    }
+    ok(res, { origin: str(b.origin), destination: str(b.destination), weight_kg: ps(b.weight_kg), chargeable_kg: Math.round(PR.chargeable(ps(b.weight_kg), dimensions) * 100) / 100, currency: 'XAF', levels: out });
+  },
+
+  async routeCalc(req, res) {
+    const b = req.body || {}; need(b, 'origin', 'destination');
+    const t = await findTariff(b.origin, b.destination, b.vehicle_class || 'heavy').catch(async () => { for (const k of Object.keys(VEHICLE_CLASSES)) { try { return await findTariff(b.origin, b.destination, k); } catch (e) { /* next */ } } throw new ApiError(422, 'No active route found between these locations.', { route: ['No active route found between these locations.'] }); });
+    const km = Number(t.distance_km);
+    ok(res, { origin: str(b.origin), destination: str(b.destination), distance_km: km, eta_hours: Math.ceil(km / 50), transit_days: Math.max(1, Math.ceil(km / 400)), stops: stopsFor(b.origin, b.destination), base_price: Number(t.base_rate), per_km: Number(t.per_km), estimated_price: Number(t.base_rate) + Number(t.per_km) * km, currency: 'XAF', tariff_id: t.id });
+  },
+
+  cargoCalc(req, res) {
+    const b = req.body || {}; const e = {};
+    const n = (k) => { const v = Number(b[k]); if (!(v > 0)) e[k] = [`The ${k} must be a positive number.`]; return v; };
+    const l = n('length_m'); const w = n('width_m'); const h = n('height_m'); const qty = b.quantity === undefined ? 1 : Number(b.quantity);
+    if (!(qty >= 1) || !Number.isInteger(qty)) e.quantity = ['The quantity must be a whole number of at least 1.'];
+    if (Object.keys(e).length) throw new ApiError(422, 'The given data was invalid.', e);
+    ok(res, { unit_volume_m3: +(l * w * h).toFixed(3), quantity: qty, total_volume_m3: +(l * w * h * qty).toFixed(3) });
+  },
+
+  async vehicleAvailability(req, res) {
+    const rows = await q("SELECT type, COUNT(*) n FROM vehicles WHERE status='Available' AND deleted_at IS NULL GROUP BY type");
+    ok(res, Object.entries(VEHICLE_CLASSES).map(([id, [name, cap]]) => ({ id, name, capacity_tonnes: cap, available: rows.filter((r) => norm(r.type).includes(norm(name))).reduce((s, r) => s + Number(r.n), 0) })));
+  },
+
+  slots(req, res) {
+    const date = str(req.query.date);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) throw E('date', 'A valid date (YYYY-MM-DD) is required.');
+    const now = new Date(); const today = now.toISOString().slice(0, 10);
+    if (date < today) throw E('date', 'The date cannot be in the past.');
+    const all = [['08:00', '10:00'], ['10:00', '12:00'], ['13:00', '15:00'], ['15:00', '17:00']];
+    ok(res, { date, slots: all.filter(([s]) => date > today || Number(s.slice(0, 2)) > now.getUTCHours()).map(([from, to]) => ({ id: `${from}-${to}`, from, to })) });
+  },
+
+  async quoteCalc(req, res) {
+    const b = req.body || {}; need(b, 'origin', 'destination', 'vehicle_class');
+    const result = await price(b.origin, b.destination, b.vehicle_class, Array.isArray(b.addons) ? b.addons : []);
+    if (!(Number.isFinite(result.total) && result.total > 0)) throw E('route', 'The configured tariff does not produce a positive total.');
+    ok(res, result);
+  },
+
+  createDraft: wrap(async (req, res, c) => {
+    const route = routeSection(req.body || {});
+    const t = new Date();
+    await sequelize.query("INSERT INTO booking_drafts (customer_id, status, data, created_at, updated_at) VALUES (:c,'Draft',:j,:t,:t)", { replacements: { c: c.id, j: JSON.stringify({ route }), t } });
+    const [d] = await q('SELECT id FROM booking_drafts WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id });
+    ok(res, { id: d.id, status: 'Draft', sections_done: ['route'], data: { route } }, 'Draft created.', 201);
+  }),
+
+  listDrafts: wrap(async (req, res, c) => {
+    const sc = str(req.query.service_code);
+    const rows = await q("SELECT id, status, data, updated_at FROM booking_drafts WHERE customer_id=:c AND status='Draft' ORDER BY updated_at DESC, id DESC LIMIT 100", { c: c.id });
+    ok(res, rows.map((r) => ({ r, data: parse(r.data) })).filter(({ data }) => !sc || (data.route && data.route.service === sc)).map(({ r, data }) => {
+      const rt = data.route || {};
+      return { id: r.id, service_code: rt.service || null, status: r.status, sections_done: sectionList(data).filter((x) => data[x]), updated_at: r.updated_at, summary: [rt.origin, rt.destination].filter(Boolean).join(' → ') || 'Draft booking' };
+    }));
+  }),
+
+  getDraft: wrap(async (req, res, c) => { const d = await loadDraft(req, c, false); ok(res, { id: d.id, status: d.status, sections_done: sectionList(d.data).filter((s) => d.data[s]), data: d.data }); }),
+
+  updateDraft: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); const b = req.body || {};
+    if (WB.isWarehousing(d.data) && (b.warehouse || b.storage)) {   // warehousing sections may also arrive via PATCH { warehouse: {...} } / { storage: {...} }
+      const patch = {};
+      if (b.warehouse) patch.warehouse = await WB.warehouseSection(b.warehouse);
+      if (b.storage) patch.storage = WB.storageSection({ start_date: (d.data.storage || {}).start_date, ...b.storage }, patch.warehouse || d.data.warehouse);
+      return ok(res, await saveDraft(d, patch), 'Draft updated.');
+    }
+    const qsec = QUOTE_ONLY[(d.data.route || {}).service];
+    if (qsec && (b.request || b[qsec] || b[SEC_ALIAS[qsec]] || ['origin', 'destination', 'pickup_date', 'cargo_description', 'weight_kg', 'contact_name', 'contact_phone', 'notes'].some((k) => b[k] !== undefined))) return ok(res, await saveQuoteOnly(d, b, qsec), 'Draft updated.');
+    ok(res, await saveDraft(d, { route: routeSection(b, d.data.route) }), 'Draft updated.');
+  }),
+
+  /** Warehousing: PUT .../drafts/:id/warehouse { warehouse_id, storage_type } */
+  saveWarehouse: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); if (!WB.isWarehousing(d.data)) throw E('service', 'This draft is not a warehousing booking.');
+    const warehouse = await WB.warehouseSection(req.body || {});
+    ok(res, await saveDraft(d, { warehouse }), 'Warehouse saved.');
+  }),
+
+  /** Warehousing: PUT .../drafts/:id/storage { space, space_unit, duration, duration_months?, conditions[], handling_requests[], start_date? } */
+  saveStorage: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); if (!WB.isWarehousing(d.data)) throw E('service', 'This draft is not a warehousing booking.');
+    const storage = WB.storageSection(req.body || {}, d.data.warehouse);
+    ok(res, await saveDraft(d, { storage }), 'Storage requirements saved.');
+  }),
+
+  saveCargo: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); const b = { ...(req.body || {}) };
+    // optional packages[]: [{ quantity, weight_kg, length_m, width_m, height_m }] -> totals (weight_kg/quantity may also be sent directly)
+    const pk = Array.isArray(b.packages) ? b.packages.filter((p) => p && typeof p === 'object') : [];
+    if (pk.length) {
+      if (pk.some((p) => p.quantity !== undefined && (!Number.isInteger(Number(p.quantity)) || Number(p.quantity) < 1))) throw E('quantity', 'Each package quantity must be a whole number greater than zero.');
+      b.quantity = pk.reduce((s, p) => s + (p.quantity === undefined ? 1 : Number(p.quantity)), 0);
+      if (!(Number(b.weight_kg) > 0)) b.weight_kg = pk.reduce((s, p) => s + Number(p.weight_kg || 0) * (Number(p.quantity) > 0 ? Math.floor(Number(p.quantity)) : 1), 0);
+    }
+    need(b, 'category', 'description');
+    if (!META['cargo-categories'].some((x) => x.id === b.category)) throw E('category', 'Unknown cargo category.');
+    if (b.nature && !META['cargo-natures'].some((x) => x.id === b.nature)) throw E('nature', 'Unknown cargo nature.');
+    if (!Number.isFinite(Number(b.weight_kg)) || !(Number(b.weight_kg) > 0)) throw E('weight_kg', 'The weight must be a positive number.');
+    const quantity = b.quantity !== undefined ? b.quantity : (b.package_count !== undefined ? b.package_count : (Array.isArray(b.packages) ? undefined : b.packages));
+    if (!Number.isInteger(Number(quantity)) || Number(quantity) < 1) throw E('quantity', 'The package quantity must be a whole number greater than zero.');
+    const sh = Array.isArray(b.special_handling) ? b.special_handling : [];
+    const badSh = sh.filter((x) => !META['special-handling'].some((o) => o.id === x)); if (badSh.length) throw E('special_handling', `Unknown option(s): ${badSh.join(', ')}.`);
+    const cargo = { category: b.category, nature: b.nature || null, description: str(b.description).slice(0, 255), weight_kg: Number(b.weight_kg), quantity: Number(quantity), special_handling: sh, packages: pk };
+    if (d.data.vehicle && cargo.weight_kg > VEHICLE_CLASSES[d.data.vehicle.vehicle_class][1] * 1000) throw E('weight_kg', 'The weight exceeds the capacity of the selected vehicle; change the vehicle first.');
+    ok(res, await saveDraft(d, { cargo }), 'Cargo saved.');
+  }),
+
+  /**
+   * Parcel form: PUT /customer/bookings/drafts/:id/parcel. Validates the parcel fields and fills the draft's route / cargo / vehicle / schedule /
+   * handling sections, so the normal POST /drafts/:id/submit then works (tariff-priced, or a quote request when the route has no tariff).
+   */
+  saveParcel: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); const b = req.body || {}; const e = {}; const prev = d.data.route || {};
+    const add = (k, m) => { e[k] = [m]; };
+    const origin = str(b.origin) || prev.origin; const destination = str(b.destination) || prev.destination;
+    const pickupAddr = str(b.pickup_address) || prev.pickup_address; const deliveryAddr = str(b.delivery_address) || prev.delivery_address;
+    if (!origin) add('origin', 'Pickup city is required.'); if (!destination) add('destination', 'Delivery city is required.');
+    if (origin && destination && norm(origin) === norm(destination)) add('destination', 'The destination must differ from the origin.');
+    if (!pickupAddr) add('pickup_address', 'Pickup address is required.'); if (!deliveryAddr) add('delivery_address', 'Delivery address is required.');
+    if (!str(b.receiver_name)) add('receiver_name', 'The receiver name is required.');
+    if (!/^\+?[0-9][0-9 ()-]{6,18}$/.test(str(b.receiver_phone))) add('receiver_phone', 'A valid receiver phone number is required.');
+    const cats = [...META['cargo-categories'].map((x) => x.id), ...PARCEL_CATEGORIES];
+    if (!str(b.category)) add('category', 'The category is required.'); else if (!cats.includes(str(b.category))) add('category', `The category must be one of: ${cats.join(', ')}.`);
+    const w = Number(b.weight_kg); if (!Number.isFinite(w) || !(w > 0)) add('weight_kg', 'The weight must be a positive number.'); else if (w > PARCEL_MAX_KG) add('weight_kg', `Parcels are limited to ${PARCEL_MAX_KG} kg; use Road Freight for heavier consignments.`);
+    const dim = b.dimensions && typeof b.dimensions === 'object' ? b.dimensions : b; const dims = {};
+    for (const [k, alt] of [['length_cm', 'length'], ['width_cm', 'width'], ['height_cm', 'height']]) { const v = Number(dim[k] !== undefined ? dim[k] : dim[alt]); if (!(v > 0)) add(`dimensions.${k}`, `The ${k.replace('_cm', '')} must be a positive number (cm).`); else if (v > PARCEL_MAX_CM) add(`dimensions.${k}`, `The ${k.replace('_cm', '')} cannot exceed ${PARCEL_MAX_CM} cm.`); dims[k] = v; }
+    const chg = PR.chargeable(w, dims); if (!e.weight_kg && !e['dimensions.length_cm'] && !e['dimensions.width_cm'] && !e['dimensions.height_cm'] && chg > PARCEL_MAX_KG) add('dimensions.length_cm', `The volumetric weight (${Math.round(chg)} kg) exceeds the ${PARCEL_MAX_KG} kg parcel limit; use Road Freight.`);
+    const level = str(b.service_level); if (!META['parcel-service-levels'].some((x) => x.id === level)) add('service_level', `The service level must be one of: ${META['parcel-service-levels'].map((x) => x.id).join(', ')}.`);
+    if (!(b.declaration === true || b.declaration === 'true' || b.declaration === 1 || b.declaration === '1')) add('declaration', 'You must accept the declaration (no prohibited items).');
+    const pickup = str(b.pickup_date) || new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(pickup) || Number.isNaN(Date.parse(pickup))) add('pickup_date', 'A valid pickup_date (YYYY-MM-DD) is required.'); else if (pickup < new Date().toISOString().slice(0, 10)) add('pickup_date', 'The pickup date cannot be in the past.');
+    if (Object.keys(e).length) throw new ApiError(422, 'The given data was invalid.', e);
+    const qty = Number.isInteger(Number(b.quantity)) && Number(b.quantity) >= 1 ? Number(b.quantity) : 1;
+    const route = routeSection({ service: prev.service || str(b.service) || 'parcel_express', origin, destination, pickup_address: pickupAddr, delivery_address: deliveryAddr, delivery_type: prev.delivery_type || 'door_to_door' }, prev);
+    Object.assign(route, { pickup_contact_name: str(b.sender_name) || prev.pickup_contact_name || c.name || 'Sender', pickup_contact_phone: str(b.sender_phone) || prev.pickup_contact_phone || c.phone || str(b.receiver_phone), delivery_contact_name: str(b.receiver_name), delivery_contact_phone: str(b.receiver_phone) });
+    const cargo = { category: str(b.category), nature: 'boxed', description: str(b.description).slice(0, 255) || `Parcel (${str(b.category)})`, weight_kg: w, quantity: qty, special_handling: Array.isArray(b.special_handling) ? b.special_handling : [], packages: [{ quantity: qty, weight_kg: w, length_m: dims.length_cm / 100, width_m: dims.width_cm / 100, height_m: dims.height_cm / 100 }] };
+    const parcel = { receiver_name: route.delivery_contact_name, receiver_phone: route.delivery_contact_phone, category: cargo.category, weight_kg: w, dimensions: dims, service_level: level, declaration: true, declared_value: Number(b.declared_value) > 0 ? Number(b.declared_value) : null, accepted_at: new Date().toISOString() };
+    let pricing = null;
+    try { pricing = await parcelPrice({ origin, destination, weight_kg: w, dimensions: dims, service_level: level, addons: d.data.addons || [] }); } catch (x) { if (!(x instanceof ApiError) || !(x.fieldErrors && x.fieldErrors.route)) throw x; }   // no route tariff -> manual quote at submit
+    const saved = await saveDraft(d, { route, cargo, vehicle: { vehicle_class: 'light', name: VEHICLE_CLASSES.light[0] }, schedule: { pickup_date: pickup, slot: str(b.slot) || null, service_level: level }, handling: { loading: 'manual', unloading: 'manual', instructions: str(b.instructions).slice(0, 255) }, parcel });
+    ok(res, { ...saved, pricing }, 'Parcel details saved.');
+  }),
+
+  saveVehicle: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); const cls = str((req.body || {}).vehicle_class);
+    if (!VEHICLE_CLASSES[cls]) throw E('vehicle_class', `The vehicle class must be one of: ${Object.keys(VEHICLE_CLASSES).join(', ')}.`);
+    if (d.data.cargo && d.data.cargo.weight_kg > VEHICLE_CLASSES[cls][1] * 1000) throw E('vehicle_class', `A ${VEHICLE_CLASSES[cls][0]} vehicle carries up to ${VEHICLE_CLASSES[cls][1]} t; the cargo weighs ${d.data.cargo.weight_kg} kg.`);
+    if (routeDone(d.data.route)) {
+      try { await findTariff(d.data.route.origin, d.data.route.destination, cls); }
+      catch (e) { throw new ApiError(422, e.message, { vehicle_class: [`No active tariff is configured for this route and vehicle class.`], route: [`${d.data.route.origin} to ${d.data.route.destination} is not configured for this vehicle class.`] }); }
+    }
+    ok(res, await saveDraft(d, { vehicle: { vehicle_class: cls, name: VEHICLE_CLASSES[cls][0] } }), 'Vehicle saved.');
+  }),
+
+  saveSchedule: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); const b = { ...(req.body || {}) };
+    b.pickup_date = b.pickup_date || b.date; b.slot = b.slot || b.time_slot || b.pickup_time;   // accepted aliases
+    need(b, 'pickup_date', 'slot');
+    const date = str(b.pickup_date);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) throw E('pickup_date', 'A valid pickup_date (YYYY-MM-DD) is required.');
+    if (date < new Date().toISOString().slice(0, 10)) throw E('pickup_date', 'The pickup date cannot be in the past.');
+    if (!/^\d{2}:\d{2}-\d{2}:\d{2}$/.test(str(b.slot))) throw E('slot', 'The slot must look like 08:00-10:00.');
+    ok(res, await saveDraft(d, { schedule: { pickup_date: date, slot: str(b.slot) } }), 'Schedule saved.');
+  }),
+
+  saveHandling: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); const b = req.body || {}; need(b, 'loading', 'unloading');
+    for (const k of ['loading', 'unloading']) if (!LOADING.some((o) => o.id === b[k])) throw E(k, `Unknown ${k} option.`);
+    ok(res, await saveDraft(d, { handling: { loading: b.loading, unloading: b.unloading, instructions: str(b.instructions).slice(0, 255) } }), 'Handling saved.');
+  }),
+
+  saveAddons: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); const rb = req.body || {}; const a = rb.addons || rb.additional_services || rb.services;   // aliases accepted
+    if (!Array.isArray(a)) throw E('addons', 'The addons field must be an array (it may be empty).');
+    const bad = a.filter((x) => !ADDONS[x]); if (bad.length) throw E('addons', `Unknown add-on(s): ${bad.join(', ')}.`);
+    ok(res, await saveDraft(d, { addons: [...new Set(a)] }), 'Add-ons saved.');
+  }),
+
+  review: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c, false);
+    if (WB.isWarehousing(d.data)) {
+      const ms = WB.missingSections(d.data); const mf = WB.missingFields(d.data); let pricing = null; let pricing_error = null;
+      if (!ms.length && !Object.keys(mf).length) { try { pricing = WB.price(d.data); } catch (e) { pricing_error = e.message; } }
+      return ok(res, { id: d.id, status: d.status, ...d.data, files: [], missing_documents: [], missing_sections: ms, missing_fields: mf, pricing, pricing_error, requires_quote: false, ready_to_submit: !!pricing });
+    }
+    const m = missing(d.data);
+    let pricing = null; let pricing_error = null; let pricing_errors = null; let priced_manually = false;
+    const quoteOnly = !!QUOTE_ONLY[(d.data.route || {}).service];
+    if (quoteOnly) { priced_manually = true; pricing_error = 'This service is priced by our team: a quote request is created on submit.'; }
+    else if (routeDone(d.data.route) && d.data.vehicle) {
+      try {
+        pricing = await draftPrice(d.data);
+        if (!(Number.isFinite(pricing.total) && pricing.total > 0)) { pricing_error = 'The configured tariff does not produce a positive total.'; pricing_errors = { route: [pricing_error] }; pricing = null; }
+      } catch (e) { pricing_error = e.message; pricing_errors = e.errors || null; priced_manually = true; }
+    }
+    const files = await q('SELECT id, kind, doc_type, original_name, size FROM draft_files WHERE draft_id=:d ORDER BY id', { d: d.id });
+    const svc = d.data.route && CATALOGUE.find((s) => s.id === d.data.route.service);
+    const missing_documents = R.documentsFor(svc ? svc.group : 'domestic').filter((x) => x.required && !files.some((f) => f.doc_type === x.id)).map((x) => x.id);
+    const missing_fields = requiredErrors(d.data);
+    ok(res, { id: d.id, status: d.status, ...d.data, files, missing_documents, missing_sections: m, missing_fields, pricing, pricing_error, pricing_errors, requires_quote: priced_manually, ready_to_submit: !m.length && !Object.keys(missing_fields).length && ((!!pricing && pricing.total > 0) || priced_manually) });
+  }),
+
+  submit: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c);
+    { const hz = d.data.hazardous || d.data.specialized; if (hz && HAZ.test(String(hz.nature || ''))) { const have = Array.isArray(hz.compliance_documents) ? hz.compliance_documents.map(String) : []; const miss = ['un_classification', 'msds'].filter((k) => !have.includes(k)); if (miss.length) throw new ApiError(422, 'The given data was invalid.', { 'hazardous.compliance_documents': [`Hazardous cargo requires: ${miss.join(', ')}.`] }); } }
+    if (WB.isWarehousing(d.data)) {
+      const ms = WB.missingSections(d.data); const mf = WB.missingFields(d.data);
+      if (ms.length || Object.keys(mf).length) throw new ApiError(422, 'The booking is incomplete.', { ...mf, sections: ms });
+      const p = WB.price(d.data);
+      try { await require('../../services/CustomerMgmt').assertCanBook(c.id, p.total); } catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; }
+      const svc = CATALOGUE.find((x) => x.id === 'warehousing');
+      const created = await sequelize.transaction((tx) => persistWarehousing(tx, c.id, { ...d.data, id: d.id }, p, svc));
+      require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
+      return ok(res, { ...created, requires_quote: false, quote_id: null, quote: null, pricing: p }, 'Booking submitted for approval.', 201);
+    }
+    const m = missing(d.data);
+    const x = { ...d.data, id: d.id }; const fields = requiredErrors(x);
+    if (Object.keys(fields).length || m.length) throw new ApiError(422, 'The booking is incomplete.', { ...fields, sections: m });
+    // Fixed server-calculated pricing -> normal flow. No usable tariff (manual pricing) -> the booking is created and a quote request is raised automatically.
+    let p = null; let manual = false;
+    try { if (QUOTE_ONLY[x.route.service]) throw new Error('quote only'); p = await draftPrice(x); } catch (e) { p = null; manual = true; }   // no usable tariff for this route/class -> quote
+    if (p && !(Number.isFinite(p.total) && p.total > 0)) throw E('pricing.total', 'The configured tariff must produce a total greater than zero.');   // a misconfigured tariff is never silently quoted
+    if (manual) p = { manual: true, total: 0, freight: 0, addons: [], currency: 'XAF', tariff_id: null };
+    else { try { await require('../../services/CustomerMgmt').assertCanBook(c.id, p.total); } catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; } }
+    const svc = CATALOGUE.find((s) => s.id === x.route.service);
+    const created = await sequelize.transaction((tx) => persistBooking(tx, c.id, x, p, svc));
+    require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
+    let quote = null;
+    if (manual) { quote = await require('./QuotePaymentController').createBookingQuote(c, created, x, svc); require('../../services/Notifier').notify(c.id, 'quote', 'Quote requested', `Your quote request ${quote.number} for booking ${created.number} is under review.`, { booking_id: created.id, quote_id: quote.id }).catch(() => {}); }
+    ok(res, { ...created, requires_quote: manual, quote_id: quote ? quote.id : null, quote }, manual ? 'Booking submitted. A quote request was created and is under review.' : 'Booking submitted for approval.', 201);
+  }),
+};
+module.exports.price = price;
+module.exports.findTariff = findTariff;
+module.exports.VEHICLE_CLASSES = VEHICLE_CLASSES;
+module.exports.persistBooking = persistBooking;

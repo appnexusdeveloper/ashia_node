@@ -1,0 +1,19 @@
+<%
+    const k = {
+        'empty': ['inbox', 'gray', 'Add New'],
+        'error': ['cloud-off', 'red', 'Retry'],
+        'denied': ['lock', 'red', 'Request Access'],
+        'success': ['check-circle', 'green', 'Continue'],
+        'loading': ['loader', 'blue', null],
+    }[b['kind']];
+%>
+<div class="card state" style="height:100%">
+    <div class="big ico-circle <%= k[1] %>"><%- icon(k[0], {style: 'width:38px;height:38px', class: b['kind'] === 'loading' ? 'spin ic' : 'ic'}) %></div>
+    <h3 style="margin:0 0 6px;color:var(--navy);font-size:17px"><%= b['title'] %></h3>
+    <p style="margin:0 auto 14px;color:var(--muted);max-width:320px"><%= b['text'] %></p>
+    <% if (b['kind'] === 'loading') { %>
+        <div class="skeleton" style="height:12px;width:70%;margin:6px auto"></div><div class="skeleton" style="height:12px;width:50%;margin:6px auto"></div>
+    <% } else { %>
+        <button class="btn btn-primary btn-sm"><%= k[2] %></button>
+    <% } %>
+</div>

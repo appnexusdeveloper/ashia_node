@@ -1,0 +1,14 @@
+<% layout('layouts/base') %>
+<% section('title', yieldContent('page').trim() || 'Sign in') %>
+<% begin('body', __output) %>
+<div class="auth-bg">
+    <div class="auth-top"><%- await include('partials/lang') %></div>
+    <div class="auth-card <%- yieldContent('card-class') %>">
+        <div class="flex justify-center mb-5"><%- await include('partials/logo', {dark: false}) %></div>
+        <%- yieldContent('content') %>
+    </div>
+    <div style="position:absolute;bottom:16px;left:0;right:0;text-align:center;font-size:12px;color:#5a6b87">
+        <span class="inline-flex items-center gap-1"><%- icon('shield-check', {style: 'width:14px;height:14px'}) %> Enterprise · Secure · Role-Based Access</span> &nbsp;·&nbsp; © 2026 ASHIA Logistics
+    </div>
+</div>
+<% __output = end(__output) %>

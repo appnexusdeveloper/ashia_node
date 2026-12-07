@@ -1,0 +1,26 @@
+<% layout('layouts/auth') %>
+<% section('page', 'Reset Password') %>
+<% begin('content', __output) %>
+<div style="text-align:center">
+    <span class="ico-circle blue" style="width:72px;height:72px;margin:0 auto 12px"><%- icon('key-round', {style: 'width:36px;height:36px'}) %></span>
+    <h2 style="margin:0;font-size:22px;color:var(--navy);font-weight:800">Reset Your Password</h2>
+    <p style="color:var(--muted);margin:6px 0 20px">Create a new password for your admin account.</p>
+    <% if (session('status')) { %><div style="padding:10px;border-radius:10px;background:#e6f6ec;color:#166534;font-weight:600;margin-bottom:14px;font-size:13px"><%= session('status') %></div><% } %>
+    <% if (errors.any()) { %><div style="padding:10px;border-radius:10px;background:#fde8e8;color:#b4232a;font-weight:600;margin-bottom:14px;font-size:13px"><%= errors.first() %></div><% } %>
+    <form method="POST" action="<%= route('password.update') %>"><%- csrf_field() %>
+    <input type="hidden" name="token" value="<%= locals.token ?? '' %>"><input type="hidden" name="email" value="<%= locals.email ?? old('email') %>">
+    <div style="text-align:left">
+        <label class="lbl">New Password <span style="color:var(--red)">*</span></label>
+        <div class="field"><%- icon('lock') %><input class="inp" type="password" name="password" required minlength="10" data-strength><button type="button" class="eye" data-eye><%- icon('eye', {style: 'width:18px'}) %></button></div>
+        <div class="flex items-center gap-2" style="margin:10px 0 14px">
+            <div id="strength" class="flex gap-1.5" style="flex:1"><% for (let i = 0; i < 4; i++) { %><i style="flex:1;height:5px;border-radius:99px;background:#22a559"></i><% } %></div>
+            <small id="strength-label" style="color:#16a34a;font-weight:700">Strong Password</small>
+        </div>
+        <label class="lbl">Confirm New Password <span style="color:var(--red)">*</span></label>
+        <div class="field"><%- icon('lock') %><input class="inp" type="password" name="password_confirmation" required><button type="button" class="eye" data-eye><%- icon('eye', {style: 'width:18px'}) %></button></div>
+        <div class="flex gap-2" style="margin:14px 0 18px;padding:12px;border-radius:10px;background:#eaf1fb;font-size:12.5px;color:#34425a"><%- icon('info', {style: 'color:var(--blue)'}) %> Password must be at least 8 characters and include a combination of uppercase, lowercase, number and special character.</div>
+    </div>
+    <button type="submit" class="btn btn-primary btn-block"><%- icon('refresh-cw') %> Reset Password</button>
+    </form>
+</div>
+<% __output = end(__output) %>

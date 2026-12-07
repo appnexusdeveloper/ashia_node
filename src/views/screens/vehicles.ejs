@@ -1,0 +1,12 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p><%= screen.desc %></p></div><div class="ph-actions" id="vf-actions"></div></div>
+<link rel="stylesheet" href="/da/da.css?v=1">
+<link rel="stylesheet" href="/vf/vf.css?v=1">
+<div id="vf-root" data-slug="<%= slug %>" data-id="<%= sid || '' %>" data-base="/admin/vehicles-api" data-token="<%= csrf_token() %>"><div class="fp-load">Loading…</div></div>
+<div class="fp-toast" id="vf-toast"></div>
+<script src="/fp/chart.umd.js"></script>
+<script src="/vf/vf.js?v=1"></script>
+<% __output = end(__output) %>

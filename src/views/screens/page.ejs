@@ -1,0 +1,76 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<%
+    const php = require('../utils/compat');
+    const module = locals.module;
+    const slug = locals.slug;
+    const mod = locals.mod;
+    const dash = locals.dash;
+    const isExec = (((screen['blocks'][0] || {})['t']) ?? '') === 'executive';
+    const __exportParams = module === 'dashboard' ? Object.assign({ 0: module, 1: slug }, request.only(['range', 'from', 'to', 'country', 'branch'])) : [module, slug];
+%>
+<div class="crumbs">
+    <%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen['title'] %></b>
+</div>
+<div id="page-export" data-url="<%= route('export.screen', __exportParams) %>" hidden></div>
+<div class="page-head">
+    <div>
+        <h1><%= screen['title'] %></h1>
+        <% if (screen['desc'] && screen['desc'] !== '0') { %><p><%= screen['desc'] %></p><% } %>
+    </div>
+    <div class="ph-actions">
+        <% if (module === 'dashboard' && dash) { %>
+            <% const ExecutiveDashboard = require('../services/ExecutiveDashboard'); %>
+            <% const __selBranch = dash.branches().find((x) => x['id'] == dash.branchId); %>
+            <form method="GET" action="<%= url_current() %>" id="dash-filters" style="display:contents">
+                <div class="chip" style="position:relative"><%- icon('calendar', {style: 'width:20px;height:20px'}) %><span><%= dash.label() %><small><%= dash.span() %></small></span><%- icon('chevron-down', {style: 'width:14px;height:14px'}) %>
+                    <select name="range" class="chip-select" aria-label="Date range" onchange="this.form.submit()">
+                        <% for (const [k, l] of Object.entries(ExecutiveDashboard.PRESETS)) { %><option value="<%= k %>" <%- dash.range === k ? 'selected' : '' %>><%= l %></option><% } %>
+                    </select>
+                </div>
+                <% if (dash.range === 'custom') { %>
+                    <div class="chip" style="gap:6px"><input type="date" name="from" value="<%= dash.from.format('YYYY-MM-DD') %>" max="<%= today().format('YYYY-MM-DD') %>" aria-label="From date" style="border:0;background:transparent;font:inherit" onchange="this.form.submit()"> – <input type="date" name="to" value="<%= dash.to.format('YYYY-MM-DD') %>" aria-label="To date" style="border:0;background:transparent;font:inherit" onchange="this.form.submit()"></div>
+                <% } %>
+                <div class="chip" style="position:relative"><%- icon('globe', {style: 'width:20px;height:20px'}) %><%= dash.country ?? 'All Countries' %> <%- icon('chevron-down', {style: 'width:14px;height:14px'}) %>
+                    <select name="country" class="chip-select" aria-label="Country" <%- dash.branchLocked ? 'disabled' : '' %> onchange="this.form.branch.value='';this.form.submit()">
+                        <option value="">All Countries</option>
+                        <% for (const c of dash.countries()) { %><option value="<%= c %>" <%- dash.country === c ? 'selected' : '' %>><%= c %></option><% } %>
+                    </select>
+                </div>
+                <div class="chip" style="position:relative"><%- icon('building-2', {style: 'width:20px;height:20px'}) %><%= (__selBranch ? __selBranch['name'] : null) ?? 'All Branches' %> <%- icon('chevron-down', {style: 'width:14px;height:14px'}) %>
+                    <select name="branch" class="chip-select" aria-label="Branch" <%- dash.branchLocked ? 'disabled' : '' %> onchange="this.form.submit()">
+                        <option value="">All Branches</option>
+                        <% for (const b of dash.branches()) { %><option value="<%= b['id'] %>" <%- dash.branchId === Number(b['id']) ? 'selected' : '' %>><%= b['name'] %></option><% } %>
+                    </select>
+                </div>
+                <button class="btn btn-primary" style="height:46px;border-radius:12px"><%- icon('refresh-cw') %> Refresh</button>
+            </form>
+        <% } else { %>
+            <% for (const a of screen['actions']) { %>
+                <%
+                    const [al, ai, ak] = php.array_pad(php.explode('|', a), 3, '');
+                    const firstTbl = screen['blocks'].find((x) => ((x['t'] ?? '') === 'table') && php.empty(x['compact']));
+                %>
+                <% if (firstTbl && /^(add|new|create|register|onboard|invite|schedule|book|raise|log)/i.test(al)) { %>
+                    <% if (can('portal.write')) { %><button type="button" class="btn <%= ak === 'primary' ? 'btn-primary' : '' %>" data-add="dt<%= php.md5(firstTbl['ds'] + firstTbl['title']).substring(0, 8) %>"><%- icon(php.empty(ai) ? 'circle' : ai) %> <%= al %></button><% } %>
+                <% } else if (/^(export|download)/i.test(al)) { %>
+                    <a class="btn <%= ak === 'primary' ? 'btn-primary' : '' %>" href="<%= route('export.screen', __exportParams) %>"><%- icon(php.empty(ai) ? 'download' : ai) %> <%= al %></a>
+                <% } else if (/^print/i.test(al)) { %>
+                    <button type="button" class="btn <%= ak === 'primary' ? 'btn-primary' : '' %>" onclick="window.print()"><%- icon(php.empty(ai) ? 'printer' : ai) %> <%= al %></button>
+                <% } else if (/^(refresh|reload)/i.test(al)) { %>
+                    <button type="button" class="btn <%= ak === 'primary' ? 'btn-primary' : '' %>" onclick="location.reload()"><%- icon(php.empty(ai) ? 'refresh-cw' : ai) %> <%= al %></button>
+                <% } %>
+                <%# Any other action has no implementation behind it, so it is not rendered (no decorative buttons). %>
+            <% } %>
+        <% } %>
+    </div>
+</div>
+<div class="grid12">
+    <% for (const b of screen['blocks'].filter((x) => x && x['t'])) { %>
+        <div class="span-<%= b['span'] ?? 12 %>" style="min-width:0">
+            <%- await include('blocks/' + b['t'], {b: b}) %>
+        </div>
+    <% } %>
+</div>
+<% __output = end(__output) %>

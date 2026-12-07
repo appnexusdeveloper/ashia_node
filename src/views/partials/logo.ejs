@@ -1,0 +1,12 @@
+<% const dark = locals.dark ?? true %>
+<a href="<%= url('/admin/dashboard') %>" class="flex items-center gap-2.5" style="text-decoration:none">
+    <svg width="46" height="46" viewBox="0 0 64 64" fill="none">
+        <path d="M10 46c8-2 14-8 17-17 2-6 7-12 15-14-5 4-7 8-8 13 5-4 11-5 17-4-8 2-12 6-14 12-3 9-12 15-27 10z" fill="#1E6FE0"/>
+        <path d="M6 50c14 7 33 5 52-7-12 3-22 4-33 2-7-1-14-3-19 5z" fill="#F5B800"/>
+        <path d="M30 30l8-14 6 3-5 12z" fill="#fff" opacity=".9"/>
+    </svg>
+    <span class="logo-text" style="line-height:1">
+        <span style="display:block;font-size:24px;font-weight:900;letter-spacing:.02em;color:<%= dark ? '#fff' : '#123B78' %>;font-style:italic">ASHIA</span>
+        <span style="display:block;font-size:10.5px;font-weight:800;letter-spacing:.32em;color:<%= dark ? '#dbeafe' : '#1765C0' %>;margin-top:2px;padding-left:2px">LOGISTICS</span>
+    </span>
+</a>

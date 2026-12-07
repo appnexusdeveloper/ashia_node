@@ -1,0 +1,32 @@
+<%
+    const key = locals.module + '/' + locals.slug + '/' + b['title'];
+    const _row = await db.table('block_overrides').where('block_key', key).first();
+    let ov = _row ? _row.data : null;
+    if (typeof ov === 'string') { ov = (ov === '' || ov === '0') ? null : JSON.parse(ov); }
+    ov = ov || {};
+    const uid = 'bk' + md5(key).substr(0, 8);
+%>
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3><% if (can('portal.write')) { %><a class="link" href="#" data-open-modal="<%= uid %>"><%- icon('pencil', {style: 'width:14px;height:14px'}) %> Edit</a><% } %></div>
+    <div class="card-b">
+        <% b['pairs'].forEach((p, pi) => { %><div class="dl-row"><span><%= p[0] %></span><b><%= ov[pi] ?? p[1] %></b></div><% }) %>
+    </div>
+    <div class="modal" id="<%= uid %>" hidden>
+        <div class="modal-box">
+            <div class="modal-h"><h3>Edit <%= b['title'] %></h3><button type="button" class="icon-btn" data-mclose aria-label="Close"><%- icon('x') %></button></div>
+            <form method="POST" action="<%= route('block.save') %>">
+                <%- csrf_field() %>
+                <input type="hidden" name="key" value="<%= key %>">
+                <div class="modal-b fgrid">
+                    <% b['pairs'].forEach((p, pi) => { %>
+                        <div><label class="lbl"><%= p[0] %></label><input class="inp" name="d[<%= pi %>]" value="<%= ov[pi] ?? p[1] %>"></div>
+                    <% }) %>
+                </div>
+                <div class="form-foot" style="padding:14px 20px;margin:0">
+                    <button type="button" class="btn" data-mclose>Cancel</button>
+                    <button class="btn btn-primary"><%- icon('check') %> Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>

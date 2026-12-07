@@ -1,0 +1,20 @@
+<%
+    const _rows = await db.table('portal_settings').get();
+    const saved = new Map(_rows.map((r) => [String(r.key), r.value]));
+    const _bool = (v) => v === null || v === undefined ? false : (typeof v === 'string' ? !(v === '' || v === '0') : (Array.isArray(v) ? v.length > 0 : Boolean(v)));
+%>
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3></div>
+    <div class="card-b">
+        <% for (const i of b['items']) { %>
+            <%
+                const key = locals.module + '/' + locals.slug + '/' + b['title'] + '/' + i[0];
+                const on = saved.has(key) ? _bool(saved.get(key)) : _bool(i[2]);
+            %>
+            <div class="list-item" style="align-items:center">
+                <div><div class="li-t"><%= i[0] %></div><% if (i[1]) { %><div class="li-s"><%= i[1] %></div><% } %></div>
+                <label class="switch" style="margin-left:auto"><input type="checkbox" data-toggle="<%= key %>" <%= on ? 'checked' : '' %> <% if (!can('portal.admin')) { %> disabled title="Only a Super Admin can change settings" <% } %>><i></i></label>
+            </div>
+        <% } %>
+    </div>
+</div>

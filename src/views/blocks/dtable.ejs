@@ -1,0 +1,16 @@
+<%# Read-only table whose rows are computed by the dashboard service. cols: 'Label' or ['Label', cell-type]. %>
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3></div>
+    <div class="tbl-wrap"><table class="tbl compact <%= b['cols'].length > 4 ? 'wrap' : '' %>">
+        <thead><tr><% for (const c of b['cols']) { %><th><%= Array.isArray(c) ? c[0] : c %></th><% } %></tr></thead>
+        <tbody>
+        <% if (b['rows'].length) { %>
+            <% for (const r of b['rows']) { %>
+            <tr><% for (const [ci, c] of b['cols'].entries()) { %><td><%- await include('blocks/cell', {type: Array.isArray(c) ? c[1] : 'text', v: r[ci] ?? ''}) %></td><% } %></tr>
+            <% } %>
+        <% } else { %>
+            <tr><td colspan="<%= b['cols'].length %>" style="text-align:center;padding:34px;color:var(--muted)"><%= b['empty'] %></td></tr>
+        <% } %>
+        </tbody>
+    </table></div>
+</div>

@@ -1,0 +1,19 @@
+<% layout('layouts/auth') %>
+<% section('page', 'Forgot Password') %>
+<% begin('content', __output) %>
+<div style="text-align:center">
+    <span class="ico-circle blue" style="width:72px;height:72px;margin:0 auto 12px"><%- icon('mail-check', {style: 'width:36px;height:36px'}) %></span>
+    <h2 style="margin:0;font-size:22px;color:var(--navy);font-weight:800">Forgot Password?</h2>
+    <p style="color:var(--muted);margin:6px 0 20px">No problem. Enter your registered email address and we will send you a password reset link.</p>
+    <% if (session('status')) { %><div style="padding:10px;border-radius:10px;background:#e6f6ec;color:#166534;font-weight:600;margin-bottom:14px;font-size:13px"><%= session('status') %></div><% } %>
+    <% if (errors.any()) { %><div style="padding:10px;border-radius:10px;background:#fde8e8;color:#b4232a;font-weight:600;margin-bottom:14px;font-size:13px"><%= errors.first() %></div><% } %>
+    <form method="POST" action="<%= route('password.email') %>"><%- csrf_field() %>
+    <div style="text-align:left">
+        <label class="lbl">Email Address <span style="color:var(--red)">*</span></label>
+        <div class="field"><%- icon('mail') %><input class="inp" type="email" name="email" value="<%= old('email') %>" required></div>
+    </div>
+    <button type="submit" class="btn btn-primary btn-block" style="margin-top:18px"><%- icon('send') %> Send Reset Link</button>
+    </form>
+    <a href="<%= route('login') %>" class="link" style="display:inline-flex;margin-top:16px;font-size:14px"><%- icon('arrow-left', {style: 'width:14px;height:14px'}) %> Back to Login</a>
+</div>
+<% __output = end(__output) %>

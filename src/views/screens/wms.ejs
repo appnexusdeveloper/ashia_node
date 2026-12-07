@@ -1,0 +1,10 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p><%= screen.desc %></p></div></div>
+<link rel="stylesheet" href="/wms/wms.css">
+<div id="wms-root" data-panels="<%= JSON.stringify(wms) %>" data-token="<%= csrf_token() %>"><p class="wms-muted">Loading…</p></div>
+<script src="/wms/chart.umd.js"></script>
+<script src="/wms/wms.js"></script>
+<% __output = end(__output) %>

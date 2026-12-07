@@ -1,0 +1,10 @@
+<div class="card">
+    <div class="card-h"><h3><%= b['title'] %></h3></div>
+    <div class="steps">
+        <% b['steps'].forEach((s, i) => { %>
+            <div class="step <%= i < b['current'] ? 'done' : (i == b['current'] ? 'cur' : '') %>">
+                <div class="dot"><% if (i < b['current']) { %><%- icon('check', {style: 'width:16px;height:16px'}) %><% } else { %><%= i + 1 %><% } %></div><%= s %>
+            </div>
+        <% }) %>
+    </div>
+</div>

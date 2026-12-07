@@ -1,0 +1,273 @@
+<% layout('layouts/admin') %>
+<% begin('title', __output) %><%= screen.title %><% __output = end(__output) %>
+<% begin('content', __output) %>
+<section class="ix" id="ix-app" data-token="<%= csrf_token() %>" data-slug="<%= slug %>" data-mode="<%= mode %>" data-sid="<%= sid || '' %>">
+  <header class="ix-head"><div><div class="ix-kicker">INTERNATIONAL FREIGHT</div><h1><%= screen.title %></h1><p><%= screen.subtitle || '' %></p></div><div id="ix-actions" class="ix-actions"></div></header>
+  <% if (sea_summary) { %><div class="ix-kpis" aria-label="Sea freight summary"><div class="ix-kpi k0"><span>Vessels in Port</span><b><%= sea_summary.vessels_in_port %></b></div><div class="ix-kpi k1"><span>Avg. Dwell</span><b><%= sea_summary.avg_dwell == null ? '—' : sea_summary.avg_dwell.toFixed(1) + ' days' %></b></div><div class="ix-kpi k2"><span>Containers (30d)</span><b><%= sea_summary.containers_30d %></b></div><div class="ix-kpi k3"><span>Operational ports</span><b><%= sea_summary.active_ports %></b></div></div><% } %>
+  <div id="ix-msg" role="status" aria-live="polite"></div>
+  <nav id="ix-tabs" class="ix-tabs"></nav>
+  <div id="ix-body"><div class="ix-loading">Loading…</div></div>
+  <div id="ix-modal" class="ix-modal" hidden><div class="ix-box"><button class="ix-x" id="ix-x" aria-label="Close">×</button><div id="ix-mbody"></div></div></div>
+</section>
+<style>
+.ix{--b:#1765c0;--n:#123b78;--t:#eaf1fa;color:#202b3c}.ix-head{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:6px 0 14px}.ix-kicker{font-size:11px;letter-spacing:.08em;color:var(--b);font-weight:700}.ix-head h1{margin:4px 0;font-size:25px;color:var(--n)}.ix-head p{margin:0;color:#5b6b82}
+.ix-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start}.ix-btn{border:1px solid #c9d6ea;background:#fff;color:var(--n);border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}.ix-btn:hover{background:var(--t)}.ix-btn.pri{background:var(--b);color:#fff;border-color:var(--b)}.ix-btn.dng{color:#b42318;border-color:#f0c5c0}.ix-btn.ok{background:#16a34a;color:#fff;border-color:#16a34a}.ix-btn.sm{padding:3px 8px;font-size:12px}.ix-btn[disabled]{opacity:.5;cursor:not-allowed}
+#ix-msg{position:sticky;top:8px;z-index:30;display:none;padding:10px 14px;border-radius:8px;margin-bottom:10px;font-size:14px}#ix-msg.show{display:block;background:#e7f6ec;color:#146c2e;border:1px solid #b7e2c3}#ix-msg.err{background:#fdecea;color:#b42318;border-color:#f0c5c0}
+.ix-tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}.ix-tab{border:1px solid #c9d6ea;background:#fff;border-radius:999px;padding:6px 14px;font-size:13px;cursor:pointer;color:#44546a}.ix-tab.on{background:var(--b);color:#fff;border-color:var(--b)}
+.ix-card{background:#fff;border-radius:14px;box-shadow:0 2px 10px rgba(18,59,120,.08);padding:16px;margin-bottom:16px}.ix-card h3{margin:0 0 10px;font-size:15px;color:var(--n)}
+.ix-kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:12px;margin-bottom:16px}.ix-kpi{border-radius:12px;padding:12px 14px}.ix-kpi b{display:block;font-size:24px}.ix-kpi span{font-size:12px;color:#44546a}
+.k0{background:#e3effd}.k1{background:#e4f6ea}.k2{background:#fdf3d1}.k3{background:#efe6fb}.k4{background:#dff3fa}.k5{background:#fde5ee}
+.ix-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+.ix-filters{display:flex;gap:8px;flex-wrap:wrap;align-items:end;margin-bottom:12px}.ix-filters label{font-size:11px;color:#5b6b82;display:flex;flex-direction:column;gap:3px}
+.ix input,.ix select,.ix textarea{border:1px solid #c9d6ea;border-radius:8px;padding:7px 9px;font-size:13px;background:#fff;color:#202b3c;font-family:inherit}.ix textarea{min-height:60px;width:100%}
+.ix-tw{overflow:auto}.ix table{width:100%;border-collapse:collapse;font-size:13px}.ix th{background:#f3f7fd;color:var(--n);text-align:left;padding:8px;white-space:nowrap}.ix th.s{cursor:pointer}.ix td{padding:8px;border-top:1px solid #e8eef8;vertical-align:top}.ix tr:hover td{background:#fafcff}
+.pill{display:inline-block;border-radius:999px;padding:2px 10px;font-size:11.5px;font-weight:700;white-space:nowrap}.p-blue{background:#dcebfd;color:#1457a8}.p-green{background:#dcf5e5;color:#146c2e}.p-red{background:#fde0dd;color:#b42318}.p-amber{background:#fdf0cc;color:#8a6100}.p-grey{background:#e9edf3;color:#4a5a70}
+.ix-empty,.ix-loading{padding:28px;text-align:center;color:#6b7b92}.ix-pager{display:flex;gap:8px;align-items:center;justify-content:flex-end;margin-top:10px;font-size:13px}
+.ix-modal{position:fixed;inset:0;background:rgba(10,25,50,.5);z-index:100;overflow:auto;padding:30px 12px}.ix-modal:not([hidden]){display:flex;justify-content:center;align-items:flex-start}.ix-box{background:#fff;border-radius:14px;max-width:980px;width:100%;padding:20px;position:relative}.ix-x{position:absolute;right:12px;top:8px;border:0;background:none;font-size:26px;cursor:pointer;color:#555}
+.ix-form{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}.ix-f{display:flex;flex-direction:column;gap:4px;font-size:12px;color:#44546a;font-weight:600}.ix-f.w{grid-column:1/-1}.ix-f input,.ix-f select,.ix-f textarea{width:100%;font-weight:400}.ix-f .req{color:#b42318}.ix-f.chk{flex-direction:row;align-items:center;gap:8px}.ix-f.chk input{width:auto}.ix-f.bad input,.ix-f.bad select,.ix-f.bad textarea{border-color:#b42318}.ix-err{color:#b42318;font-size:11.5px;font-weight:400}
+.ix-dl{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:8px 18px}.ix-dl div{font-size:13px}.ix-dl span{display:block;font-size:11px;color:#6b7b92}
+.ix-bars .row{display:grid;grid-template-columns:140px 1fr 36px;gap:8px;align-items:center;font-size:12px;margin:5px 0}.ix-bars .bar{background:#e6eefb;border-radius:6px;height:12px}.ix-bars .bar i{display:block;height:12px;border-radius:6px;background:var(--b)}
+.ix-list{list-style:none;margin:0;padding:0}.ix-list li{padding:7px 0;border-bottom:1px solid #eef2f9;display:flex;justify-content:space-between;gap:8px;font-size:13px}.ix-muted{color:#6b7b92;font-size:12px}.ix-note{background:#fff8e1;border:1px solid #f1dc9a;border-radius:8px;padding:8px 10px;font-size:12px;color:#6b5400;margin:8px 0}
+.ix-sec{margin-top:18px}.ix-sec h4{margin:0 0 8px;color:var(--n)}.ix-inline{display:flex;gap:8px;flex-wrap:wrap;align-items:end}
+@media(max-width:700px){.ix-form{grid-template-columns:1fr}}
+</style>
+<script>
+(function () {
+const root = document.getElementById('ix-app'); const TOKEN = root.dataset.token; const SLUG = root.dataset.slug; const MODE = root.dataset.mode; const SID = root.dataset.sid;
+const BASE = '/admin/international'; const API = '/admin/api/international-freight';
+const $ = (id) => document.getElementById(id);
+const h = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const dt = (s) => (s ? String(s).replace('T', ' ').slice(0, 16) : '—');
+const PILL = { green: /cleared|completed|active|approved|verified|delivered|operational|in service|handed over|passed|released|arrived|unloaded/i, red: /rejected|failed|delayed|suspended|closed|cancel|out of service|inactive/i, amber: /pending|hold|inspection|review|required|upcoming|draft|submitted|congested|restricted|booked|planned|approaching/i, blue: /transit|departed|loaded|progress|allocated|accepted|handling|active/i };
+const pill = (s) => (s == null || s === '' ? '—' : `<span class="pill ${PILL.red.test(s) ? 'p-red' : PILL.green.test(s) ? 'p-green' : PILL.amber.test(s) ? 'p-amber' : PILL.blue.test(s) ? 'p-blue' : 'p-grey'}">${h(s)}</span>`);
+let META = null; const OPTS = {};
+
+function msg(t, bad) { const m = $('ix-msg'); m.textContent = t; m.className = 'show' + (bad ? ' err' : ''); m.scrollIntoView({ block: 'nearest' }); clearTimeout(msg.t); msg.t = setTimeout(() => { m.className = ''; }, bad ? 9000 : 4500); }
+async function api(method, path, body, form) {
+  const opt = { method, headers: { 'x-csrf-token': TOKEN, accept: 'application/json' }, credentials: 'same-origin' };
+  if (form) opt.body = form; else if (body) { opt.body = JSON.stringify(body); opt.headers['content-type'] = 'application/json'; }
+  let r; try { r = await fetch(API + path, opt); } catch (e) { throw Object.assign(new Error('Network error. Check your connection and try again.'), {}); }
+  const j = await r.json().catch(() => ({ success: false, message: `Unexpected response (${r.status}).` }));
+  if (!r.ok || !j.success) throw Object.assign(new Error(j.message || 'Request failed.'), { errors: j.errors, status: r.status });
+  return j.data;
+}
+const qs = (o) => Object.entries(o).filter(([, v]) => v !== '' && v != null).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+async function opts(src, extra) { const key = src + JSON.stringify(extra || {}); if (!OPTS[key]) OPTS[key] = await api('GET', `/options/${src}?${qs(extra || {})}`); return OPTS[key]; }
+const resetOpts = () => { Object.keys(OPTS).forEach((k) => delete OPTS[k]); };
+
+/* ───── screens ───── */
+const SLUGS = { countries: 'countries', requirements: 'customs-requirements', routes: 'routes', multi_routes: 'multi-routes', borders: 'border-crossings', customs: 'customs', partners: 'partners', air_carriers: 'air-carriers', airports: 'airports', air_bookings: 'air-bookings', ports: 'ports', shipping_lines: 'shipping-lines', vessels: 'vessels', sea_bookings: 'sea-bookings' };
+const SCREENS = {
+  'intl-overview': { dash: 1 }, 'country-management': { tabs: [['countries', 'Countries'], ['requirements', 'Customs Requirements by Country']] }, 'routes-corridors': { tabs: [['routes', 'Routes & Corridors']] },
+  'multi-leg': { tabs: [['multi_routes', 'Multi-Leg Route Configurations']] }, 'border-crossings': { tabs: [['borders', 'Border Crossings']], report: 'border-crossings' }, 'customs-clearance': { tabs: [['customs', 'Customs Declarations']], report: 'customs' },
+  'shipping-partners': { tabs: [['partners', 'Partners']] }, 'air-carriers': { tabs: [['air_carriers', 'Air Carriers'], ['air_bookings', 'Air Freight Bookings'], ['airports', 'Airports']] },
+  'sea-ports': { tabs: [['ports', 'Ports'], ['shipping_lines', 'Shipping Lines'], ['vessels', 'Vessels'], ['sea_bookings', 'Sea Freight Bookings']] },
+};
+const SCR = SCREENS[SLUG] || { tabs: [] };
+const NAME = { countries: 'Country', requirements: 'Requirement', routes: 'Route', multi_routes: 'Route Configuration', borders: 'Border Crossing', customs: 'Customs Record', partners: 'Partner', air_carriers: 'Air Carrier', airports: 'Airport', air_bookings: 'Air Booking', ports: 'Port', shipping_lines: 'Shipping Line', vessels: 'Vessel', sea_bookings: 'Sea Booking' };
+let tab = SCR.tabs.length ? SCR.tabs[0][0] : null; const LIST = {};
+
+/* ───── dynamic form ───── */
+const isMulti = (f) => f.t === 'multiref';
+function fieldHtml(f, v, locked) {
+  const id = 'f_' + f.k; const req = f.req ? '<span class="req">*</span>' : ''; const lbl = `<label for="${id}">${h(f.l)} ${req}</label>`;
+  const w = f.t === 'textarea' || f.t === 'tags' ? ' w' : '';
+  if (f.t === 'bool') return `<div class="ix-f chk${w}"><input type="checkbox" id="${id}" data-k="${f.k}" ${v === undefined ? (f.def ? 'checked' : '') : (v ? 'checked' : '')}><label for="${id}">${h(f.l)}</label></div>`;
+  let inp;
+  if (f.t === 'textarea') inp = `<textarea id="${id}" data-k="${f.k}">${h(v ?? '')}</textarea>`;
+  else if (f.t === 'select') inp = `<select id="${id}" data-k="${f.k}"><option value="">—</option>${f.o.map((o) => `<option ${(v ?? f.def) === o ? 'selected' : ''}>${h(o)}</option>`).join('')}</select>`;
+  else if (f.t === 'ref' || isMulti(f)) inp = `<select id="${id}" data-k="${f.k}" data-ref="${f.ref}" ${isMulti(f) ? 'multiple size="4"' : ''} ${locked ? 'disabled' : ''}><option value="">Loading…</option></select>`;
+  else if (f.t === 'tags') inp = `<input id="${id}" data-k="${f.k}" data-tags="1" value="${h([].concat(v || []).join(', '))}" placeholder="comma separated" ${f.o ? `list="dl_${f.k}"` : ''}>${f.o ? `<datalist id="dl_${f.k}">${f.o.map((o) => `<option value="${h(o)}">`).join('')}</datalist>` : ''}`;
+  else inp = `<input id="${id}" data-k="${f.k}" type="${{ number: 'number', int: 'number', date: 'date', datetime: 'datetime-local' }[f.t] || 'text'}" ${f.t === 'number' ? 'step="any" min="0"' : f.t === 'int' ? 'min="0"' : ''} value="${h(f.t === 'datetime' && v ? String(v).replace(' ', 'T').slice(0, 16) : (v ?? f.def ?? ''))}">`;
+  return `<div class="ix-f${w}" data-wrap="${f.k}">${lbl}${inp}<span class="ix-err"></span></div>`;
+}
+const countryKeyFor = (k) => (/_(port|airport)_id$/.test(k) ? k.replace(/_(port|airport)_id$/, '_country_id') : null);
+async function fillRefs(box, values, fixed) {
+  for (const sel of box.querySelectorAll('select[data-ref]')) {
+    const k = sel.dataset.k; const src = sel.dataset.ref; const cur = values ? values[k] : undefined; const ck = countryKeyFor(k);
+    const load = async () => {
+      const extra = {}; const form = sel.closest('form') || box;
+      if (ck && form.querySelector(`[data-k="${ck}"]`)) extra.country_id = form.querySelector(`[data-k="${ck}"]`).value;
+      if (k === 'vessel_id' && form.querySelector('[data-k="line_id"]')) extra.line_id = form.querySelector('[data-k="line_id"]').value;
+      if (k === 'leg_id' && form.querySelector('[data-k="shipment_id"]')) extra.shipment_id = form.querySelector('[data-k="shipment_id"]').value;
+      const list = await opts(src, extra); const keep = sel.multiple ? [...sel.selectedOptions].map((o) => o.value) : [sel.value || (cur != null ? String(cur) : '')];
+      const curArr = sel.multiple ? (cur || []).map(String).concat(keep) : keep;
+      sel.innerHTML = (sel.multiple ? '' : '<option value="">— select —</option>') + list.map((o) => `<option value="${o.id}" ${curArr.includes(String(o.id)) ? 'selected' : ''}>${h(o.l)}</option>`).join('');
+      if (fixed && fixed[k] != null) { sel.value = String(fixed[k]); }
+    };
+    await load();
+    if (ck) { const c = (sel.closest('form') || box).querySelector(`[data-k="${ck}"]`); if (c) c.addEventListener('change', () => { sel.value = ''; load(); }); }
+    if (k === 'vessel_id' || k === 'leg_id') { const dep = (sel.closest('form') || box).querySelector(`[data-k="${k === 'vessel_id' ? 'line_id' : 'shipment_id'}"]`); if (dep) dep.addEventListener('change', () => { sel.value = ''; load(); }); }
+  }
+}
+function collect(form) {
+  const o = {};
+  form.querySelectorAll('[data-k]').forEach((e) => { const k = e.dataset.k; if (e.type === 'checkbox') o[k] = e.checked; else if (e.multiple) o[k] = [...e.selectedOptions].map((x) => x.value); else if (e.dataset.tags) o[k] = e.value.split(',').map((x) => x.trim()).filter(Boolean); else o[k] = e.value; });
+  return o;
+}
+function showErrors(form, e) {
+  form.querySelectorAll('.ix-f').forEach((w) => { w.classList.remove('bad'); const s = w.querySelector('.ix-err'); if (s) s.textContent = ''; });
+  const first = Object.entries(e.errors || {}); first.forEach(([k, m]) => { const w = form.querySelector(`[data-wrap="${k}"]`); if (w) { w.classList.add('bad'); w.querySelector('.ix-err').textContent = m; } });
+  const top = form.querySelector('.ix-formerr'); if (top) top.textContent = e.message;
+}
+async function openForm(key, row, preset) {
+  const R = META.resources[key]; const editing = !!row; const fields = R.fields.filter((f) => !f.ro);
+  const ro = R.fields.filter((f) => f.ro && editing && row[f.k] != null && !f.k.endsWith('_id'));
+  modal(`<h2>${editing ? 'Edit' : 'New'} ${h(NAME[key] || 'Record')} ${editing ? `<small class="ix-muted">${h(row.ref)}</small>` : ''}</h2><form id="ix-form" novalidate><div class="ix-formerr ix-err" style="margin-bottom:8px"></div>
+    <div class="ix-form">${fields.map((f) => fieldHtml(f, row ? row[f.k] : undefined, preset && preset[f.k] != null)).join('')}</div>
+    ${ro.length ? `<div class="ix-note">${ro.map((f) => `${h(f.l)}: ${f.k === 'status' ? pill(row[f.k]) : h(row[f.k])}`).join(' · ')} (changed via workflow actions, not this form)</div>` : ''}
+    <div class="ix-inline" style="margin-top:14px"><button class="ix-btn pri" type="submit">${editing ? 'Save changes' : 'Create'}</button><button type="button" class="ix-btn" id="ix-cancel">Cancel</button></div></form>`);
+  const form = $('ix-form'); await fillRefs(form, row || preset, preset);
+  $('ix-cancel').onclick = closeModal;
+  if (editing && key === 'routes' && row.detail) { /* virtual route fields are filled from detail */ const d = row.detail; const set = (k, v) => { const e = form.querySelector(`[data-k="${k}"]`); if (!e) return; if (e.multiple) [...e.options].forEach((o) => { o.selected = v.map(String).includes(o.value); }); else e.value = v.join(', '); }; set('transit_countries', d.transit_countries.map((x) => x.id)); set('border_points', d.border_points); set('permits', d.permits); }
+  form.onsubmit = async (ev) => {
+    ev.preventDefault(); const btn = form.querySelector('button[type=submit]'); btn.disabled = true; btn.textContent = 'Saving…';
+    try {
+      const body = { ...collect(form), ...(preset || {}) }; let saved;
+      if (key === 'legs') saved = editing ? await api('PUT', `/legs/${row.id}`, body) : await api('POST', `/multi-routes/${preset.multi_route_id}/legs`, body);
+      else saved = editing ? await api('PUT', `/${SLUGS[key]}/${row.id}`, body) : await api('POST', `/${SLUGS[key]}`, body);
+      resetOpts(); msg(`${NAME[key] || 'Record'} ${editing ? 'updated' : 'created'}.`); closeModal(); if (key === 'legs') openDetail('multi_routes', row ? row.multi_route_id : preset.multi_route_id); else { await loadTab(); if (MODE !== 'list') history.replaceState(null, '', `${BASE}/${SLUG}`); }
+    } catch (e) { showErrors(form, e); msg(e.message, true); btn.disabled = false; btn.textContent = editing ? 'Save changes' : 'Create'; }
+  };
+}
+function modal(html) { $('ix-mbody').innerHTML = html; $('ix-modal').hidden = false; }
+function closeModal() { $('ix-modal').hidden = true; $('ix-mbody').innerHTML = ''; }
+$('ix-x').onclick = closeModal; $('ix-modal').addEventListener('mousedown', (e) => { if (e.target === $('ix-modal')) closeModal(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+const confirmBox = (t) => window.confirm(t);
+
+/* ───── list view ───── */
+async function loadTab() {
+  if (SCR.dash) return dashboard();
+  const key = tab; const R = META.resources[key]; const st = LIST[key] = LIST[key] || { page: 1, search: '', sort: 'id', dir: 'desc', f: {} };
+  const listFields = R.fields.filter((f) => f.list || f.k === 'status').filter((f, i, a) => a.findIndex((x) => x.k === f.k) === i);
+  const filters = R.fields.filter((f) => !f.virtual && (f.t === 'select' || (f.t === 'ref' && f.list)) && (f.list || f.k === 'status'));
+  $('ix-body').innerHTML = `<div class="ix-card"><div class="ix-filters"><label>Search<input id="ix-s" value="${h(st.search)}" placeholder="Search…"></label>${filters.map((f) => `<label>${h(f.l)}<select data-fk="${f.k}" data-ref="${f.t === 'ref' ? f.ref : ''}"><option value="">All</option>${f.t === 'select' ? f.o.map((o) => `<option ${st.f[f.k] === o ? 'selected' : ''}>${h(o)}</option>`).join('') : ''}</select></label>`).join('')}<button class="ix-btn" id="ix-go">Apply</button><button class="ix-btn" id="ix-clr">Clear</button></div><div id="ix-table"><div class="ix-loading">Loading…</div></div></div>`;
+  for (const s of document.querySelectorAll('#ix-body select[data-ref]')) { if (!s.dataset.ref) continue; const l = await opts(s.dataset.ref); s.innerHTML = '<option value="">All</option>' + l.map((o) => `<option value="${o.id}" ${String(st.f[s.dataset.fk]) === String(o.id) ? 'selected' : ''}>${h(o.l)}</option>`).join(''); }
+  const draw = async () => {
+    $('ix-table').innerHTML = '<div class="ix-loading">Loading…</div>';
+    let d; try { d = await api('GET', `/${SLUGS[key]}?${qs({ page: st.page, search: st.search, sort: st.sort, dir: st.dir, ...st.f })}`); } catch (e) { $('ix-table').innerHTML = `<div class="ix-empty">Could not load: ${h(e.message)} <button class="ix-btn sm" id="ix-retry">Retry</button></div>`; $('ix-retry').onclick = draw; return; }
+    const cell = (f, x) => { const v = x[f.k]; if (f.k === 'status' || /status/.test(f.k)) return pill(v); if (f.t === 'ref') return h(x[f.k + '_label'] || '—'); if (f.t === 'datetime') return dt(v); if (f.t === 'bool') return v ? 'Yes' : 'No'; if (Array.isArray(v)) return h(v.join(', ')); if (f.fin && v == null) return '<span class="ix-muted">restricted</span>'; return h(v ?? '—'); };
+    $('ix-table').innerHTML = d.items.length ? `<div class="ix-tw"><table><thead><tr><th class="s" data-sort="ref">ID</th>${listFields.map((f) => `<th class="s" data-sort="${f.k}">${h(f.l)}${st.sort === f.k ? (st.dir === 'asc' ? ' ▲' : ' ▼') : ''}</th>`).join('')}<th>Actions</th></tr></thead><tbody>${d.items.map((x) => `<tr><td><a href="#" data-view="${x.id}">${h(x.ref)}</a></td>${listFields.map((f) => `<td>${cell(f, x)}</td>`).join('')}<td style="white-space:nowrap"><button class="ix-btn sm" data-view="${x.id}">View</button> ${META.can_write ? `<button class="ix-btn sm" data-edit="${x.id}">Edit</button>` : ''}${META.can_write && key === 'countries' ? ` <button class="ix-btn sm ${x.status === 'Active' ? 'dng' : 'ok'}" data-toggle="${x.id}" data-to="${x.status === 'Active' ? 'Inactive' : 'Active'}">${x.status === 'Active' ? 'Deactivate' : 'Activate'}</button>` : ''}</td></tr>`).join('')}</tbody></table></div>
+      <div class="ix-pager"><span>${d.total} record(s) · page ${d.page} of ${d.pages}</span><button class="ix-btn sm" id="ix-prev" ${d.page <= 1 ? 'disabled' : ''}>Prev</button><button class="ix-btn sm" id="ix-next" ${d.page >= d.pages ? 'disabled' : ''}>Next</button></div>` : `<div class="ix-empty">No ${h(NAME[key].toLowerCase())} records${st.search || Object.values(st.f).some(Boolean) ? ' match these filters' : ' yet'}.${META.can_write ? ` <button class="ix-btn sm pri" data-new="1">Create the first one</button>` : ''}</div>`;
+    document.querySelectorAll('#ix-table [data-sort]').forEach((th) => { th.onclick = () => { st.dir = st.sort === th.dataset.sort && st.dir === 'desc' ? 'asc' : 'desc'; st.sort = th.dataset.sort; draw(); }; });
+    document.querySelectorAll('#ix-table [data-view]').forEach((b) => { b.onclick = (e) => { e.preventDefault(); openDetail(key, b.dataset.view); }; });
+    document.querySelectorAll('#ix-table [data-edit]').forEach((b) => { b.onclick = async () => { try { openForm(key, await api('GET', `/${SLUGS[key]}/${b.dataset.edit}`)); } catch (e) { msg(e.message, true); } }; });
+    document.querySelectorAll('#ix-table [data-toggle]').forEach((b) => { b.onclick = async () => { if (!confirmBox(`${b.dataset.to === 'Inactive' ? 'Deactivate' : 'Activate'} this country?`)) return; try { await api('PATCH', `/countries/${b.dataset.toggle}/status`, { status: b.dataset.to }); resetOpts(); msg('Country status updated.'); draw(); } catch (e) { msg(e.message, true); } }; });
+    document.querySelectorAll('#ix-table [data-new]').forEach((b) => { b.onclick = () => openForm(key); });
+    if ($('ix-prev')) { $('ix-prev').onclick = () => { st.page--; draw(); }; $('ix-next').onclick = () => { st.page++; draw(); }; }
+  };
+  const apply = () => { st.search = $('ix-s').value; st.page = 1; document.querySelectorAll('[data-fk]').forEach((s) => { st.f[s.dataset.fk] = s.value; }); draw(); };
+  $('ix-go').onclick = apply; $('ix-s').onkeydown = (e) => { if (e.key === 'Enter') apply(); }; $('ix-clr').onclick = () => { LIST[key] = null; loadTab(); };
+  draw();
+}
+
+/* ───── detail ───── */
+function table(rows, cols) { return rows && rows.length ? `<div class="ix-tw"><table><thead><tr>${cols.map((c) => `<th>${h(c[1])}</th>`).join('')}</tr></thead><tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td>${c[2] ? c[2](r) : h(r[c[0]] ?? '—')}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '<div class="ix-muted">None recorded.</div>'; }
+const docsSection = (key, id, docs) => `<div class="ix-sec"><h4>Documents</h4>${table(docs, [['doc_type', 'Type'], ['original_name', 'File', (d) => `<a href="${API}/documents/${d.id}/file" target="_blank" rel="noopener">${h(d.original_name)}</a>`], ['status', 'Status', (d) => pill(d.status)], ['verified_by', 'Verified by'], ['expires_on', 'Expires'], ['id', '', (d) => META.can_approve ? `<button class="ix-btn sm ok" data-vd="${d.id}" data-s="Verified">Verify</button> <button class="ix-btn sm dng" data-vd="${d.id}" data-s="Rejected">Reject</button>` : '']])}
+  ${META.can_write ? `<form id="ix-up" class="ix-inline" style="margin-top:8px"><label class="ix-muted">Document type<br><select name="doc_type">${META.doc_types.map((t) => `<option>${h(t)}</option>`).join('')}</select></label><label class="ix-muted">File (PDF, image, Word, Excel · max 10 MB)<br><input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg,.doc,.docx,.xls,.xlsx"></label><label class="ix-muted">Expiry<br><input type="date" name="expires_on"></label><button class="ix-btn pri" type="submit">Upload</button></form>` : ''}</div>`;
+async function openDetail(key, id) {
+  let x; try { x = await api('GET', `/${SLUGS[key]}/${id}`); } catch (e) { msg(e.message, true); return; }
+  const R = META.resources[key]; const d = x.detail || {};
+  const fields = R.fields.filter((f) => !f.virtual);
+  const val = (f) => { const v = x[f.k]; if (f.t === 'ref') return h(x[f.k + '_label'] || '—'); if (f.k === 'status' || /status/.test(f.k)) return pill(v); if (f.t === 'datetime') return dt(v); if (f.t === 'bool') return v ? 'Yes' : 'No'; if (Array.isArray(v)) return h(v.join(', ') || '—'); return h(v ?? '—'); };
+  let html = `<h2>${h(NAME[key])} <small class="ix-muted">${h(x.ref)}</small> ${R.statusField ? pill(x[R.statusField]) : ''}</h2><div class="ix-actions" style="margin-bottom:10px">${META.can_write ? '<button class="ix-btn" id="d-edit">Edit</button>' : ''}<button class="ix-btn" id="d-refresh">Refresh</button></div>`;
+  if (d.note || d.disclaimer) html += `<div class="ix-note">${h(d.note || d.disclaimer)}</div>`;
+  html += `<div class="ix-dl">${fields.map((f) => `<div><span>${h(f.l)}</span>${val(f)}</div>`).join('')}</div>`;
+  if (key === 'routes') html += `<div class="ix-sec"><h4>Transit &amp; border points</h4><div>Transit countries: ${h((d.transit_countries || []).map((c) => c.name).join(', ') || '—')}</div><div>Border checkpoints: ${h((d.border_points || []).join(', ') || '—')}</div><div>Required permits: ${h((d.permits || []).join(', ') || '—')}</div></div><div class="ix-sec"><h4>Route map</h4><div class="ix-note" style="background:#eef4fc;border-color:#c9d6ea;color:#123b78">${routeLine(x, d)}</div></div><div class="ix-sec"><h4>Route history</h4>${table(d.history, [['created_at', 'When', (r) => dt(r.created_at)], ['action', 'Action'], ['summary', 'Summary'], ['user_name', 'By']])}</div>`;
+  if (key === 'countries') html += `<div class="ix-sec"><h4>Routes (${(d.routes || []).length})</h4>${table(d.routes, [['ref', 'ID'], ['name', 'Route'], ['mode', 'Mode'], ['status', 'Status', (r) => pill(r.status)]])}</div><div class="ix-grid ix-sec"><div><h4>Ports</h4>${table(d.ports, [['name', 'Port'], ['port_code', 'Code'], ['status', 'Status', (r) => pill(r.status)]])}</div><div><h4>Airports</h4>${table(d.airports, [['name', 'Airport'], ['iata_code', 'IATA'], ['status', 'Status', (r) => pill(r.status)]])}</div></div><div class="ix-sec"><h4>Customs requirements</h4>${table(d.requirements, [['declaration_type', 'Declaration'], ['document_type', 'Document'], ['cargo_type', 'Cargo'], ['mandatory', 'Mandatory', (r) => (r.mandatory ? 'Yes' : 'No')]])}</div><div class="ix-sec"><h4>Country-wise shipments</h4><b>${d.shipments ?? 0}</b> shipment(s) with customs or route records for this country.</div>`;
+  if (key === 'multi_routes') html += `<div class="ix-sec" id="legbox"></div><div class="ix-sec"><h4>Route timeline</h4>${table(d.timeline, [['occurred_at', 'When', (r) => dt(r.occurred_at)], ['event_type', 'Event'], ['description', 'Details']])}</div>`;
+  if (key === 'borders') html += `<div class="ix-sec"><h4>Record inspection</h4><form id="ix-insp" class="ix-inline"><select name="inspection_status">${['Pending', 'In Progress', 'Passed', 'Failed', 'Not Required'].map((s) => `<option>${s}</option>`).join('')}</select><input name="remarks" placeholder="Remarks"><button class="ix-btn pri" ${META.can_write ? '' : 'disabled'}>Save inspection</button></form></div><div class="ix-sec"><h4>Border history</h4>${table(d.history, [['occurred_at', 'When', (r) => dt(r.occurred_at)], ['event_type', 'Event'], ['description', 'Details']])}</div><div class="ix-sec"><h4>Linked customs</h4>${table(d.customs, [['ref', 'ID'], ['declaration_type', 'Type'], ['status', 'Status', (r) => pill(r.status)]])}</div>`;
+  if (key === 'customs') html += `<div class="ix-sec"><h4>Document requirements for destination country</h4>${table(d.requirements, [['document_type', 'Document'], ['mandatory', 'Mandatory', (r) => (r.mandatory ? 'Yes' : 'No')], ['submitted', 'Submitted', (r) => (r.submitted ? 'Yes' : '<span class="pill p-red">Missing</span>')], ['verified', 'Verified', (r) => (r.verified ? pill('Verified') : '—')]])}</div>${META.can_fin && META.can_write ? `<div class="ix-sec"><h4>Duty &amp; tax</h4><form id="ix-duty" class="ix-inline"><input name="duty_amount" type="number" step="any" min="0" placeholder="Duty" value="${h(x.duty_amount ?? '')}"><input name="tax_amount" type="number" step="any" min="0" placeholder="Tax" value="${h(x.tax_amount ?? '')}"><button class="ix-btn pri">Record duty/tax</button></form></div>` : ''}${META.can_write ? `<div class="ix-sec"><h4>Record inspection</h4><form id="ix-cinsp" class="ix-inline"><input name="inspection_date" type="date"><input name="notes" placeholder="Notes"><button class="ix-btn pri">Record</button></form></div>` : ''}<div class="ix-sec"><h4>Clearance history</h4>${table(d.events, [['created_at', 'When', (r) => dt(r.created_at)], ['event_type', 'Event'], ['to_status', 'Status'], ['notes', 'Notes'], ['evidence', 'Evidence'], ['user_name', 'By']])}</div>`;
+  if (key === 'partners') html += `<div class="ix-sec"><h4>Performance (from recorded leg times)</h4>${d.performance ? `Legs assigned: <b>${d.performance.legs_assigned}</b> · completed: <b>${d.performance.legs_completed}</b> · on-time: <b>${d.performance.on_time_pct == null ? 'not enough measured legs' : d.performance.on_time_pct + '%'}</b> · contract ${d.contract_valid ? 'valid' : '<span class="pill p-red">expired</span>'}` : ''}</div><div class="ix-sec"><h4>Assignments</h4>${table(d.assignments, [['ref', 'Leg'], ['shipment', 'Shipment'], ['mode', 'Mode'], ['status', 'Status', (r) => pill(r.status)]])}</div><div class="ix-sec"><h4>Customs brokerage</h4>${table(d.customs, [['ref', 'Declaration'], ['status', 'Status', (r) => pill(r.status)]])}</div><div class="ix-sec"><h4>Contract history</h4>${table(d.contracts, [['start_date', 'Start'], ['end_date', 'End'], ['terms', 'Terms']])}</div>`;
+  if (key === 'air_carriers') html += `<div class="ix-sec"><h4>Bookings</h4>${table(d.bookings, [['ref', 'Ref'], ['flight_no', 'Flight'], ['status', 'Status', (r) => pill(r.status)]])}</div>`;
+  if (key === 'shipping_lines') html += `<div class="ix-sec"><h4>Vessels</h4>${table(d.vessels, [['name', 'Vessel'], ['vessel_no', 'IMO'], ['status', 'Status', (r) => pill(r.status)]])}</div><div class="ix-sec"><h4>Bookings</h4>${table(d.bookings, [['ref', 'Ref'], ['status', 'Status', (r) => pill(r.status)]])}</div>`;
+  if (key === 'air_bookings' || key === 'sea_bookings') html += `${key === 'sea_bookings' ? `<div class="ix-sec"><h4>Containers</h4>${table(d.containers, [['container_no', 'Container'], ['container_type', 'Type'], ['seal_no', 'Seal'], ['status', 'Status', (r) => pill(r.status)]])}${META.can_write ? '<form id="ix-cont" class="ix-inline" style="margin-top:8px"><input name="container_no" placeholder="MSKU1234567"><input name="seal_no" placeholder="Seal no."><button class="ix-btn pri">Allocate container</button></form>' : ''}</div>` : ''}<div class="ix-sec"><h4>Tracking events (manual records)</h4>${table(d.events, [['occurred_at', 'When', (r) => dt(r.occurred_at)], ['event_type', 'Event'], ['location', 'Location'], ['source', 'Source'], ['notes', 'Notes'], ['user_name', 'By']])}${META.can_write ? '<form id="ix-ev" class="ix-inline" style="margin-top:8px"><input name="event_type" placeholder="Event (e.g. Cargo accepted)"><input name="location" placeholder="Location"><input name="occurred_at" type="datetime-local"><input name="notes" placeholder="Notes"><button class="ix-btn pri">Add event</button></form>' : ''}</div>`;
+  if (R.statusField && META.can_write) html += statusPanel(key, x, d);
+  if (d.documents !== undefined) html += docsSection(key, id, d.documents);
+  modal(html);
+  $('d-refresh').onclick = () => openDetail(key, id); if ($('d-edit')) $('d-edit').onclick = () => { x.detail = d; openForm(key, x); };
+  wireDetail(key, id, x, d);
+}
+function routeLine(x, d) { const o = [x.origin_city, x.origin_country_id_label].filter(Boolean).join(', '); const t = (d.transit_countries || []).map((c) => c.name); const b = (d.border_points || []); const de = [x.destination_city, x.destination_country_id_label].filter(Boolean).join(', '); return `${h(o)} → ${t.length ? h(t.join(' → ')) + ' → ' : ''}${h(de)} <span class="ix-muted">(${h(x.mode)}${b.length ? ' · borders: ' + h(b.join(', ')) : ''}). No coordinates or distances are generated; ${x.distance_km ? `configured distance ${h(x.distance_km)} km (${h(x.estimate_source)})` : 'no distance configured'}.</span>`; }
+function statusPanel(key, x, d) {
+  const R = META.resources[key]; const sf = R.statusField; const f = R.fields.find((q) => q.k === sf); const cur = x[sf];
+  let nexts = d.allowed_next || (R.flow ? R.flow[cur] || [] : f.o.filter((o) => o !== cur));
+  if ((key === 'countries' || key === 'partners') && !META.can_approve) return '<div class="ix-muted ix-sec">Status changes need a Super Admin or Operations Manager.</div>';
+  if (!nexts.length) return `<div class="ix-sec"><h4>Status</h4><div class="ix-muted">“${h(cur)}” is a final state.</div></div>`;
+  const extra = { borders: '<input name="evidence" placeholder="Evidence reference (for Cleared)"><input name="delay_hours" type="number" min="0" step="any" placeholder="Delay (h)">', customs: '<input name="customs_ref" placeholder="Customs reference no." value="' + h(x.customs_ref || '') + '"><input name="evidence" placeholder="Clearance evidence reference">', sea_bookings: '<input name="bl_no" placeholder="B/L number"><input name="container_no" placeholder="Container no."><input name="demurrage_amount" type="number" min="0" step="any" placeholder="Demurrage amount">', air_bookings: '<input name="awb_no" placeholder="Air Waybill no."><input name="at" type="datetime-local">' }[key] || '';
+  return `<div class="ix-sec"><h4>Update status</h4><form id="ix-st" class="ix-inline"><select name="status">${nexts.map((s) => `<option>${h(s)}</option>`).join('')}</select><input name="remarks" placeholder="Remarks / reason">${extra}<button class="ix-btn pri">Update</button></form></div>`;
+}
+function wireDetail(key, id, x, d) {
+  const again = () => openDetail(key, id);
+  document.querySelectorAll('[data-vd]').forEach((b) => { b.onclick = async () => { let note = ''; if (b.dataset.s === 'Rejected') { note = window.prompt('Reason for rejecting this document:'); if (!note) return; } try { await api('POST', `/documents/${b.dataset.vd}/verify`, { status: b.dataset.s, note }); msg(`Document ${b.dataset.s.toLowerCase()}.`); again(); } catch (e) { msg(e.message, true); } }; });
+  const up = $('ix-up'); if (up) up.onsubmit = async (e) => { e.preventDefault(); const fd = new FormData(up); if (!fd.get('file') || !fd.get('file').size) { msg('Choose a file to upload.', true); return; } try { await api('POST', `/${SLUGS[key]}/${id}/documents`, null, fd); msg('Document uploaded.'); again(); } catch (er) { msg(er.message, true); } };
+  const post = (formId, path, ok, method) => { const f = $(formId); if (f) f.onsubmit = async (e) => { e.preventDefault(); const body = Object.fromEntries(new FormData(f).entries()); try { await api(method || 'POST', path, body); msg(ok); again(); } catch (er) { msg(er.message, true); } }; };
+  post('ix-insp', `/border-crossings/${id}/inspection`, 'Inspection recorded.'); post('ix-cinsp', `/customs/${id}/inspection`, 'Inspection recorded.'); post('ix-duty', `/customs/${id}/duty-tax`, 'Duty and tax recorded.', 'PATCH');
+  post('ix-cont', `/sea-bookings/${id}/containers`, 'Container allocated.'); post('ix-ev', `/${SLUGS[key]}/${id}/events`, 'Event recorded.');
+  const st = $('ix-st'); if (st) st.onsubmit = async (e) => { e.preventDefault(); const body = Object.fromEntries([...new FormData(st).entries()].filter(([, v]) => v !== '')); if (!confirmBox(`Change status to “${body.status}”?`)) return; try { await api('PATCH', `/${SLUGS[key]}/${id}/status`, body); resetOpts(); msg(`Status changed to ${body.status}.`); again(); loadTab(); } catch (er) { msg(er.message, true); } };
+  if (key === 'multi_routes') legManager(id, x);
+}
+async function legManager(id, route) {
+  const box = $('legbox'); const draw = async () => {
+    const legs = await api('GET', `/multi-routes/${id}/legs`); const EX = ['Departed', 'In Transit', 'Arrived', 'Handed Over']; const canW = META.can_write;
+    box.innerHTML = `<h4>Route legs (${legs.length}) · total est. ${h(route.total_hours || 0)} h</h4>${legs.length ? `<div class="ix-tw"><table><thead><tr><th>#</th><th>From → To</th><th>Mode</th><th>Partner / carrier / line</th><th>Est. dep → arr</th><th>Actual</th><th>Status</th><th>Actions</th></tr></thead><tbody>${legs.map((l, i) => `<tr><td>${l.seq}</td><td>${h(l.origin_location)} <span class="ix-muted">${h(l.origin_country_id_label || '')}</span><br>→ ${h(l.destination_location)} <span class="ix-muted">${h(l.destination_country_id_label || '')}</span></td><td>${h(l.mode)}</td><td>${h([l.partner_id_label, l.carrier_id_label, l.line_id_label].filter(Boolean).join(' / ') || '—')}</td><td>${dt(l.est_departure)}<br>${dt(l.est_arrival)}</td><td>${dt(l.act_departure)}<br>${dt(l.act_arrival)}</td><td>${pill(l.status)}</td><td style="white-space:nowrap">${canW ? (EX.includes(l.status) ? '' : `<button class="ix-btn sm" data-up="${l.id}" ${i === 0 ? 'disabled' : ''}>↑</button><button class="ix-btn sm" data-dn="${l.id}" ${i === legs.length - 1 ? 'disabled' : ''}>↓</button><button class="ix-btn sm" data-le="${l.id}">Edit</button><button class="ix-btn sm dng" data-rm="${l.id}">Remove</button>`) + ` ${l.status === 'Planned' ? `<button class="ix-btn sm ok" data-ev="depart" data-id="${l.id}">Depart</button>` : ''}${l.status === 'Departed' || l.status === 'In Transit' ? `<button class="ix-btn sm ok" data-ev="arrive" data-id="${l.id}">Arrive</button>` : ''}${l.status === 'Arrived' ? `<button class="ix-btn sm ok" data-ev="handover" data-id="${l.id}">Handover</button>` : ''}` : ''}</td></tr>`).join('')}</tbody></table></div>` : '<div class="ix-empty">No legs yet. Add the first leg.</div>'}${canW ? '<button class="ix-btn pri" id="leg-add" style="margin-top:8px">+ Add leg</button>' : ''}`;
+    const act = (sel, fn) => box.querySelectorAll(sel).forEach((b) => { b.onclick = async () => { try { await fn(b); await draw(); } catch (e) { msg(e.message, true); } }; });
+    const move = (b, delta) => { const ids = legs.map((l) => l.id); const i = ids.indexOf(Number(b.dataset.up || b.dataset.dn)); ids.splice(i + delta, 0, ids.splice(i, 1)[0]); return api('POST', `/multi-routes/${id}/legs/reorder`, { order: ids }); };
+    act('[data-up]', (b) => move(b, -1)); act('[data-dn]', (b) => move(b, 1));
+    act('[data-rm]', async (b) => { if (!confirmBox('Remove this planned leg? It stays in the audit history.')) return; await api('DELETE', `/legs/${b.dataset.rm}`); msg('Leg removed.'); });
+    act('[data-ev]', async (b) => { const loc = b.dataset.ev === 'handover' ? window.prompt('Handover location:') : ''; if (b.dataset.ev === 'handover' && !loc) return; await api('POST', `/legs/${b.dataset.id}/events`, { event: b.dataset.ev, location: loc }); msg(`Leg ${b.dataset.ev} recorded.`); });
+    box.querySelectorAll('[data-le]').forEach((b) => { b.onclick = async () => openForm('legs', await api('GET', `/legs/${b.dataset.le}`)); });
+    if ($('leg-add')) $('leg-add').onclick = () => { const last = legs[legs.length - 1]; openForm('legs', null, { multi_route_id: Number(id), ...(last ? { origin_country_id: last.destination_country_id, origin_location: last.destination_location } : { origin_country_id: route.origin_country_id }) }); };
+  };
+  try { await draw(); } catch (e) { box.innerHTML = `<div class="ix-empty">${h(e.message)}</div>`; }
+}
+
+/* ───── dashboard ───── */
+const DF = {};
+async function dashboard() {
+  const body = $('ix-body');
+  const sel = (id, label, src, extra) => `<label>${label}<select id="${id}"><option value="">All</option></select></label>`;
+  body.innerHTML = `<div class="ix-card"><div class="ix-filters"><label>From<input type="date" id="df-from" value="${h(DF.from || '')}"></label><label>To<input type="date" id="df-to" value="${h(DF.to || '')}"></label>${sel('df-oc', 'Origin country')}${sel('df-dc', 'Destination country')}<label>Transport mode<select id="df-mode"><option value="">All</option>${META.modes.map((m) => `<option ${DF.mode === m ? 'selected' : ''}>${h(m)}</option>`).join('')}</select></label>${sel('df-p', 'Shipping partner')}<label>Shipment status<select id="df-st"><option value="">All</option>${['Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched', 'In Transit', 'On Hold', 'Delivered', 'Cancelled'].map((m) => `<option ${DF.status === m ? 'selected' : ''}>${m}</option>`).join('')}</select></label><label>Customs status<select id="df-cs"><option value="">All</option>${META.resources.customs.fields.find((f) => f.k === 'status').o.map((m) => `<option ${DF.customs_status === m ? 'selected' : ''}>${h(m)}</option>`).join('')}</select></label><label>Border status<select id="df-bs"><option value="">All</option>${META.resources.borders.fields.find((f) => f.k === 'status').o.map((m) => `<option ${DF.border_status === m ? 'selected' : ''}>${h(m)}</option>`).join('')}</select></label><button class="ix-btn pri" id="df-go">Apply</button><button class="ix-btn" id="df-clr">Clear</button></div></div><div id="dash-out"><div class="ix-loading">Loading…</div></div>`;
+  const fill = async (id, src, key) => { const l = await opts(src); $(id).innerHTML = '<option value="">All</option>' + l.map((o) => `<option value="${o.id}" ${String(DF[key]) === String(o.id) ? 'selected' : ''}>${h(o.l)}</option>`).join(''); };
+  fill('df-oc', 'countries', 'origin_country_id'); fill('df-dc', 'countries', 'destination_country_id'); fill('df-p', 'partners', 'partner_id');
+  const go = async () => {
+    Object.assign(DF, { from: $('df-from').value, to: $('df-to').value, origin_country_id: $('df-oc').value, destination_country_id: $('df-dc').value, mode: $('df-mode').value, partner_id: $('df-p').value, status: $('df-st').value, customs_status: $('df-cs').value, border_status: $('df-bs').value });
+    $('dash-out').innerHTML = '<div class="ix-loading">Loading…</div>'; let d; try { d = await api('GET', `/dashboard/statistics?${qs(DF)}`); } catch (e) { $('dash-out').innerHTML = `<div class="ix-empty">${h(e.message)} <button class="ix-btn sm" id="dr">Retry</button></div>`; $('dr').onclick = go; return; }
+    const s = d.stats; const K = [['Total International Shipments', s.total], ['Pending International Bookings', s.pending_bookings], ['In Transit', s.in_transit], ['Customs Clearance Pending', s.customs_pending], ['Customs Cleared', s.customs_cleared], ['Border Crossing Pending', s.border_pending], ['Delayed Shipments', s.delayed], ['Air Freight', s.air], ['Sea Freight', s.sea], ['Multimodal', s.multimodal], ['Completed', s.completed], ['Cancelled', s.cancelled]];
+    const bars = (rows) => { const m = Math.max(1, ...rows.map((r) => r.count)); return rows.length ? `<div class="ix-bars">${rows.map((r) => `<div class="row"><span title="${h(r.label)}">${h(r.label)}</span><div class="bar"><i style="width:${(r.count / m) * 100}%"></i></div><b>${r.count}</b></div>`).join('')}</div>` : '<div class="ix-empty">No data for the selected filters.</div>'; };
+    const L = (rows, f, e) => (rows.length ? `<ul class="ix-list">${rows.map(f).join('')}</ul>` : `<div class="ix-empty">${e}</div>`);
+    $('dash-out').innerHTML = `<div class="ix-kpis">${K.map((k, i) => `<div class="ix-kpi k${i % 6}"><b>${k[1]}</b><span>${k[0]}</span></div>`).join('')}</div><div class="ix-grid">
+      <div class="ix-card"><h3>Shipment tracking (in transit — from recorded milestones)</h3>${L(d.tracking, (t) => `<li><span>${h(t.number)} · ${h(t.origin || '')} → ${h(t.destination || '')}<br><span class="ix-muted">${h(t.milestone || 'No milestone yet')}${t.mode ? ' · ' + h(t.mode) : ''}</span></span>${pill(t.status)}</li>`, 'No international shipments in transit.')}${d.lanes.length ? `<h3 style="margin-top:14px">Active lanes</h3>${L(d.lanes, (l) => `<li><span>${h(l.lane)}</span><b>${l.count} (${l.in_transit} in transit)</b></li>`, '')}` : ''}</div>
+      <div class="ix-card"><h3>Shipments by origin country</h3>${bars(d.by_origin)}</div><div class="ix-card"><h3>Shipments by destination country</h3>${bars(d.by_destination)}</div><div class="ix-card"><h3>Shipments by transport mode</h3>${bars(d.by_mode)}</div>
+      <div class="ix-card"><h3>Customs clearance status</h3>${bars(d.customs_status)}</div><div class="ix-card"><h3>Border crossing status</h3>${bars(d.border_status)}</div>
+      <div class="ix-card"><h3>Upcoming vessel departures (ETD)</h3>${L(d.upcoming_vessels, (v) => `<li><a href="${BASE}/sea-ports">${h(v.ref)} · ${h(v.origin_port_id_label || '')} → ${h(v.destination_port_id_label || '')}</a><span>${dt(v.etd)}</span></li>`, 'No scheduled vessel departures.')}</div>
+      <div class="ix-card"><h3>Upcoming flight departures</h3>${L(d.upcoming_flights, (v) => `<li><a href="${BASE}/air-carriers">${h(v.ref)} · ${h(v.flight_no || '')} ${h(v.origin_airport_id_label || '')} → ${h(v.destination_airport_id_label || '')}</a><span>${dt(v.departure_at)}</span></li>`, 'No scheduled flights.')}</div>
+      <div class="ix-card"><h3>Delayed international shipments</h3>${L(d.delayed, (v) => `<li><a href="/admin/shipments/shipment-details/${v.id}">${h(v.number)} → ${h(v.destination || '')}</a>${pill(v.status)}</li>`, 'No delayed shipments.')}</div>
+      <div class="ix-card"><h3>Pending documentation (awaiting verification)</h3>${L(d.pending_docs, (v) => `<li><span>${h(v.doc_type)} · ${h(v.shipment || v.owner_type)}</span><span class="ix-muted">${dt(v.created_at)}</span></li>`, 'No documents awaiting verification.')}</div>
+      <div class="ix-card"><h3>Shipping partner performance</h3>${L(d.partner_performance, (p) => `<li><span>${h(p.partner)}<br><span class="ix-muted">${p.legs_assigned} legs · ${p.legs_completed} completed</span></span><b>${p.on_time_pct == null ? 'n/a' : p.on_time_pct + '% on time'}</b></li>`, 'No partner assignments yet.')}</div>
+      <div class="ix-card"><h3>Recent shipment activities</h3>${L(d.activities, (a) => `<li><span><b>${h(a.event_type)}</b> · ${h(a.shipment || '')}<br><span class="ix-muted">${h(a.description)}</span></span><span class="ix-muted">${dt(a.occurred_at)}</span></li>`, 'No international activity recorded yet.')}</div></div>`;
+  };
+  $('df-go').onclick = go; $('df-clr').onclick = () => { Object.keys(DF).forEach((k) => delete DF[k]); dashboard(); }; go();
+}
+
+/* ───── boot ───── */
+async function boot() {
+  try { META = await api('GET', '/meta'); } catch (e) { $('ix-body').innerHTML = `<div class="ix-empty">${h(e.message)}</div>`; return; }
+  const A = $('ix-actions');
+  if (SCR.dash) A.innerHTML = `<a class="ix-btn pri" href="/admin/bookings/create-booking">+ New International Booking</a><a class="ix-btn" href="${BASE}/multi-leg">Configure multi-leg route</a>`;
+  else { A.innerHTML = (SCR.report ? '<button class="ix-btn" id="ix-rep">Generate report</button>' : '') + (META.can_write ? '<button class="ix-btn pri" id="ix-new"></button>' : ''); }
+  const tabsEl = $('ix-tabs');
+  if (SCR.tabs.length > 1) tabsEl.innerHTML = SCR.tabs.map((t) => `<button class="ix-tab ${t[0] === tab ? 'on' : ''}" data-t="${t[0]}">${h(t[1])}</button>`).join('');
+  const label = () => { if ($('ix-new')) $('ix-new').textContent = `+ New ${NAME[tab]}`; };
+  tabsEl.querySelectorAll('[data-t]').forEach((b) => { b.onclick = () => { tab = b.dataset.t; tabsEl.querySelectorAll('.ix-tab').forEach((x) => x.classList.toggle('on', x === b)); label(); loadTab(); }; });
+  if ($('ix-new')) { label(); $('ix-new').onclick = () => openForm(tab); }
+  if ($('ix-rep')) $('ix-rep').onclick = async () => { try { const r = await api('GET', `/reports/${SCR.report}`); const rows = r.rows; const csv = [Object.keys(rows[0] || { empty: '' }).join(','), ...rows.map((x) => Object.values(x).map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(','))].join('\n'); const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' })); a.download = `${SCR.report}-report.csv`; a.click(); msg(`Report generated (${rows.length} row(s)).`); } catch (e) { msg(e.message, true); } };
+  await loadTab();
+  if (MODE === 'create' && tab) openForm(tab);
+  else if ((MODE === 'detail' || MODE === 'edit') && SID && tab) { if (MODE === 'detail') openDetail(tab, SID); else openForm(tab, await api('GET', `/${SLUGS[tab]}/${SID}`)); }
+}
+boot();
+})();
+</script>
+<% __output = end(__output) %>

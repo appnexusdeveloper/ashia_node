@@ -1,0 +1,34 @@
+<div class="card">
+    <div class="card-h"><h3><%= b['title'] %></h3></div>
+    <div class="card-b">
+        <form method="POST" action="<%= route('form.submit', [locals.module, locals.slug]) %>">
+            <%- csrf_field() %>
+            <div class="fgrid <%= b['cols'] == 1 ? 'c1' : '' %>">
+                <% for (const f of b['fields']) { %>
+                    <div class="<%= f['span'] == 2 ? 'full' : '' %>">
+                        <% const req_ = /\*\s*$/.test(f['label']); %><label class="lbl"><%= f['label'].replace(/\s*\*\s*$/, '') %><% if (req_) { %> <span style="color:#c62828" title="Required">*</span><% } %></label>
+                        <% if (f['type'] === 'select') { %>
+                            <select class="sel" <%= req_ ? 'required' : '' %> name="f[<%= f['label'] %>]">
+                                <% if (empty(f['value'])) { %><option value="">Select…</option><% } %>
+                                <% for (const o of f['opts']) { %><option <%= o === f['value'] ? 'selected' : '' %>><%= o %></option><% } %>
+                            </select>
+                        <% } else if (f['type'] === 'textarea') { %>
+                            <textarea class="ta" <%= req_ ? 'required' : '' %> name="f[<%= f['label'] %>]" placeholder="Type here…"><%= f['value'] %></textarea>
+                        <% } else { %>
+                            <input class="inp" <%= req_ ? 'required' : '' %> name="f[<%= f['label'] %>]" type="<%= f['type'] %>" value="<%= f['value'] %>">
+                        <% } %>
+                    </div>
+                <% } %>
+            </div>
+            <div class="form-foot">
+                <% if (can('portal.write')) { %><% for (const [i, btn] of b['buttons'].entries()) { const __first = i === 0, __last = i === b['buttons'].length - 1; %>
+                    <% if (__first && !__last && /cancel|reset|clear|discard/i.test(btn)) { %>
+                        <button type="reset" class="btn"><%= btn %></button>
+                    <% } else { %>
+                        <button type="submit" class="btn <%= __last ? 'btn-primary' : '' %>"><%= btn %></button>
+                    <% } %>
+                <% } } else { %><span style="color:var(--muted);font-size:13px">Read-only access — you cannot submit this form.</span><% } %>
+            </div>
+        </form>
+    </div>
+</div>

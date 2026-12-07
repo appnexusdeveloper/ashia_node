@@ -1,0 +1,45 @@
+<%
+    const php = require('../utils/compat');
+    const kind = b['kind'];
+%>
+<% if (b['empty'] ?? false) { %>
+<div class="card" style="height:100%"><div class="card-h"><h3><%= b['title'] %></h3></div><div class="card-b" style="color:var(--muted);font-size:13px;padding:34px 0;text-align:center">No data yet. This chart fills in as records are added.</div></div>
+<% } else { %>
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3>
+        <% if (['line','bar'].includes(kind)) { %>
+            <div class="flex gap-3 text-xs" style="font-weight:600">
+                <% for (const [i, s] of b['series'].entries()) { %><span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:<%= ['#1765C0','#F5B800','#22A559','#7C5CFC'][i % 4] %>"></i><%= s %></span><% } %>
+            </div>
+        <% } %>
+    </div>
+    <div class="card-b">
+    <% if (kind === 'donut') { %>
+        <% const d = Fmt.donut(b); %>
+        <% const tot = php.array_sum(d['data']); %>
+        <div class="flex items-center gap-5 flex-wrap">
+            <div style="position:relative;width:170px;height:170px;flex:none">
+                <canvas data-donut='<%- php.blade_json(d) %>'></canvas>
+                <div style="position:absolute;inset:0;display:grid;place-items:center;text-align:center;pointer-events:none"><div><b style="font-size:21px;color:#14213d;font-weight:800"><%= !empty(b['sub']) ? b['sub'] : php.number_format(tot) %></b><small style="display:block;color:var(--muted);font-weight:600">Total</small></div></div>
+            </div>
+            <div style="flex:1;min-width:150px">
+                <% for (const [i, l] of d['labels'].entries()) { %>
+                    <div class="flex items-center gap-2" style="padding:5px 0;font-size:13px">
+                        <i style="width:10px;height:10px;border-radius:99px;background:<%= d['colors'][i] %>"></i><span><%= l %></span>
+                        <b style="margin-left:auto"><%= tot > 0 ? php.round(d['data'][i] / tot * 100) : 0 %>%</b>
+                    </div>
+                <% } %>
+            </div>
+        </div>
+    <% } else if (kind === 'hbar') { %>
+        <% const max = Math.max(...b['items'].map((i) => i[1])); %>
+        <% for (const [i, it] of b['items'].entries()) { %>
+            <div class="barrow"><div class="top"><span><%= it[0] %></span><span><%= php.number_format(it[1]) %></span></div>
+                <div class="bar"><i style="width:<%= php.round(it[1] / max * 100) %>%;<%= i % 2 ? 'background:linear-gradient(90deg,#7C5CFC,#a78bfa)' : '' %>"></i></div></div>
+        <% } %>
+    <% } else { %>
+        <div style="height:<%= b['h'] %>px"><canvas data-chart='<%- php.blade_json(Fmt.chart(b)) %>'></canvas></div>
+    <% } %>
+    </div>
+</div>
+<% } %>

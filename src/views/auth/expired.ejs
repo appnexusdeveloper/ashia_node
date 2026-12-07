@@ -1,0 +1,12 @@
+<% layout('layouts/auth') %>
+<% section('page', 'Session Expired') %>
+<% begin('content', __output) %>
+<div style="text-align:center">
+    <div style="position:relative;width:150px;height:110px;margin:0 auto 10px">
+        <svg viewBox="0 0 150 110" width="150" height="110"><rect x="22" y="8" width="106" height="72" rx="8" fill="#e8f0fc" stroke="#1765C0" stroke-width="4"/><rect x="8" y="82" width="134" height="10" rx="5" fill="#1765C0"/><circle cx="75" cy="44" r="24" fill="#fff" stroke="#1765C0" stroke-width="4"/><path d="M75 30v15l10 6" stroke="#1765C0" stroke-width="4" fill="none" stroke-linecap="round"/><circle cx="122" cy="84" r="15" fill="#E5484D"/><path d="M122 76v10M122 91v2" stroke="#fff" stroke-width="4" stroke-linecap="round"/></svg>
+    </div>
+    <h2 style="margin:0;font-size:26px;color:var(--navy);font-weight:800">Session Expired</h2>
+    <p style="color:var(--muted);margin:10px 0 22px">Your session has expired due to inactivity for security reasons.<br>Please sign in again to continue.</p>
+    <a href="<%= route('login') %>" class="btn btn-primary btn-block"><%- icon('log-in') %> Sign In Again</a>
+</div>
+<% __output = end(__output) %>

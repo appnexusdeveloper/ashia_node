@@ -1,0 +1,85 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<%
+  const c = data ? data.customer : null;
+  const fmt = (v) => Number(v || 0).toLocaleString('en-US');
+  const day = (v) => (v ? String(v).slice(0, 10) : '—');
+  const pill = (s) => ({ Verified: 'green', Active: 'green', Delivered: 'green', Success: 'green', Paid: 'green', Approved: 'green', Rejected: 'red', Delayed: 'red', Cancelled: 'red', Suspended: 'red', Failed: 'red' }[s] || 'amber');
+  const tabs = [['overview', 'Overview'], ['bookings', 'Bookings'], ['shipments', 'Shipments'], ['payments', 'Payments'], ['documents', 'Documents'], ['activity', 'Activity']];
+%>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p>Full customer account view</p></div><a class="btn" href="/admin/customers/kyc-verification">← KYC &amp; Verification</a></div>
+<% if (!c) { %><div class="card" style="padding:30px;text-align:center;color:#6b7a90">No customers yet.</div><% } else { %>
+<div class="card" style="padding:20px;display:flex;gap:18px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+  <span class="avatar" style="width:72px;height:72px;font-size:24px"><%= String(c.name).split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase() %></span>
+  <div style="flex:1;min-width:220px"><h2 style="margin:0"><%= c.name %></h2>
+    <small style="color:var(--muted)"><%= c.code %> · <%= data.user ? (data.user.account_type || data.user.role) : 'customer' %> · Joined <%= day(c.created_at) %></small>
+    <div style="margin-top:8px;display:flex;gap:6px"><span class="pill <%= pill(c.status) %>"><%= c.status %></span><span class="pill <%= pill(c.kyc_status) %>">KYC <%= c.kyc_status || 'Pending' %></span></div></div>
+  <div style="display:flex;gap:26px;flex-wrap:wrap">
+    <div><small>Phone</small><b style="display:block"><%= c.phone || '—' %></b></div>
+    <div><small>Email</small><b style="display:block"><%= (data.user && data.user.email) || '—' %></b></div>
+    <div><small>City</small><b style="display:block"><%= c.city || '—' %></b></div>
+  </div>
+</div>
+<div class="card" style="padding:8px;margin-bottom:14px;display:flex;gap:6px;flex-wrap:wrap">
+  <% for (const [k, l] of tabs) { %><a href="?customer=<%= c.id %>&tab=<%= k %>" class="btn <%= tab === k ? 'primary' : '' %>"><%= l %></a><% } %>
+</div>
+
+<% if (tab === 'overview') { %>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:14px">
+  <div class="card" style="padding:14px"><small>Bookings</small><div style="font-size:26px;font-weight:800"><%= data.stats.bookings %></div></div>
+  <div class="card" style="padding:14px"><small>Shipments</small><div style="font-size:26px;font-weight:800"><%= data.stats.shipments %></div></div>
+  <div class="card" style="padding:14px"><small>Total Invoiced</small><div style="font-size:26px;font-weight:800"><%= fmt(data.stats.invoiced) %></div></div>
+  <div class="card" style="padding:14px"><small>Outstanding</small><div style="font-size:26px;font-weight:800"><%= fmt(data.stats.outstanding) %></div></div>
+</div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px">
+  <div class="card" style="padding:16px"><h3 style="margin-top:0">Contact &amp; Address</h3>
+    <% for (const [l, v] of [['Phone', c.phone], ['Alt. phone', data.profile && data.profile.alt_phone], ['Email', data.user && data.user.email], ['City', c.city], ['Country', data.profile && data.profile.country]]) { %><div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #edf2fa"><span style="color:var(--muted)"><%= l %></span><b><%= v || '—' %></b></div><% } %>
+    <% for (const a of data.addresses) { %><div style="padding:7px 0;border-bottom:1px solid #edf2fa"><b><%= a.label %></b><small style="display:block;color:var(--muted)"><%= a.line1 %>, <%= a.city %> <%= a.country %></small></div><% } %>
+  </div>
+  <div class="card" style="padding:16px"><h3 style="margin-top:0">Account</h3>
+    <% for (const [l, v] of [['Customer ID', c.code], ['Account type', data.user && (data.user.account_type || data.user.role)], ['Status', c.status], ['KYC status', c.kyc_status || 'Pending'], ['Documents uploaded', data.documents.length], ['Invoices', data.stats.invoices]]) { %><div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #edf2fa"><span style="color:var(--muted)"><%= l %></span><b><%= v === undefined || v === null || v === '' ? '—' : v %></b></div><% } %>
+  </div>
+  <% const co = data.profile && data.profile.company; if (co && Object.keys(co).length) { %>
+  <div class="card" style="padding:16px"><h3 style="margin-top:0">Company</h3>
+    <% for (const [l, v] of Object.entries(co)) { %><div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid #edf2fa"><span style="color:var(--muted)"><%= l.replace(/_/g, ' ') %></span><b><%= typeof v === 'object' ? JSON.stringify(v) : v %></b></div><% } %>
+  </div><% } %>
+</div>
+
+<% } else if (tab === 'bookings') { %>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%"><thead><tr><th>Booking</th><th>Service</th><th>Route</th><th>Pickup</th><th>Amount</th><th>Status</th></tr></thead><tbody>
+<% if (!data.bookings.length) { %><tr><td colspan="6" style="text-align:center;padding:24px;color:#6b7a90">No bookings yet.</td></tr><% } %>
+<% for (const r of data.bookings) { %><tr><td><b><%= r.number %></b></td><td><%= r.service %></td><td><%= r.origin %> → <%= r.destination %></td><td><%= day(r.pickup_date) %></td><td><%= fmt(r.amount) %></td><td><span class="pill <%= pill(r.status) %>"><%= r.status %></span></td></tr><% } %></tbody></table></div>
+
+<% } else if (tab === 'shipments') { %>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%"><thead><tr><th>Shipment</th><th>Service</th><th>Route</th><th>ETA</th><th>Status</th></tr></thead><tbody>
+<% if (!data.shipments.length) { %><tr><td colspan="5" style="text-align:center;padding:24px;color:#6b7a90">No shipments yet.</td></tr><% } %>
+<% for (const r of data.shipments) { %><tr><td><b><%= r.number %></b></td><td><%= r.service %></td><td><%= r.origin %> → <%= r.destination %></td><td><%= day(r.eta) %></td><td><span class="pill <%= pill(r.status) %>"><%= r.status %></span></td></tr><% } %></tbody></table></div>
+
+<% } else if (tab === 'payments') { %>
+<h3>Invoices</h3>
+<div class="card" style="overflow:auto;margin-bottom:14px"><table class="tbl" style="width:100%"><thead><tr><th>Invoice</th><th>Issued</th><th>Due</th><th>Amount</th><th>Paid</th><th>Balance</th></tr></thead><tbody>
+<% if (!data.invoices.length) { %><tr><td colspan="6" style="text-align:center;padding:24px;color:#6b7a90">No invoices yet.</td></tr><% } %>
+<% for (const r of data.invoices) { %><tr><td><b><%= r.number %></b></td><td><%= day(r.issued_on) %></td><td><%= day(r.due_on) %></td><td><%= fmt(r.amount) %></td><td><%= fmt(r.paid) %></td><td><%= fmt(Number(r.amount) - Number(r.paid)) %></td></tr><% } %></tbody></table></div>
+<h3>Payments</h3>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%"><thead><tr><th>Payment</th><th>Method</th><th>Amount</th><th>Date</th><th>Status</th></tr></thead><tbody>
+<% if (!data.payments.length) { %><tr><td colspan="5" style="text-align:center;padding:24px;color:#6b7a90">No payments yet.</td></tr><% } %>
+<% for (const r of data.payments) { %><tr><td><b><%= r.number %></b></td><td><%= r.method %></td><td><%= fmt(r.amount) %></td><td><%= day(r.paid_on) %></td><td><span class="pill <%= pill(r.status) %>"><%= r.status %></span></td></tr><% } %></tbody></table></div>
+
+<% } else if (tab === 'documents') { %>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%"><thead><tr><th>Document</th><th>File</th><th>Uploaded</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody>
+<% if (!data.documents.length) { %><tr><td colspan="6" style="text-align:center;padding:24px;color:#6b7a90">No KYC documents uploaded.</td></tr><% } %>
+<% for (const d of data.documents) { %><tr><td><b><%= d.label %></b></td><td><%= d.original_name %></td><td><%= day(d.uploaded_on) %></td><td><%= day(d.expires_on) %></td>
+  <td><span class="pill <%= pill(d.status) %>"><%= d.status %></span><% if (d.reject_reason) { %><small style="display:block;color:#c0392b"><%= d.reject_reason %></small><% } %></td>
+  <td><a class="btn btn-sm" href="/admin/kyc-documents/<%= d.id %>/file" target="_blank" rel="noopener"><%- icon('eye', {style: 'width:14px;height:14px;vertical-align:-2px'}) %> View</a></td></tr><% } %></tbody></table></div>
+<p style="margin-top:10px"><a class="link" href="/admin/customers/kyc-verification?search=<%= encodeURIComponent(c.name) %>">Approve / reject these documents →</a></p>
+
+<% } else if (tab === 'activity') { %>
+<div class="card" style="padding:8px 16px">
+<% if (!data.activity.length) { %><div style="padding:24px;text-align:center;color:#6b7a90">No activity yet.</div><% } %>
+<% for (const a of data.activity) { %><div style="display:flex;justify-content:space-between;gap:12px;padding:11px 0;border-bottom:1px solid #edf2fa"><span><b><%= a.title %></b><small style="display:block;color:var(--muted)"><%= a.body %></small></span><small style="color:#8a9bb8;white-space:nowrap"><%= String(a.created_at).slice(0, 16).replace('T', ' ') %></small></div><% } %>
+</div>
+<% } %>
+<% } %>
+<% __output = end(__output) %>

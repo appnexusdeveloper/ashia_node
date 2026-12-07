@@ -1,0 +1,147 @@
+'use strict';
+/** Transporter app routes (docs/Transporter_App_API_Endpoints.md). Mounted on /api/v1; the auth/app/master/legal routes that already exist are not repeated. */
+const express = require('express');
+const H = require('../controllers/Api/PartnerAppController');
+const AC = require('../controllers/Api/CustomerAccountController');
+const { ApiError, ok } = require('../utils/apiResponse');
+
+const M = H.M;
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const E = (f, m) => new ApiError(422, 'The given data was invalid.', { [f]: [m] });
+const cr = H.create; const ls = H.lister; const one = H.single;
+const inList = (b, f, l) => { if (!l.includes(b[f])) throw E(f, `The ${f.replace(/_/g, ' ')} must be one of: ${l.join(', ')}.`); };
+
+module.exports = (authApi, limit) => {
+  const r = express.Router();
+  const pub = (m, p, h) => r[m](p, wrap(h));
+  const sec = (m, p, h) => r[m](p, authApi, wrap(h));
+  const lim = (m, p, ...h) => r[m](p, limit, ...h.map(wrap));
+
+  // 1-2 app content
+  pub('get', '/app/onboarding-slides', async (q, s2) => ok(s2, [{ id: 1, title: 'Regular Business', body: 'Access verified and high-quality transport orders.' }, { id: 2, title: 'Better Earnings', body: 'Competitive rates and timely, secure payments.' }, { id: 3, title: 'Manage Your Fleet', body: 'Add vehicles, drivers and track your operations in one app.' }, { id: 4, title: 'Wide Coverage', body: 'Domestic and international transport opportunities.' }]));
+  pub('get', '/app/languages', async (q, s2) => ok(s2, [{ code: 'en', name: 'English' }, { code: 'fr', name: 'Français' }, { code: 'ar', name: 'العربية' }]));
+  pub('get', '/app/translations/:locale', async (q, s2) => { const all = require('../../resources/partner/translations.json'); if (!all[q.params.locale]) throw new ApiError(404, 'Unsupported locale.'); ok(s2, { locale: q.params.locale, strings: { ...all.en, ...all[q.params.locale] } }); });
+  // 2-3 auth extras (register/login/refresh/logout/otp/forgot/reset/countries/legal already exist on /api/v1)
+  pub('get', '/master/countries/:id/regions', H.regions); pub('get', '/master/countries/:id/cities', H.cities);
+  lim('post', '/auth/social/google', AC.google);
+  lim('post', '/auth/social/apple', AC.apple);
+  sec('post', '/auth/accept-terms', H.acceptTerms); sec('put', '/auth/mobile', H.mobileChange);
+  r.post('/auth/email/send-verification', limit, authApi, wrap(AC.emailSend)); r.post('/auth/email/resend', limit, authApi, wrap(AC.emailSend)); lim('post', '/auth/email/verify', H.emailVerify);
+  sec('put', '/auth/password', AC.changePassword); sec('put', '/auth/2fa', H.twoFactor); sec('put', '/auth/pin', H.pin);
+  sec('get', '/auth/sessions', H.sessions); sec('delete', '/auth/sessions/:id', H.sessionEnd); sec('post', '/auth/logout-all', H.logoutAll);
+  // 4 onboarding & profile
+  pub('get', '/master/partner-types', H.master('partnerTypes')); pub('get', '/master/business-types', H.master('businessTypes')); pub('get', '/master/service-types', H.master('serviceTypes'));
+  sec('put', '/partner/onboarding/type', H.section('type', ['partner_type'], ['partner_type'], (b) => inList(b, 'partner_type', M.partnerTypes.map((x) => x.code))));
+  sec('put', '/partner/onboarding/company', H.section('company', ['name', 'trading_name', 'business_type', 'registration_number', 'tax_id', 'year_established', 'website', 'description'], ['name', 'business_type', 'registration_number'], (b) => inList(b, 'business_type', M.businessTypes.map((x) => x.code))));
+  sec('put', '/partner/onboarding/address', H.section('address', ['street', 'city', 'region', 'country', 'phone', 'email'], ['city', 'country', 'phone']));
+  sec('put', '/partner/onboarding/services', H.section('services', ['services', 'coverage', 'regions', 'fleet_size'], ['services'], (b) => { if (b.coverage !== undefined) inList(b, 'coverage', M.operatingCoverage.map((x) => x.code)); if (!Array.isArray(b.services) || !b.services.length) throw E('services', 'Select at least one service.'); const bad = b.services.find((s) => !M.serviceTypes.some((x) => x.code === s)); if (bad) throw E('services', `Unknown service: ${bad}.`); }));
+  sec('get', '/partner/onboarding/progress', H.onboardingProgress); sec('post', '/partner/onboarding/submit', H.onboardingSubmit);
+  sec('get', '/partner/profile', H.profile); sec('put', '/partner/profile', H.profileUpdate);
+  sec('get', '/partner/branches', H.branches); sec('post', '/partner/branches', cr({ kind: 'branch', need: ['name', 'city'], status: 'active' })); sec('put', '/partner/branches/:id', H.branchUpdate); sec('delete', '/partner/branches/:id', H.branchDelete);
+  sec('put', '/partner/coverage/routes', H.coverageSave); sec('get', '/partner/coverage/routes', H.coverageGet); sec('post', '/partner/profile/logo', H.logo);
+  // 5 KYC
+  sec('get', '/partner/compliance', H.compliance); pub('get', '/master/document-types', H.master('documentTypes'));
+  sec('post', '/media/uploads', H.mediaCreate); sec('post', '/media/uploads/:id/content', H.mediaContent); sec('post', '/media/uploads/:id/complete', H.mediaComplete);
+  sec('post', '/partner/documents', H.docUpload); sec('get', '/partner/documents', ls('document', null, true)); sec('get', '/partner/documents/:id', H.docShow); sec('put', '/partner/documents/:id', H.docReplace); sec('delete', '/partner/documents/:id', H.docDelete);
+  sec('put', '/partner/kyc/representative', H.kycRep); sec('post', '/partner/kyc/submit', H.kycSubmit); sec('get', '/partner/review-status', H.reviewStatus); sec('get', '/partner/review-notes', H.reviewNotes); sec('post', '/partner/kyc/resubmit', H.kycResubmit);
+  // 6 payouts
+  pub('get', '/master/banks', H.master('banks')); pub('get', '/master/mobile-money-providers', H.master('mobileMoney')); pub('get', '/master/currencies', H.master('currencies'));
+  sec('post', '/partner/payout-accounts/bank', H.payoutAdd); sec('post', '/partner/payout-accounts/mobile-money', H.payoutAdd); sec('get', '/partner/payout-accounts', H.payoutList);
+  sec('put', '/partner/payout-accounts/:id', H.payoutUpdate); sec('delete', '/partner/payout-accounts/:id', H.payoutDelete); sec('get', '/partner/payout-accounts/:id/verification', H.payoutVerification);
+  sec('get', '/partner/payment-preferences', H.payPrefs.get); sec('put', '/partner/payment-preferences', H.payPrefs.put);
+  // 7 dashboard
+  sec('get', '/partner/dashboard', H.dashboard); sec('get', '/partner/dashboard/readiness', H.readiness); sec('get', '/partner/dashboard/opportunities', H.dOpportunities); sec('get', '/partner/dashboard/active-jobs', H.dActive); sec('get', '/partner/dashboard/fleet', H.dFleet); sec('get', '/partner/dashboard/drivers', H.dDrivers);
+  sec('get', '/partner/earnings/summary', H.earningsSummary); sec('get', '/partner/earnings/trend', H.earningsTrend); sec('get', '/partner/performance', H.performance); sec('get', '/partner/jobs', H.jobs); sec('get', '/partner/alerts', H.alerts);
+  sec('get', '/partner/notifications', H.notifications); sec('put', '/partner/notifications/read-all', H.notifReadAll); sec('put', '/partner/notifications/:id/read', H.notifRead);
+  sec('post', '/partner/devices', H.deviceAdd); sec('delete', '/partner/devices/:id', H.deviceDelete);
+  // 8 fleet
+  sec('get', '/partner/fleet/summary', H.fleetSummary); sec('get', '/partner/vehicles', H.vehicles); sec('post', '/partner/vehicles', H.vehicleCreate); sec('get', '/partner/vehicles/:id', H.vehicleShow); sec('put', '/partner/vehicles/:id', H.vehicleUpdate); sec('delete', '/partner/vehicles/:id', H.vehicleDelete);
+  pub('get', '/master/vehicle-types', H.master('vehicleTypes'));
+  sec('post', '/partner/vehicles/:id/photos', cr({ scope: 'vehicle', kind: 'vehicle_photo', files: true, status: 'uploaded' }));
+  sec('post', '/partner/vehicles/:id/documents', cr({ scope: 'vehicle', kind: 'vehicle_document', files: true, need: ['type'], status: 'pending_review', check: (b) => { inList(b, 'type', M.vehicleDocTypes); if (b.expiry_date && Number.isNaN(Date.parse(b.expiry_date))) throw E('expiry_date', 'The expiry date is not a valid date.'); } }));
+  sec('get', '/partner/vehicles/:id/documents', ls('vehicle_document', 'vehicle')); sec('delete', '/partner/vehicles/:id/documents/:docId', H.vehicleDocDelete);
+  sec('put', '/partner/vehicles/:id/status', H.vehicleStatus);
+  sec('post', '/partner/vehicles/:id/availability', cr({ scope: 'vehicle', kind: 'vehicle_availability', need: ['from', 'to', 'available'], status: 'set', check: (b) => { if (Number.isNaN(Date.parse(b.from)) || Number.isNaN(Date.parse(b.to))) throw E('from', 'Provide valid dates.'); if (Date.parse(b.to) < Date.parse(b.from)) throw E('to', 'The end date must be on or after the start date.'); if (typeof b.available !== 'boolean') throw E('available', 'The available field must be true or false.'); } }));
+  sec('get', '/partner/vehicles/:id/availability', ls('vehicle_availability', 'vehicle'));
+  sec('get', '/partner/vehicles/:id/maintenance', ls('maintenance', 'vehicle')); sec('post', '/partner/vehicles/:id/maintenance', cr({ scope: 'vehicle', kind: 'maintenance', need: ['type', 'date'], num: ['cost', 'odometer'], status: 'recorded', check: (b) => { if (Number.isNaN(Date.parse(b.date))) throw E('date', 'The date is not a valid date.'); } }));
+  sec('get', '/partner/vehicles/:id/history', H.vehicleHistory);
+  sec('get', '/partner/trailers', H.trailers); sec('post', '/partner/trailers', cr({ kind: 'trailer', need: ['plate', 'type'], status: 'active' })); sec('put', '/partner/trailers/:id', H.trailerUpdate);
+  // 9 drivers
+  sec('get', '/partner/drivers/summary', H.driverSummary); sec('get', '/partner/drivers', H.drivers); sec('post', '/partner/drivers', H.driverCreate); sec('get', '/partner/drivers/:id', H.driverShow); sec('put', '/partner/drivers/:id', H.driverUpdate); sec('delete', '/partner/drivers/:id', H.driverDelete);
+  sec('post', '/partner/drivers/:id/documents', cr({ scope: 'driver', kind: 'driver_document', files: true, need: ['type'], status: 'pending_review', check: (b) => { inList(b, 'type', ['licence', 'id', 'passport', 'medical', 'photo', 'other']); if (b.expiry_date && Number.isNaN(Date.parse(b.expiry_date))) throw E('expiry_date', 'The expiry date is not a valid date.'); } }));
+  sec('get', '/partner/drivers/:id/documents', ls('driver_document', 'driver')); sec('delete', '/partner/drivers/:id/documents/:docId', H.driverDocDelete);
+  sec('put', '/partner/drivers/:id/vehicle', H.driverVehicle); sec('put', '/partner/drivers/:id/status', H.driverStatus);
+  sec('put', '/partner/drivers/:id/availability', cr({ scope: 'driver', kind: 'driver_availability', need: ['from', 'to', 'type'], status: 'set', http: 200, check: (b) => { inList(b, 'type', ['available', 'leave', 'rest', 'unavailable']); if (Number.isNaN(Date.parse(b.from)) || Number.isNaN(Date.parse(b.to))) throw E('from', 'Provide valid dates.'); if (Date.parse(b.to) < Date.parse(b.from)) throw E('to', 'The end date must be on or after the start date.'); } }));
+  sec('get', '/partner/drivers/:id/availability', ls('driver_availability', 'driver')); sec('get', '/partner/drivers/:id/performance', H.driverPerformance); sec('get', '/partner/drivers/:id/jobs', H.driverJobs);
+  // driver applications (Driver Administration intake) - always scoped to the caller's transporter
+  const DA = () => require('../services/driver/core');
+  sec('post', '/partner/driver-applications', async (req, res) => { const t = await H.partnerOf(req); const b = { ...(req.body || {}), transporter_id: t.id }; try { const a = await DA().appCreate(b, req.files || [], { id: null, name: t.name, role: 'transporter' }, 'Transporter App'); ok(res, { id: a.id, application_no: a.application_no, status: a.status }, 'Driver application submitted for review.', 201); } catch (e) { if (e && e.status) throw new ApiError(e.status === 409 ? 409 : 422, e.message, e.errors ? Object.fromEntries(Object.entries(e.errors).map(([k, v]) => [k, [].concat(v)])) : undefined); throw e; } });
+  sec('get', '/partner/driver-applications', async (req, res) => { const t = await H.partnerOf(req); const r = await DA().appList({ ...req.query, transporter_id: t.id }); ok(res, r); });
+  sec('get', '/partner/driver-applications/:id', async (req, res) => { const t = await H.partnerOf(req); const a = await DA().appGet(Number(req.params.id), null).catch(() => null); const row = a; if (!row || Number(row.transporter_id) !== Number(t.id)) throw new ApiError(404, 'Application not found.'); ok(res, { id: row.id, application_no: row.application_no, status: row.status, driver_id: row.driver_id || null, review_note: row.review_note || null }); });
+  sec('post', '/partner/drivers/:id/invite', H.driverInvite); sec('delete', '/partner/drivers/:id/access', H.driverRevoke);
+  // 10 marketplace
+  sec('get', '/partner/opportunities/summary', H.oppSummary); sec('get', '/partner/opportunities/recommended', H.recommended); sec('get', '/partner/opportunities/map', H.oppMap); sec('get', '/partner/opportunities', H.opportunities);
+  sec('post', '/partner/saved-searches', H.savedSearchCreate); sec('get', '/partner/saved-searches', H.savedSearches); sec('delete', '/partner/saved-searches/:id', H.savedSearchDelete);
+  sec('get', '/partner/load-preferences', H.loadPrefs.get); sec('put', '/partner/load-preferences', H.loadPrefs.put); pub('get', '/master/cargo-types', H.master('cargoTypes'));
+  // 11 load details & bidding
+  sec('get', '/partner/watchlist', H.watchlist);
+  sec('get', '/partner/opportunities/:id', H.oppShow); sec('get', '/partner/opportunities/:id/requirements', H.oppRequirements); sec('get', '/partner/opportunities/:id/route', H.oppRoute); sec('get', '/partner/opportunities/:id/documents', H.oppDocuments);
+  sec('post', '/partner/opportunities/:id/watch', H.watch); sec('delete', '/partner/opportunities/:id/watch', H.unwatch); sec('get', '/partner/opportunities/:id/eligible-vehicles', H.eligibleVehicles);
+  sec('post', '/partner/opportunities/:id/quotes', H.quoteCreate); sec('post', '/partner/opportunities/:id/accept', H.accept); sec('post', '/partner/opportunities/:id/decline', H.decline); sec('post', '/partner/opportunities/:id/clarifications', H.clarification);
+  sec('get', '/partner/quotes', H.quotes); sec('get', '/partner/quotes/:id', H.quoteShow); sec('put', '/partner/quotes/:id/revision', H.quoteRevise); sec('post', '/partner/quotes/:id/withdraw', H.quoteWithdraw);
+  sec('get', '/partner/quotes/:id/messages', H.quoteMessages); sec('post', '/partner/quotes/:id/messages', H.quoteMessage); sec('post', '/partner/quotes/:id/accept-offer', H.acceptOffer); sec('get', '/partner/quotes/:id/result', H.quoteResult);
+  // 12 awarded jobs & dispatch
+  sec('get', '/partner/awards', H.awards); sec('get', '/partner/jobs/:id', H.jobShow); sec('post', '/partner/jobs/:id/accept', H.jobAccept); sec('post', '/partner/jobs/:id/reject', H.jobReject);
+  sec('get', '/partner/jobs/:id/available-resources', H.availableResources); sec('post', '/partner/jobs/:id/resources', H.resources); sec('put', '/partner/jobs/:id/resources', H.resources);
+  sec('get', '/partner/jobs/:id/readiness', H.jobReadiness); sec('get', '/partner/jobs/:id/pre-trip-checklist', H.preTripGet); sec('post', '/partner/jobs/:id/pre-trip-checklist', H.preTripPost);
+  sec('post', '/partner/jobs/:id/acknowledge-instructions', cr({ scope: 'job', kind: 'instructions_ack', status: 'acknowledged', from: ['accepted', 'assigned', 'ready'], fn: async (q, job) => { if (await H.P.findOne({ where: H.mine(q, 'instructions_ack', { scope: 'job', ref_id: job.load.id }) })) throw new ApiError(409, 'Already acknowledged.'); return {}; } }));
+  sec('get', '/partner/jobs/:id/dispatch', H.dispatchInfo); sec('get', '/partner/jobs/:id/documents', H.jobDocs);
+  // 13 trips
+  sec('get', '/partner/trips', H.trips); sec('get', '/partner/trips/:id', H.tripShow); sec('post', '/partner/jobs/:id/start-trip', H.startTrip); sec('get', '/partner/trips/:id/live-location', H.liveLocation);
+  sec('post', '/partner/jobs/:id/locations', H.ping); sec('post', '/partner/jobs/:id/locations/batch', H.batch); sec('get', '/partner/jobs/:id/checkpoints', H.checkpoints); sec('post', '/partner/jobs/:id/checkpoints', H.checkpointPost);
+  const EV = ['departed', 'checkpoint', 'break_start', 'break_end', 'fuel', 'delay', 'arrived', 'other'];
+  sec('post', '/partner/jobs/:id/events', cr({ scope: 'job', kind: 'event', need: ['event_type', 'occurred_at'], status: 'synced', geo: true, check: (b) => { inList(b, 'event_type', EV); if (Number.isNaN(Date.parse(b.occurred_at))) throw E('occurred_at', 'The occurred at is not a valid date.'); }, fn: async (q, job) => { const st = await H.stateOf(q, job.load); if (['awarded', 'rejected', 'delivered'].includes(st)) throw new ApiError(409, `Events are not accepted while the job is "${st}".`, {}, 'INVALID_JOB_STATE'); return {}; } }));
+  sec('get', '/partner/jobs/:id/timeline', H.timeline); sec('get', '/partner/trips/:id/eta', H.eta);
+  sec('post', '/partner/jobs/:id/delays', cr({ scope: 'job', kind: 'delay', need: ['reason', 'minutes'], num: ['minutes'], status: 'reported', notify: 'Delay reported', check: (b) => { if (!M.delayReasons.some((x) => x.code === b.reason)) throw E('reason', 'Unknown delay reason.'); if (Number(b.minutes) < 1) throw E('minutes', 'The minutes must be at least 1.'); } }));
+  pub('get', '/master/delay-reasons', H.master('delayReasons')); sec('post', '/partner/trips/:id/share-location', H.shareLocation); sec('get', '/partner/trips/:id/driver-contact', H.driverContact); sec('get', '/partner/jobs/:id/requests', ls('ops_request', 'job'));
+  // 14 delivery, POD, incidents
+  sec('get', '/partner/jobs/:id/pickup', H.pickupInfo);
+  sec('post', '/partner/jobs/:id/arrive-pickup', cr({ scope: 'job', kind: 'arrive_pickup', status: 'arrived', geo: true, from: ['trip_started'], to: 'at_pickup' }));
+  sec('post', '/partner/jobs/:id/pickup', cr({ scope: 'job', kind: 'pickup', status: 'confirmed', from: ['at_pickup'], to: undefined, files: 'optional' }));
+  sec('put', '/partner/jobs/:id/pickup-time', H.pickupTime);
+  sec('post', '/partner/jobs/:id/loading-evidence', cr({ scope: 'job', kind: 'loading_evidence', files: true, status: 'uploaded', fn: async (q, job) => { if (!['at_pickup', 'loaded'].includes(await H.stateOf(q, job.load))) throw new ApiError(409, 'Loading evidence can only be uploaded at pickup.', {}, 'INVALID_JOB_STATE'); return {}; } }));
+  sec('post', '/partner/jobs/:id/loading-details', cr({ scope: 'job', kind: 'loading_details', need: ['package_count', 'seal_number'], num: ['package_count'], status: 'recorded', check: (b) => { if (!Number.isInteger(Number(b.package_count)) || Number(b.package_count) < 1) throw E('package_count', 'The package count must be a whole number of at least 1.'); }, fn: async (q, job) => { if (!(await H.P.findOne({ where: H.mine(q, 'pickup', { scope: 'job', ref_id: job.load.id }) }))) throw new ApiError(409, 'Confirm the pickup first.'); return {}; } }));
+  sec('post', '/partner/jobs/:id/depart', cr({ scope: 'job', kind: 'depart', status: 'departed', geo: true, from: ['at_pickup'], to: 'in_transit', fn: async (q, job) => { if (!(await H.P.findOne({ where: H.mine(q, 'loading_details', { scope: 'job', ref_id: job.load.id }) }))) throw E('loading_details', 'Capture the loading details (quantity and seal) first.'); if (!(await H.P.findOne({ where: H.mine(q, 'loading_evidence', { scope: 'job', ref_id: job.load.id }) }))) throw E('loading_evidence', 'Upload loading evidence first.'); return {}; } }));
+  sec('get', '/partner/jobs/:id/delivery', H.deliveryInfo);
+  sec('post', '/partner/jobs/:id/arrive-delivery', cr({ scope: 'job', kind: 'arrive_delivery', status: 'arrived', geo: true, from: ['in_transit'], to: 'at_delivery' }));
+  sec('post', '/partner/jobs/:id/delivery-evidence', cr({ scope: 'job', kind: 'delivery_evidence', files: true, status: 'uploaded', fn: async (q, job) => { if ((await H.stateOf(q, job.load)) !== 'at_delivery') throw new ApiError(409, 'Confirm delivery arrival first.', {}, 'INVALID_JOB_STATE'); return {}; } }));
+  sec('post', '/partner/jobs/:id/pod', H.podPost); sec('get', '/partner/jobs/:id/pod', H.podGet);
+  sec('post', '/partner/jobs/:id/delivery-exception', cr({ scope: 'job', kind: 'delivery_exception', need: ['type', 'description'], status: 'reported', files: 'optional', notify: 'Delivery exception', check: (b) => inList(b, 'type', ['partial', 'refused', 'damaged', 'receiver_absent']), fn: async (q, job) => { if ((await H.stateOf(q, job.load)) !== 'at_delivery') throw new ApiError(409, 'Confirm delivery arrival first.', {}, 'INVALID_JOB_STATE'); return {}; } }));
+  sec('post', '/partner/jobs/:id/deliver', H.deliver); sec('get', '/partner/jobs/:id/completion', H.completion); sec('get', '/partner/jobs/:id/report', H.jobReport);
+  sec('post', '/partner/jobs/:id/exceptions', cr({ scope: 'job', kind: 'exception', need: ['category', 'description'], status: 'reported', files: 'optional', notify: 'Incident reported', geo: true, check: (b) => { if (!M.incidentCategories.some((c) => c.code === b.category)) throw E('category', 'Unknown incident category.'); if (b.severity) inList(b, 'severity', M.incidentSeverities); } }));
+  pub('get', '/master/incident-categories', async (q, s) => ok(s, { categories: M.incidentCategories, severities: M.incidentSeverities }));
+  sec('post', '/partner/exceptions/:id/evidence', H.exceptionEvidence); sec('post', '/partner/jobs/:id/breakdown', H.breakdown); sec('get', '/partner/exceptions', H.exceptions); sec('get', '/partner/exceptions/:id', H.exceptionShow);
+  sec('get', '/partner/emergency-contacts', async (q, s) => { await H.partnerOf(q); ok(s, M.emergencyContacts); });
+  // 15 earnings & settlements
+  sec('get', '/partner/earnings', H.earningsSummary); sec('get', '/partner/earnings/jobs', H.earningsJobs); sec('get', '/partner/earnings/report', H.earningsReport);
+  sec('get', '/partner/earnings/jobs/:id', H.earningsJob); sec('get', '/partner/earnings/jobs/:id/deductions', H.deductions);
+  sec('get', '/partner/commission-policy', async (q, s) => { await H.partnerOf(q); ok(s, M.commissionPolicy); });
+  sec('get', '/partner/settlements/balance', H.balanceGet); sec('post', '/partner/settlements/requests', H.settlementRequest); sec('get', '/partner/settlements', H.settlements);
+  sec('get', '/partner/settlements/:id', H.settlementShow); sec('post', '/partner/settlements/:id/disputes', H.dispute); sec('get', '/partner/settlements/:id/remittance', H.remittance);
+  sec('get', '/partner/transactions/export', H.transactionsExport); sec('get', '/partner/transactions', H.transactions);
+  sec('post', '/partner/invoices', H.invoiceCreate); sec('get', '/partner/invoices', H.invoices); sec('get', '/partner/invoices/:id', H.invoiceShow);
+  // 16 reports, support, settings
+  sec('get', '/partner/reports/summary', H.reportSummary); sec('get', '/partner/reports/trips', H.report('rTrips')); sec('get', '/partner/reports/vehicle-utilisation', H.report('rUtil')); sec('get', '/partner/reports/driver-performance', H.report('rDrivers')); sec('get', '/partner/reports/earnings', H.report('rEarn')); sec('get', '/partner/reports/download', H.reportDownload);
+  sec('get', '/partner/performance/jobs', H.perfJobs);
+  sec('get', '/partner/support-tickets', H.tickets); sec('post', '/partner/support-tickets', H.ticketCreate); sec('get', '/partner/support-tickets/:id', H.ticketShow); sec('post', '/partner/support-tickets/:id/replies', H.ticketReply);
+  pub('get', '/master/ticket-categories', H.master('ticketCategories')); sec('get', '/partner/support/contact', async (q, s) => { await H.partnerOf(q); ok(s, M.supportContact); });
+  sec('get', '/partner/conversations', H.conversations); sec('get', '/partner/conversations/:id/messages', H.messages); sec('post', '/partner/conversations/:id/messages', H.send);
+  sec('get', '/partner/announcements', async (q, s) => { await H.partnerOf(q); ok(s, M.announcements); }); sec('get', '/partner/knowledge-base', async (q, s) => { await H.partnerOf(q); const t = String(q.query.q || '').toLowerCase(); ok(s, M.knowledgeBase.filter((k) => !t || `${k.title} ${k.body}`.toLowerCase().includes(t))); });
+  sec('get', '/partner/document-centre', H.docCentre);
+  sec('get', '/partner/notification-preferences', H.notifPrefs.get); sec('put', '/partner/notification-preferences', H.notifPrefs.put); sec('get', '/partner/preferences', H.prefs.get); sec('put', '/partner/preferences', H.prefs.put);
+  sec('get', '/partner/team', H.team); sec('post', '/partner/team/invitations', H.teamInvite); sec('put', '/partner/team/:id/role', H.teamRole); sec('put', '/partner/team/:id', H.teamUpdate); sec('delete', '/partner/team/:id', H.teamRemove);
+  sec('get', '/partner/roles', async (q, s) => { await H.partnerOf(q); ok(s, M.roles); });
+  sec('put', '/partner/privacy', H.privacy.put); sec('get', '/partner/privacy', H.privacy.get); sec('post', '/partner/account/deactivate', H.deactivate); sec('post', '/partner/sync', H.sync); sec('get', '/partner/audit-logs', H.auditLogs);
+  r.get('/partner/files/:token', wrap(H.download));
+  return r;
+};

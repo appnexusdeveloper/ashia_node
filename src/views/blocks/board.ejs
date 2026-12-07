@@ -1,0 +1,16 @@
+<div class="card">
+    <div class="card-h"><h3><%= b['title'] %></h3><span class="flex gap-2"><button class="btn btn-sm"><%- icon('filter', {style: 'width:14px;height:14px'}) %> Filter</button></span></div>
+    <div class="board">
+        <% for (const [name, cards] of Object.entries(b['cols'])) { %>
+            <div class="col">
+                <h4><%= name %> <span><%= cards.length %></span></h4>
+                <% for (const c of cards) { %>
+                    <div class="bcard">
+                        <b><%= c[0] %></b><p><%= c[1] %></p>
+                        <span class="pill <%= Mock.statusColor(c[2] ?? '') === 'gray' ? 'gray' : Mock.statusColor(c[2] ?? '') %>"><%= c[2] ?? '' %></span>
+                    </div>
+                <% } %>
+            </div>
+        <% } %>
+    </div>
+</div>

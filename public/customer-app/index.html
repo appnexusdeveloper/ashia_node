@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASHIA Logistics - Customer Portal</title>
+<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/customer-app/app.css">
+</head>
+<body>
+<div id="auth" class="auth" hidden></div>
+<div id="shell" class="shell" hidden>
+  <aside id="side" class="side"></aside>
+  <div class="main">
+    <header class="top"><button id="burger" aria-label="Menu">&#9776;</button><h1 id="title">Dashboard</h1><div class="grow"></div>
+      <a href="#/notifications" class="bell" title="Notifications">&#128276;<span id="badge" hidden>0</span></a><span id="who" class="who"></span><button id="logout" class="btn ghost">Sign out</button></header>
+    <main id="view" class="view"></main>
+  </div>
+</div>
+<div id="toasts" class="toasts"></div>
+<div id="modal" class="modal" hidden></div>
+<script src="/customer-app/app.js"></script>
+<script src="/customer-app/trade.js"></script>
+</body>
+</html>

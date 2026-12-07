@@ -1,0 +1,18 @@
+<%
+    const _isNum = (x) => (typeof x === 'number' && isFinite(x)) || (typeof x === 'string' && /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(x));
+    const _t = locals.type;
+    const _v = locals.v;
+%>
+<% switch (_t) {
+    case 'link': %> <a href="#" class="lk"><%= _v %></a> <% break;
+    case 'status': %> <span class="pill <%= Mock.statusColor(_v) %>"><%= _v %></span> <% break;
+    case 'money': %> <%= Fmt.money(_v) %> <% break;
+    case 'xaf': %> XAF <%= number_format(_v) %> <% break;
+    case 'avatar': %> <div class="who"><span class="avatar sm"><%= Mock.initials(_v) %></span><%= _v %></div> <% break;
+    case 'rating': %> <span style="color:#f5a524">★</span> <b><%= number_format(parseFloat(_v) || 0, 1) %></b> <% break;
+    case 'progress': %> <% if (!_isNum(_v)) { %><span style="color:var(--muted)">—</span><% } else { const _n = parseFloat(_v); const c = _n >= 85 ? 'g' : (_n >= 60 ? '' : (_n >= 35 ? 'y' : 'r')); %> <div class="flex items-center gap-2" style="min-width:120px"><div class="bar <%= c %>" style="flex:1"><i style="width:<%= Math.min(100, _n) %>%"></i></div><b style="font-size:12px;width:36px"><%= _v %>%</b></div> <% } %> <% break;
+    case 'pill': %> <span class="tag"><%= _v %></span> <% break;
+    case 'bool': %> <% if (String(_v ?? '').startsWith('Y')) { %><%- icon('circle-check', {style: 'color:#16a34a;width:18px'}) %><% } else { %><%- icon('circle-minus', {style: 'color:#94a3b8;width:18px'}) %><% } %> <% break;
+    case 'num': %> <%= _isNum(_v) ? (Math.floor(parseFloat(_v)) == parseFloat(_v) ? number_format(parseFloat(_v)) : _v) : _v %> <% break;
+    default: %> <%= _v %>
+<% } %>

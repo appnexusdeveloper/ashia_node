@@ -1,0 +1,10 @@
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3></div>
+    <div class="card-b">
+        <% if (b['empty'] ?? false) { %><div style="color:var(--muted);font-size:13px;padding:30px 0;text-align:center">No data yet. This fills in as records are added.</div><% } %>
+        <% b['items'].forEach((i, idx) => { %>
+            <div class="barrow"><div class="top"><span><%= i['label'] %></span><span><%= i['value'] %></span></div>
+                <div class="bar <%= ['', 'g', 'y', '', 'r'][idx % 5] %>"><i style="width:<%= i['pct'] %>%"></i></div></div>
+        <% }) %>
+    </div>
+</div>

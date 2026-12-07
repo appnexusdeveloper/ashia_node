@@ -1,0 +1,60 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p><%= screen.desc %></p></div>
+  <% if (ops.create) { %><div><button type="button" class="btn btn-primary" data-ops='<%= JSON.stringify(ops.create) %>'><%= ops.create.label %></button></div><% } %></div>
+<%- csrf_field() %>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0">
+  <% for (const [l, v] of ops.kpis) { %><div class="card" style="padding:12px"><div style="font-size:12px;color:#6b7a90"><%= l %></div><div style="font-size:22px;font-weight:700;color:#123B78"><%= v %></div></div><% } %>
+</div>
+<% if (ops.filters.length) { %>
+<form method="GET" style="display:flex;gap:8px;margin:8px 0;flex-wrap:wrap">
+  <% if (ops.filters.includes('q')) { %><input name="q" placeholder="Search reference" value="<%= q.q || '' %>"><% } %>
+  <% if (ops.filters.includes('category') && ops.categoriesList.length) { %><select name="category" onchange="this.form.submit()"><option value="">All categories</option><% for (const [k, l] of ops.categoriesList) { %><option value="<%= k %>" <%- q.category === k ? 'selected' : '' %>><%= l %></option><% } %></select><% } %>
+  <% if (ops.filters.includes('stage')) { %><select name="stage" onchange="this.form.submit()"><option value="">All stages</option><% for (const s of ops.stagesList) { %><option <%- q.stage === s ? 'selected' : '' %>><%= s %></option><% } %></select><% } %>
+  <% if (ops.filters.includes('status')) { %><select name="status" onchange="this.form.submit()"><option value="">All statuses</option><% for (const s of ops.statuses) { %><option <%- q.status === s ? 'selected' : '' %>><%= s %></option><% } %></select><% } %>
+  <% if (ops.filters.includes('from')) { %><input type="date" name="from" value="<%= q.from || '' %>"><input type="date" name="to" value="<%= q.to || '' %>"><% } %>
+  <button class="btn">Filter</button>
+</form>
+<% } %>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%">
+  <thead><tr><% for (const c of ops.cols) { %><th><%= c %></th><% } %><th>Actions</th></tr></thead>
+  <tbody>
+  <% if (!ops.rows.length) { %><tr><td colspan="<%= ops.cols.length + 1 %>" style="text-align:center;padding:24px;color:#6b7a90">No records yet.</td></tr><% } %>
+  <% for (const r of ops.rows) { %>
+    <tr>
+      <% for (const c of r.cells) { %><td><%= c %></td><% } %>
+      <td style="white-space:nowrap">
+        <% for (const a of r.actions) { %>
+          <% if (a.href) { %><a class="row-act" style="width:auto;padding:0 8px;font-size:12px" target="_blank" href="<%= a.href %>"><%= a.label %></a>
+          <% } else { %><button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px;<%= a.danger ? 'color:#c62828' : '' %>" data-ops='<%= JSON.stringify(a) %>'><%= a.label %></button><% } %>
+        <% } %>
+      </td>
+    </tr>
+  <% } %>
+  </tbody></table></div>
+<script>
+(function () {
+  const esc = (x) => String(x == null ? '' : x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const field = (f) => f.t === 'hidden' ? '<input type="hidden" name="' + f.n + '" value="' + esc(f.val) + '">' : '<label style="display:block;margin:8px 0 3px;font-weight:600;font-size:12px">' + esc(f.l) + '</label>' +
+    (f.t === 'select' ? '<select name="' + f.n + '" style="width:100%">' + f.opts.map((o) => '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(f.val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select>'
+      : f.t === 'textarea' ? '<textarea name="' + f.n + '" rows="3" style="width:100%"' + (f.req ? ' required' : '') + '></textarea>'
+      : '<input name="' + f.n + '" type="' + f.t + '" style="width:100%" value="' + esc(f.val) + '"' + (f.t === 'number' ? ' step="any" min="0"' : '') + (f.req ? ' required' : '') + '>');
+  const nest = (o, k, v) => { const p = k.split('.'); let c = o; while (p.length > 1) { const x = p.shift(); c = c[x] = c[x] || {}; } c[p[0]] = v; };
+  document.querySelectorAll('[data-ops]').forEach((b) => b.addEventListener('click', () => {
+    const a = JSON.parse(b.dataset.ops); const m = document.createElement('div');
+    m.style.cssText = 'display:flex;position:fixed;inset:0;align-items:center;justify-content:center;background:rgba(10,25,50,.5);z-index:60';
+    m.innerHTML = '<div style="background:#fff;border-radius:14px;padding:18px;max-width:480px;width:94%;max-height:90vh;overflow:auto"><div style="display:flex;justify-content:space-between"><h3 style="margin:0">' + esc(a.title || a.label) + '</h3><button type="button" data-x class="icon-btn">&times;</button></div><form>' + a.fields.map(field).join('') + '<div data-err style="color:#c62828;margin-top:8px;font-size:13px"></div><div style="margin-top:12px;display:flex;gap:8px"><button class="btn btn-primary" data-ok>Save</button><button type="button" class="btn" data-x>Cancel</button></div></form></div>';
+    document.body.appendChild(m); m.querySelectorAll('[data-x]').forEach((x) => { x.onclick = () => m.remove(); });
+    m.querySelector('form').onsubmit = async (ev) => {
+      ev.preventDefault(); const body = {}; for (const [k, v] of new FormData(ev.target).entries()) if (v !== '') nest(body, k, v);
+      const ok = m.querySelector('[data-ok]'); ok.disabled = true; const tok = document.querySelector('input[name=_token]');
+      try { const r = await fetch(a.url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': tok ? tok.value : '' }, body: JSON.stringify(body) }); const j = await r.json().catch(() => ({}));
+        if (!r.ok) { m.querySelector('[data-err]').textContent = j.errors ? Object.values(j.errors).flat().join(' ') : (j.message || 'Request failed'); ok.disabled = false; return; } location.reload(); }
+      catch (e) { m.querySelector('[data-err]').textContent = 'Network error'; ok.disabled = false; }
+    };
+  }));
+})();
+</script>
+<% __output = end(__output) %>

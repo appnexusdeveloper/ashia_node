@@ -1,0 +1,11 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p><%= screen.desc %></p></div><div class="ph-actions" id="da-actions"></div></div>
+<link rel="stylesheet" href="/da/da.css?v=1">
+<div id="da-root" data-slug="<%= slug %>" data-base="/admin/driver-api" data-token="<%= csrf_token() %>" data-fp="/admin/fp-api"><div class="fp-load">Loading…</div></div>
+<div class="fp-toast" id="da-toast"></div>
+<script src="/fp/chart.umd.js"></script>
+<script src="/da/da.js?v=1"></script>
+<% __output = end(__output) %>

@@ -1,0 +1,55 @@
+{
+  "name": "ashia-logistics-portal",
+  "version": "1.0.0",
+  "private": true,
+  "description": "ASHIA Logistics Super Admin Portal - Node.js + Express.js + PostgreSQL",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "build": "vite build",
+    "build:watch": "vite build --watch",
+    "migrate": "node database/scripts/migrate.js up",
+    "migrate:down": "node database/scripts/migrate.js down",
+    "seed": "node database/scripts/seed.js",
+    "db:copy-from-mysql": "node scripts/copy-mysql-to-postgres.js",
+    "test": "node scripts/test-isolated.js",
+    "test:live": "node --test tests/api/portal.test.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@sil/data": "^0.1.13",
+    "bcryptjs": "^3.0.3",
+    "compression": "^1.8.2",
+    "connect-pg-simple": "^10.0.0",
+    "cookie-parser": "^1.4.7",
+    "country-list-with-dial-code-and-flag": "^5.1.2",
+    "dayjs": "^1.11.23",
+    "dotenv": "^18.0.10",
+    "ejs": "^7.0.2",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "express-session": "^1.19.0",
+    "joi": "^18.3.2",
+    "multer": "^2.5.0",
+    "mysql2": "^3.24.6",
+    "nodemailer": "^10.6.1",
+    "pdfkit": "^0.21.0",
+    "pg": "^8.23.1",
+    "pg-hstore": "^2.3.4",
+    "sequelize": "^6.37.8",
+    "umzug": "^3.8.3",
+    "winston": "^3.19.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.0",
+    "axios": "^1.11.0",
+    "chart.js": "^4.6.1",
+    "lucide": "^1.70.0",
+    "sqlite3": "^6.0.1",
+    "tailwindcss": "^4.0.0",
+    "vite": "^7.0.7"
+  }
+}

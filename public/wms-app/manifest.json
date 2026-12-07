@@ -1,0 +1,10 @@
+{
+  "name": "ASHIA Warehouse",
+  "short_name": "Warehouse",
+  "start_url": "/warehouse-app",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#EAF1FA",
+  "theme_color": "#123B78",
+  "icons": [{ "src": "/wms-app/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }]
+}

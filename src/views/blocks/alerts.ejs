@@ -1,0 +1,13 @@
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3><a class="link" href="#">View All <%- icon('arrow-right', {style: 'width:14px;height:14px'}) %></a></div>
+    <div class="card-b">
+        <% for (const a of b['items']) { %>
+            <% const __href = a[5] ? route('screen', a[5]) : null; %>
+            <% if (__href) { %><a href="<%= __href %>" class="list-item" style="text-decoration:none;color:inherit;cursor:pointer"><% } else { %><div class="list-item"><% } %>
+                <span class="ico-circle <%= a[3] ?? 'blue' %>"><%- icon(a[4] ?? 'info') %></span>
+                <div><div class="li-t"><%= a[0] %></div><div class="li-s"><%= a[1] %></div></div>
+                <div class="li-r"><%= a[2] %></div>
+            <% if (__href) { %></a><% } else { %></div><% } %>
+        <% } %>
+    </div>
+</div>

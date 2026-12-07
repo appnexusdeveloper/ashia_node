@@ -1,0 +1,20 @@
+<% layout('layouts/auth') %>
+<% section('page', 'Two-Factor Authentication') %>
+<% begin('content', __output) %>
+<div style="text-align:center">
+    <span class="ico-circle blue" style="width:72px;height:72px;margin:0 auto 12px;background:linear-gradient(135deg,#1765C0,#2b7be0);color:#fff;box-shadow:0 10px 24px rgba(23,101,192,.4)"><%- icon('shield-check', {style: 'width:36px;height:36px'}) %></span>
+    <h2 style="margin:0;font-size:22px;color:var(--navy);font-weight:800">Two-Factor Authentication (2FA)</h2>
+    <p style="color:var(--muted);margin:6px 0 20px">Verify your identity to continue to the Super Admin Portal.</p>
+    <p style="font-size:13px;margin:0 0 12px">Enter the 6-digit verification code sent to your email<br><b><%= locals.email ?? '' %></b></p>
+    <% if (session('status')) { %><div style="padding:10px;border-radius:10px;background:#e6f6ec;color:#166534;font-weight:600;margin-bottom:12px;font-size:13px"><%= session('status') %></div><% } %>
+    <% if (session('dev_code')) { %><div style="padding:10px;border-radius:10px;background:#fff7d6;color:#7a5a00;font-weight:700;margin-bottom:12px;font-size:13px">Dev mode (no email sent) — your code: <span style="letter-spacing:3px;font-size:16px"><%= session('dev_code') %></span></div><% } %>
+    <% if (errors.has('code')) { const message = errors.first('code'); %><div style="padding:10px;border-radius:10px;background:#fde8e8;color:#b4232a;font-weight:600;margin-bottom:12px;font-size:13px"><%= message %></div><% } %>
+    <form method="POST" action="<%= route('2fa.verify') %>"><%- csrf_field() %>
+    <div class="otp"><% for (let i = 0; i < 6; i++) { %><input name="code[]" maxlength="1" inputmode="numeric" autocomplete="one-time-code" required><% } %></div>
+    <p style="font-size:13px;margin:16px 0">Didn't receive the code? <button type="submit" form="resend-form" class="link" id="resend" style="background:none;border:0;cursor:pointer">Resend Code (59s)</button></p>
+        <button type="submit" class="btn btn-primary btn-block" style="margin-top:18px"><%- icon('shield-check') %> Verify & Continue</button>
+    </form>
+    <form id="resend-form" method="POST" action="<%= route('2fa.resend') %>"><%- csrf_field() %></form>
+    <a href="<%= route('login') %>" class="link" style="display:inline-flex;margin-top:14px"><%- icon('arrow-left', {style: 'width:14px;height:14px'}) %> Back to Login</a>
+</div>
+<% __output = end(__output) %>

@@ -1,0 +1,317 @@
+'use strict';
+/**
+ * Customer app: quotations, booking change requests and payments (spec step 14).
+ *  - Quotes: tariff-priced requests are offered immediately ('Approved'); others wait for admin pricing ('Pending').
+ *    Customers can accept / decline / negotiate / request a revision; terminal states are final.
+ *  - Booking cancel / modify / reschedule create `booking_changes` rows the admin team approves (fees and refunds are theirs to set).
+ *  - Payments: there is no payment gateway wired in, so an intent is recorded as 'Pending' against the invoice and is only
+ *    settled to 'Success' by the back office / gateway callback. Nothing here marks money as received.
+ */
+const { sequelize } = require('../../models');
+const { ApiError, ok } = require('../../utils/apiResponse');
+const { CATALOGUE } = require('./ServiceCatalogueController');
+const { customerOf } = require('./CustomerAppController');
+const { price, VEHICLE_CLASSES, findTariff } = require('./BookingFlowController');
+
+const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
+const one = async (sql, r) => (await q(sql, r))[0];
+const str = (v) => (v == null ? '' : String(v).trim());
+const num = (v) => Number(v || 0);
+const E = (field, msg) => new ApiError(422, 'The given data was invalid.', { [field]: [msg] });
+const conflict = (m) => new ApiError(409, m, {}, 'CONFLICT');
+const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUser));
+const code = (p) => `${p}-${Date.now().toString(36)}${Math.floor(Math.random() * 36 ** 2).toString(36)}`.toUpperCase().slice(0, 20);
+const idOf = (req) => { const i = parseInt(req.params.id, 10); if (!i) throw new ApiError(404, 'Record not found.'); return i; };
+const today = () => new Date().toISOString().slice(0, 10);
+const plusDays = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+const pageOf = (req) => { const per = Math.min(100, Math.max(1, parseInt(req.query.per_page, 10) || 20)); const pg = Math.max(1, parseInt(req.query.page, 10) || 1); return { per, pg, off: (pg - 1) * per }; };
+const parseJ = (v) => { if (v && typeof v === 'object') return v; try { return v ? JSON.parse(v) : null; } catch (e) { return null; } };
+const validAt = (v) => { const d = v instanceof Date ? v.toISOString().slice(0, 10) : String(v || '').slice(0, 10); return d ? `${d}T23:59:59+01:00` : null; };   // expiry = end of that day in Chad (WAT, +01:00)
+const balanced = (items, total) => { const a = Array.isArray(items) ? items : []; if (!a.length) return []; const sum = a.reduce((t, x) => t + num(x.amount), 0); return Math.round(sum) === Math.round(total) ? a : [...a, { code: 'adjustment', label: 'Adjustment', amount: Math.round(total) - Math.round(sum) }]; };   // old quotes: the breakdown always adds up to the total
+const quoteView = (r) => { const [origin, destination] = String(r.route || '').split(' → '); const ln = parseJ(r.lines) || {};
+  return { id: r.id, number: r.number, service: r.service, route: r.route, origin: origin || null, destination: destination || null, cargo: ln.cargo || null, amount: num(r.amount), currency: r.currency || 'XAF', valid_until: validAt(r.valid_until), valid_until_date: String(r.valid_until instanceof Date ? r.valid_until.toISOString() : r.valid_until || '').slice(0, 10), status: r.status === 'Approved' ? 'Quoted' : r.status === 'Pending' ? 'Under Review' : r.status, booking_id: r.booking_id || null, booking_no: r.booking_no || null, expired: r.status === 'Approved' && String(r.valid_until) < today(), requires_quote: !(num(r.amount) > 0), line_items: balanced(ln.line_items, num(r.amount)), status_label: r.status === 'Approved' ? (String(r.valid_until) < today() ? 'Expired' : 'Quoted') : r.status === 'Pending' ? 'Under Review' : r.status, created_at: r.created_at }; };
+
+async function myQuote(req, c) {
+  const r = await one('SELECT q.*, b.number booking_no FROM quotations q LEFT JOIN bookings b ON b.id = q.booking_id WHERE q.id=:i AND q.customer_id=:c AND q.deleted_at IS NULL', { i: idOf(req), c: c.id });
+  if (!r) throw new ApiError(404, 'Quote not found.');
+  return r;
+}
+const setQuote = (id, status) => sequelize.query('UPDATE quotations SET status=:s, updated_at=:t WHERE id=:i', { replacements: { s: status, t: new Date(), i: id } });
+const event = (id, kind, amount, note) => sequelize.query('INSERT INTO quote_events (quotation_id, kind, amount, note, created_at, updated_at) VALUES (:q,:k,:a,:n,:t,:t)', { replacements: { q: id, k: kind, a: amount, n: note || null, t: new Date() } });
+
+async function myBooking(req, c) {
+  const r = await one('SELECT * FROM bookings WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idOf(req), c: c.id });
+  if (!r) throw new ApiError(404, 'Booking not found.');
+  return r;
+}
+/** A booking whose price is not fixed gets a quote request, linked to the booking and waiting for staff to price it. */
+async function createBookingQuote(c, booking, x, svc) {
+  const t = new Date(); const number = code('QT'); const cur = booking.currency || 'XAF';
+  const lines = JSON.stringify({ cargo: { description: x.cargo.description, category: x.cargo.category || null, weight_kg: x.cargo.weight_kg, quantity: x.cargo.quantity || null }, origin: x.route.origin, destination: x.route.destination, pickup_date: x.schedule && x.schedule.pickup_date });
+  await sequelize.query('INSERT INTO quotations (number, customer_id, service, route, amount, margin, valid_until, status, booking_id, currency, lines, created_at, updated_at) VALUES (:n,:c,:s,:r,0,0,:v,:st,:b,:cur,:l,:t,:t)',
+    { replacements: { st: 'Under Review', n: number, c: c.id, s: svc.name.slice(0, 30), r: `${x.route.origin} → ${x.route.destination}`.slice(0, 120), v: plusDays(14), b: booking.id, cur, l: lines, t } });
+  const row = await one('SELECT * FROM quotations WHERE number=:n', { n: number });
+  await event(row.id, 'request', null, `Booking ${booking.number}: ${String(x.cargo.description).slice(0, 120)}${x.request ? '' : ` · ${x.cargo.weight_kg} kg`}`);
+  return { id: row.id, number, status: row.status, booking_id: booking.id, booking_no: booking.number };
+}
+
+async function changeRequest(res, booking, type, reason, extra = {}) {
+  if (['Rejected', 'Cancelled'].includes(booking.status)) throw conflict(`A ${booking.status.toLowerCase()} booking cannot be changed.`);
+  const open = await one("SELECT id FROM booking_changes WHERE booking_id=:b AND status='Requested' AND deleted_at IS NULL", { b: booking.id });
+  if (open) throw conflict('There is already an open change request for this booking.');
+  const ship = await one("SELECT status FROM shipments WHERE booking_id=:b AND deleted_at IS NULL", { b: booking.id });
+  if (ship && (ship.status === 'Delivered' || (ship.status === 'In Transit' && type !== 'Cancellation'))) throw conflict(`The shipment is already ${ship.status.toLowerCase()}; contact support.`);
+  const t = new Date();
+  await sequelize.query("INSERT INTO booking_changes (booking_id, change_type, reason, target, new_date, slot, fee, refund, status, created_at, updated_at) VALUES (:b,:c,:r,:tg,:nd,:sl,0,0,'Requested',:t,:t)", { replacements: { b: booking.id, c: type, r: reason.slice(0, 190), tg: extra.target || null, nd: extra.new_date || null, sl: extra.slot || null, t } });
+  const row = await one('SELECT id, booking_id, change_type, reason, target, new_date, slot, status FROM booking_changes WHERE booking_id=:b ORDER BY id DESC LIMIT 1', { b: booking.id });
+  const label = { Cancellation: 'Cancellation request', Reschedule: 'Reschedule request', Modification: 'Modification request' }[type] || 'Change request';
+  require('../../services/Notifier').notify(booking.customer_id, 'booking', `${label} received`, `Your ${label.toLowerCase()} for booking ${booking.number} was received and is awaiting review.`, { booking_id: booking.id, change_id: row.id }).catch(() => {});
+  ok(res, row, 'Request submitted. Our team will review it.', 201);
+}
+
+const METHODS = [
+  { id: 'mobile_money', name: 'Mobile Money', sub_label: 'Airtel / Moov', icon: 'phone' },
+  { id: 'card', name: 'Credit / Debit Card', sub_label: 'Visa / Mastercard', icon: 'credit-card' },
+  { id: 'bank_transfer', name: 'Bank Transfer', sub_label: 'Direct bank deposit', icon: 'bank' },
+].map((m) => ({ ...m, code: m.id, label: m.name, is_enabled: true }));
+// PAYMENT_MODE=fake (default for now): intents settle immediately as 'Success'. Set PAYMENT_MODE=live once a real gateway is wired in.
+const FAKE_PAYMENTS = () => (process.env.PAYMENT_MODE || 'fake') !== 'live';
+const METHOD_LABEL = Object.fromEntries(METHODS.map((m) => [m.id, m.name]));
+async function myPayment(req, c) {
+  const r = await one('SELECT * FROM payments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idOf(req), c: c.id });
+  if (!r) throw new ApiError(404, 'Payment not found.');
+  return r;
+}
+const payFull = async (r) => { const x = await one('SELECT i.booking_id, b.currency FROM invoices i LEFT JOIN bookings b ON b.id = i.booking_id WHERE i.id=:i', { i: r.invoice_id }); return { ...payView(r), booking_id: (x && x.booking_id) || null, currency: (x && x.currency) || 'XAF' }; };
+const iso = (v) => { if (!v) return null; const d = new Date(v); return Number.isNaN(d.getTime()) ? null : d.toISOString(); };
+// paid_at: full ISO-8601 time the payment settled (paid_on stays date-only for older clients)
+const payView = (r) => ({ id: r.id, number: r.number, invoice_id: r.invoice_id, method: r.method, amount: num(r.amount), fee: num(r.fee), paid_on: r.paid_on, paid_at: r.status === 'Success' ? iso(r.updated_at || r.created_at) : null, status: r.status });
+
+/** Options the customer can compare: the quoted price (Standard) plus alternatives staff added in lines.options [{label, amount, transit_days, inclusions}]. */
+function quoteChoices(r) {
+  let lines = {}; try { lines = typeof r.lines === 'object' && r.lines ? r.lines : JSON.parse(r.lines || '{}'); } catch (e) { lines = {}; }
+  const cur = r.currency || 'XAF'; const valid = validAt(r.valid_until);
+  const inc = balanced(lines.line_items, num(r.amount)).filter((x) => num(x.amount) > 0).map((x) => x.label);
+  const out = [{ id: 'standard', label: lines.label || 'Standard', amount: num(r.amount), currency: cur, transit_days: lines.transit_days || null, validity: valid, recommended: true, inclusions: inc }];
+  (Array.isArray(lines.options) ? lines.options : []).forEach((o, i) => { if (num(o.amount) > 0) out.push({ id: String(o.id || (o.label || `option_${i + 1}`)).toLowerCase().replace(/[^a-z0-9]+/g, '_'), label: o.label || `Option ${i + 2}`, amount: num(o.amount), currency: cur, transit_days: o.transit_days || null, validity: valid, recommended: false, inclusions: Array.isArray(o.inclusions) ? o.inclusions : [] }); });
+  return out;
+}
+
+module.exports = { validAt,
+  // ── quotes ─────────────────────────────────────────────────────────────────────────
+  requestQuote: wrap(async (req, res, c) => {
+    const b = req.body || {}; const svc = CATALOGUE.find((s) => s.id === b.service || s.code === b.service_code);
+    if (!svc) throw E('service', 'A valid service (or service_code) is required.');
+    const origin = str(b.origin); const destination = str(b.destination);
+    if (!origin) throw E('origin', 'The origin field is required.');
+    if (!destination) throw E('destination', 'The destination field is required.');
+    if (origin.toLowerCase() === destination.toLowerCase()) throw E('destination', 'The destination must differ from the origin.');
+    let amount = 0; let status = 'Pending';
+    if (b.vehicle_class) {
+      const p = await price(origin, destination, str(b.vehicle_class), Array.isArray(b.addons) ? b.addons : []);
+      amount = p.total; status = 'Approved';
+    }
+    const t = new Date();
+    await sequelize.query('INSERT INTO quotations (number, customer_id, service, route, amount, margin, valid_until, status, created_at, updated_at) VALUES (:n,:c,:s,:r,:a,0,:v,:st,:t,:t)',
+      { replacements: { n: code('QT'), c: c.id, s: svc.name.slice(0, 30), r: `${origin} → ${destination}`.slice(0, 120), a: amount, v: plusDays(7), st: status, t } });
+    const row = await one('SELECT * FROM quotations WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id });
+    if (str(b.notes)) await event(row.id, 'request', null, str(b.notes).slice(0, 255));
+    ok(res, quoteView(row), status === 'Approved' ? 'Quote ready.' : 'Quote requested. Our team will price it shortly.', 201);
+  }),
+
+  listQuotes: wrap(async (req, res, c) => {
+    const p = pageOf(req); const w = ['q.customer_id=:c', 'q.deleted_at IS NULL']; const r = { c: c.id };
+    if (req.query.status) { w.push('q.status=:s'); const st = str(req.query.status); r.s = st === 'Quoted' ? 'Approved' : st === 'Under Review' ? 'Under Review' : st; }
+    const [{ n }] = await q(`SELECT COUNT(*) n FROM quotations q WHERE ${w.join(' AND ')}`, r);
+    const rows = await q(`SELECT q.*, b.number booking_no FROM quotations q LEFT JOIN bookings b ON b.id = q.booking_id WHERE ${w.join(' AND ')} ORDER BY q.id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
+    ok(res, { items: rows.map(quoteView), meta: { page: p.pg, per_page: p.per, total: Number(n), last_page: Math.max(1, Math.ceil(Number(n) / p.per)) } });
+  }),
+
+  getQuote: wrap(async (req, res, c) => {
+    const r = await myQuote(req, c);
+    const bk = r.booking_id ? await one('SELECT service FROM bookings WHERE id=:i', { i: r.booking_id }) : null;
+    const quoteOnly = !!bk && ['Project & Heavy Lift', 'Specialised & Hazardous', 'Bulk Cargo'].includes(bk.service);
+    const KIND = { negotiate: ['offer', 'customer'], request: ['request', 'customer'], quote: ['quote', 'staff'], revision: ['revision', 'customer'], accept: ['accept', 'customer'], decline: ['decline', 'customer'] };
+    const events = (await q('SELECT kind, amount, note, created_at FROM quote_events WHERE quotation_id=:i ORDER BY id', { i: r.id })).map((e) => { const [kind, sender] = KIND[e.kind] || [e.kind, 'staff']; let note = e.note; if (quoteOnly && e.kind === 'request' && note) note = note.replace(/s·s[d.,]+s*kg$/i, '');   // the kg of a quote-only booking is server-derived: not shown to customers
+      return { kind, sender, amount: e.amount === null ? null : num(e.amount), note, created_at: e.created_at }; });
+    ok(res, { ...quoteView(r), events });
+  }),
+
+  /** Compare: the price of the same route in every vehicle class that has an Active tariff. */
+  quoteOptions: wrap(async (req, res, c) => {
+    const r = await myQuote(req, c); const [origin, destination] = String(r.route).split(' → ');
+    const options = [];
+    for (const [id, [name, cap]] of Object.entries(VEHICLE_CLASSES)) {
+      try { const t = await findTariff(origin, destination, id); options.push({ vehicle_class: id, name, capacity_tonnes: cap, distance_km: t.distance_km, freight: num(t.base_rate) + num(t.per_km) * num(t.distance_km) }); } catch (e) { /* class not offered on this route */ }
+    }
+    // priced: options = the quoted price plus any alternatives staff added; vehicle_options = the tariff comparison by vehicle class
+    ok(res, { quote_id: r.id, route: r.route, options: num(r.amount) > 0 ? quoteChoices(r) : options, vehicle_options: options });
+  }),
+
+  acceptQuote: wrap(async (req, res, c) => {
+    const r = await myQuote(req, c);
+    const pick = req.body && (req.body.option_id || req.body.option);   // the customer chose one of the options: that price becomes the quote price
+    if (pick && r.status === 'Approved') { const o = quoteChoices(r).find((x) => x.id === String(pick)); if (!o) throw new ApiError(422, 'Unknown option.', { option_id: ['Unknown option.'] }); if (o.amount !== num(r.amount)) {
+      // keep the breakdown adding up to the chosen price: Standard lines + one line for the difference of the chosen option
+      let ln = {}; try { ln = typeof r.lines === 'object' && r.lines ? r.lines : JSON.parse(r.lines || '{}'); } catch (e) { ln = {}; }
+      const base = (ln.line_items || []).filter((x) => !String(x.code).endsWith('_option')); const std = base.reduce((t, x) => t + num(x.amount), 0);
+      ln.line_items = [...base, { code: `${o.id}_option`, label: `${o.label} service`, amount: o.amount - std }]; ln.selected_option = o.id;
+      await sequelize.query('UPDATE quotations SET amount=:a, lines=:l, updated_at=:t WHERE id=:i', { replacements: { a: o.amount, l: JSON.stringify(ln), t: new Date(), i: r.id } }); r.amount = o.amount; r.lines = JSON.stringify(ln);
+    } }
+    if (r.status !== 'Approved') throw conflict(r.status === 'Pending' || r.status === 'Under Review' ? 'This quote has not been priced yet.' : `This quote is already ${r.status.toLowerCase()}.`);
+    if (String(r.valid_until) < today()) throw conflict('This quote has expired; request a new one.');
+    await setQuote(r.id, 'Accepted');
+    // For the legacy customer-freight flow, accepting the priced quote is the customer's explicit
+    // confirmation. Only then activate its linked shipment; the newer Bookings & Requests flow has
+    // its own confirm and shipment actions.
+    if (r.booking_id) {
+      const booking = await require('../../models').Booking.findByPk(r.booking_id);
+      const legacy = await one('SELECT scope FROM bookings WHERE id = :id', { id: r.booking_id });
+      if (booking && legacy && legacy.scope && booking.status === 'Approved') await require('../../services/Workflow').approveBooking(booking, req.apiUser);
+    }
+    // New booking flow (manual pricing): the accepted quote sets the booking price, approves it and raises its invoice. Paying that invoice confirms the booking.
+    if (r.booking_id && num(r.amount) > 0) {
+      const bk = await one("SELECT * FROM bookings WHERE id=:i AND deleted_at IS NULL", { i: r.booking_id });
+      if (bk && ['Pending', 'Under Review', 'Submitted'].includes(bk.status) && !bk.scope) {
+        const t = new Date(); const cur = r.currency || bk.currency || 'XAF';
+        await sequelize.transaction(async (tx) => {
+          await sequelize.query("UPDATE bookings SET amount=:a, currency=:cu, status='Approved', approved_at=:t, updated_at=:t WHERE id=:i", { transaction: tx, replacements: { a: r.amount, cu: cur, t, i: bk.id } });
+          await sequelize.query("UPDATE booking_pricing SET freight=:a, total=:a, currency=:cu, source='quote', updated_at=:t WHERE booking_id=:i AND is_current=:y", { transaction: tx, replacements: { a: r.amount, cu: cur, t, i: bk.id, y: true } });
+          if (!(await one('SELECT id FROM invoices WHERE booking_id=:b AND deleted_at IS NULL', { b: bk.id }))) await sequelize.query('INSERT INTO invoices (number, customer_id, booking_id, issued_on, due_on, amount, paid, created_at, updated_at) VALUES (:n,:c,:b,:d,:due,:a,0,:t,:t)', { transaction: tx, replacements: { n: code('INV'), c: c.id, b: bk.id, d: today(), due: plusDays(7), a: r.amount, t } });
+        });
+        require('../../services/Notifier').notify(c.id, 'booking', 'Quote accepted', `Quote ${r.number} was accepted. Booking ${bk.number} is approved; pay the invoice to confirm it.`, { booking_id: bk.id, quote_id: r.id }).catch(() => {});
+      }
+    }
+    ok(res, quoteView({ ...r, status: 'Accepted' }), 'Quote accepted.');
+  }),
+
+  declineQuote: wrap(async (req, res, c) => {
+    const r = await myQuote(req, c);
+    if (['Accepted', 'Declined', 'Rejected'].includes(r.status)) throw conflict(`This quote is already ${r.status.toLowerCase()}.`);
+    await setQuote(r.id, 'Declined'); if (str((req.body || {}).reason)) await event(r.id, 'decline', null, str(req.body.reason).slice(0, 255));
+    ok(res, quoteView({ ...r, status: 'Declined' }), 'Quote declined.');
+  }),
+
+  revisionQuote: wrap(async (req, res, c) => {
+    const r = await myQuote(req, c); const note = str((req.body || {}).note);
+    if (!note) throw E('note', 'Tell us what should change.');
+    if (['Accepted', 'Declined', 'Rejected'].includes(r.status)) throw conflict(`This quote is already ${r.status.toLowerCase()}.`);
+    await event(r.id, 'revision', null, note.slice(0, 255)); await setQuote(r.id, 'Under Review');
+    ok(res, quoteView({ ...r, status: 'Under Review' }), 'Revision requested.');
+  }),
+
+  negotiateQuote: wrap(async (req, res, c) => {
+    const r = await myQuote(req, c); const amt = Number((req.body || {}).offered_amount);
+    if (!(amt > 0)) throw E('offered_amount', 'The offered amount must be a positive number.');
+    if (r.status !== 'Approved') throw conflict('Only a priced quote can be negotiated.');
+    if (num(r.amount) > 0 && amt >= num(r.amount)) throw E('offered_amount', 'The offer must be lower than the quoted amount; accept the quote instead.');
+    await event(r.id, 'negotiate', amt, str(req.body.note || req.body.message || req.body.comment || req.body.reason || req.body.text || req.body.remarks).slice(0, 255)); await setQuote(r.id, 'Under Review');
+    ok(res, quoteView({ ...r, status: 'Under Review' }), 'Offer sent for review.');
+  }),
+
+  // ── booking change requests ─────────────────────────────────────────────────────────
+  cancelBooking: wrap(async (req, res, c) => {
+    const reason = str((req.body || {}).reason); if (!reason) throw E('reason', 'A reason is required.');
+    await changeRequest(res, await myBooking(req, c), 'Cancellation', reason);
+  }),
+  modifyBooking: wrap(async (req, res, c) => {
+    const reason = str((req.body || {}).reason); if (!reason) throw E('reason', 'Describe the change you need.');
+    await changeRequest(res, await myBooking(req, c), 'Modification', reason);
+  }),
+  rescheduleBooking: wrap(async (req, res, c) => {
+    const d = str((req.body || {}).new_date);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || Number.isNaN(Date.parse(d))) throw E('new_date', 'A valid new_date (YYYY-MM-DD) is required.');
+    if (d < today()) throw E('new_date', 'The new date cannot be in the past.');
+    const target = str(req.body.target).toLowerCase() || 'pickup'; if (!['pickup', 'delivery'].includes(target)) throw E('target', 'The target must be pickup or delivery.');
+    const slot = str(req.body.slot).slice(0, 30) || null;
+    await changeRequest(res, await myBooking(req, c), 'Reschedule', str(req.body.reason) || `Reschedule ${target} to ${d}`, { target, new_date: d, slot });
+  }),
+  changeRequests: wrap(async (req, res, c) => {
+    const b = await myBooking(req, c);
+    ok(res, await q('SELECT id, booking_id, change_type, reason, target, new_date, slot, status, fee, refund, created_at FROM booking_changes WHERE booking_id=:b AND deleted_at IS NULL ORDER BY id DESC', { b: b.id }));
+  }),
+  withdrawChange: wrap(async (req, res, c) => {
+    const b = await myBooking(req, c); const id = parseInt(req.params.rid, 10) || 0;
+    const r = await one('SELECT id, status FROM booking_changes WHERE id=:i AND booking_id=:b AND deleted_at IS NULL', { i: id, b: b.id }); if (!r) throw new ApiError(404, 'Change request not found.');
+    if (r.status !== 'Requested') throw conflict(`Only an open request can be withdrawn (this one is ${r.status}).`);
+    await sequelize.query("UPDATE booking_changes SET status='Withdrawn', updated_at=:t WHERE id=:i", { replacements: { i: id, t: new Date() } });
+    require('../../services/Notifier').notify(b.customer_id, 'booking', 'Request withdrawn', `Your change request for booking ${b.number} was withdrawn.`, { booking_id: b.id, change_id: id }).catch(() => {});
+    ok(res, await one('SELECT id, booking_id, change_type, status FROM booking_changes WHERE id=:i', { i: id }), 'Request withdrawn.');
+  }),
+
+  // ── payments ───────────────────────────────────────────────────────────────────────
+  methods(req, res) { ok(res, METHODS); },
+
+  createIntent: wrap(async (req, res, c) => {
+    const b = req.body || {}; let inv;
+    if (b.invoice_id) inv = await one('SELECT * FROM invoices WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: parseInt(b.invoice_id, 10) || 0, c: c.id });
+    else if (b.booking_id) {
+      const bk = await one('SELECT * FROM bookings WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: parseInt(b.booking_id, 10) || 0, c: c.id });
+      if (!bk) throw new ApiError(404, 'Booking not found.');
+      inv = await one('SELECT * FROM invoices WHERE booking_id=:b AND customer_id=:c AND deleted_at IS NULL ORDER BY id DESC', { b: bk.id, c: c.id });
+      if (!inv) {   // raise the invoice on demand (e.g. booking approved from the admin portal)
+        if (!['Approved', 'Confirmed', 'Shipment Created'].includes(bk.status)) throw conflict(`Booking is ${bk.status}; it can be paid once approved.`);
+        if (!(num(bk.amount) > 0)) throw conflict('This booking has no price yet.');
+        const t = new Date();
+        await sequelize.query('INSERT INTO invoices (number, customer_id, booking_id, issued_on, due_on, amount, paid, created_at, updated_at) VALUES (:n,:c,:b,:d,:due,:a,0,:t,:t)', { replacements: { n: code('INV'), c: c.id, b: bk.id, d: today(), due: plusDays(7), a: bk.amount, t } });
+        inv = await one('SELECT * FROM invoices WHERE booking_id=:b AND customer_id=:c AND deleted_at IS NULL ORDER BY id DESC', { b: bk.id, c: c.id });
+      }
+    }
+    if (!inv) throw new ApiError(404, 'Invoice not found.');
+    if (!METHOD_LABEL[b.method]) throw E('method', `The method must be one of: ${METHODS.map((m) => m.id).join(', ')}.`);
+    const balance = num(inv.amount) - num(inv.paid);
+    if (balance <= 0) throw conflict('This invoice is already fully paid.');
+    const amount = b.amount === undefined ? balance : Number(b.amount);
+    if (!(amount > 0)) throw E('amount', 'The amount must be a positive number.');
+    if (amount > balance) throw E('amount', `The amount cannot exceed the outstanding balance (${balance}).`);
+    if (await one("SELECT id FROM payments WHERE invoice_id=:i AND status='Pending' AND deleted_at IS NULL", { i: inv.id })) throw conflict('A payment for this invoice is already awaiting confirmation.');
+    const t = new Date();
+    const fake = FAKE_PAYMENTS();
+    await sequelize.query("INSERT INTO payments (number, invoice_id, customer_id, method, amount, fee, paid_on, status, created_at, updated_at) VALUES (:n,:i,:c,:m,:a,0,:d,:st,:t,:t)",
+      { replacements: { n: code('PAY'), i: inv.id, c: c.id, m: METHOD_LABEL[b.method], a: amount, d: today(), st: fake ? 'Success' : 'Pending', t } });
+    if (fake) { const M = require('../../models'); await require('../../services/Billing').recalc(await M.Invoice.findByPk(inv.id)); }   // settles the invoice; full payment confirms the booking
+    ok(res, { ...(await payFull(await one('SELECT * FROM payments WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id }))), test_payment: fake }, fake ? 'Test payment successful.' : 'Payment initiated; awaiting confirmation.', 201);
+  }),
+
+  /** Terms / declaration acceptance before payment; recorded in the booking history. */
+  declarations: wrap(async (req, res, c) => {
+    const bk = await myBooking(req, c); const b = req.body || {};
+    if (!(b.accepted === true || b.accepted === 'true' || b.accepted === 1 || b.accepted === '1')) throw E('accepted', 'You must accept the declaration to continue.');
+    await sequelize.query("INSERT INTO booking_status_history (booking_id, kind, from_status, to_status, action, remarks, user_name, user_role, ip_address, created_at) VALUES (:b,'declaration',:s,:s,'Terms accepted',:r,:u,'customer',:ip,:t)", { replacements: { b: bk.id, s: bk.status, r: str(b.note).slice(0, 500) || 'Customer accepted the terms and declaration.', u: c.name || null, ip: req.ip || null, t: new Date() } });
+    ok(res, { booking_id: bk.id, accepted: true, accepted_at: new Date().toISOString() }, 'Declaration accepted.', 201);
+  }),
+
+  /** Booking Confirmation screen: GET /customer/bookings/:id/confirmation */
+  confirmation: wrap(async (req, res, c) => {
+    const b = await myBooking(req, c);
+    const [tot] = await q('SELECT COALESCE(SUM(i.amount),0) a, COALESCE(SUM(i.paid),0) p, COUNT(i.id) n FROM invoices i LEFT JOIN shipments s ON s.id = i.shipment_id WHERE (i.booking_id=:b OR s.booking_id=:b) AND i.deleted_at IS NULL', { b: b.id });
+    const pay = await one("SELECT p.* FROM payments p JOIN invoices i ON i.id = p.invoice_id LEFT JOIN shipments s ON s.id = i.shipment_id WHERE (i.booking_id=:b OR s.booking_id=:b) AND p.status='Success' AND p.deleted_at IS NULL ORDER BY p.id DESC", { b: b.id });
+    const tr = await one('SELECT vehicle_type FROM booking_transport_requirements WHERE booking_id=:i', { i: b.id });
+    const paid = num(tot.p); const total = num(b.amount); const owed = Number(tot.n) > 0 ? num(tot.a) : total;
+    let ps = String(b.payment_status || 'Unpaid'); if (!/^refund/i.test(ps) && Number(tot.n) > 0) ps = num(tot.a) > 0 && paid >= num(tot.a) ? 'Paid' : paid > 0 ? 'Partially Paid' : 'Unpaid';
+    ok(res, {
+      booking_kind: ({ warehousing: 'warehousing', parcel_express: 'parcel', express_courier: 'parcel' })[(CATALOGUE.find((x) => x.name === b.service) || {}).id] || 'freight', route_label: b.service === 'Warehousing' ? `${b.destination}, ${b.origin}` : `${b.origin} → ${b.destination}`,
+      booking_id: b.id, booking_number: b.number, number: b.number, status: b.status, payment_status: ps.toLowerCase().replace(/\s+/g, '_'),
+      service: b.service, origin: b.origin, destination: b.destination, route: { origin: b.origin, destination: b.destination }, pickup_date: b.pickup_date, vehicle: (tr && tr.vehicle_type) || b.load_type || null,
+      currency: b.currency || 'XAF', total, amount_paid: paid, balance_due: Math.max(0, owed - paid), confirmed_at: iso(b.updated_at),
+      receipt: pay ? { id: pay.id, receipt_no: `RCT-${pay.number}`, payment_number: pay.number, method: pay.method, amount: num(pay.amount), currency: b.currency || 'XAF', paid_at: iso(pay.updated_at || pay.created_at), receipt_url: `/api/v1/customer/payments/${pay.id}/receipt` } : null,
+    });
+  }),
+
+  getPayment: wrap(async (req, res, c) => ok(res, await payFull(await myPayment(req, c)))),
+
+  retryPayment: wrap(async (req, res, c) => {
+    const p = await myPayment(req, c);
+    if (p.status !== 'Failed') throw conflict(`Only a failed payment can be retried (this one is ${p.status.toLowerCase()}).`);
+    await sequelize.query("UPDATE payments SET status='Pending', paid_on=:d, updated_at=:t WHERE id=:i", { replacements: { d: today(), t: new Date(), i: p.id } });
+    ok(res, await payFull({ ...p, status: 'Pending' }), 'Payment retried; awaiting confirmation.');
+  }),
+
+  receipt: wrap(async (req, res, c) => {
+    const p = await myPayment(req, c);
+    if (p.status !== 'Success') throw conflict('A receipt is available only for successful payments.');
+    const inv = await one('SELECT number, amount, paid FROM invoices WHERE id=:i', { i: p.invoice_id });
+    ok(res, { receipt_no: `RCT-${p.number}`, paid_at: payView(p).paid_at, payment: payView(p), invoice: { number: inv.number, total: num(inv.amount), paid: num(inv.paid) }, customer: { id: c.id, name: c.name, code: c.code } });
+  }),
+};
+module.exports.createBookingQuote = createBookingQuote;

@@ -1,0 +1,283 @@
+<%
+    const php = require('../utils/compat');
+    const Store = require('../support/Store');
+    const Domain = require('../services/Domain');
+    // request($key) as a trimmed-able string: (string) request($key) (arrays never match anything useful)
+    const rq = (k) => { const v = request.input(k, null); return (v === null || v === undefined) ? '' : (typeof v === 'object' ? 'Array' : String(v)); };
+    const rqInt = (k, d) => { const v = request.input(k, d); return (v !== null && typeof v === 'object') ? 0 : php.intval(v === null || v === undefined ? d : v); };
+    // PHP (string) cast of a scalar cell value
+    const str = (x) => {
+        if (x === null || x === undefined || x === false) return '';
+        if (x === true) return '1';
+        if (typeof x === 'number' && !Number.isInteger(x)) return String(Number(x.toPrecision(14)));
+        return String(x);
+    };
+    const urlenc = (s) => encodeURIComponent(String(s)).replace(/[!'()*~]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase()).replace(/%20/g, '+');
+    const buildQuery = (o, prefix) => {
+        const out = [];
+        for (const [k, v] of Object.entries(o)) {
+            const key = prefix === undefined ? urlenc(k) : prefix + '%5B' + urlenc(k) + '%5D';
+            if (v !== null && typeof v === 'object') { const sub = buildQuery(v, key); if (sub !== '') out.push(sub); }
+            else if (v === null || v === undefined) continue;
+            else out.push(key + '=' + urlenc(v === true ? '1' : (v === false ? '0' : v)));
+        }
+        return out.join('&');
+    };
+    const strcmp = (a, c) => (/^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(a) && /^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$/.test(c)) ? (parseFloat(a) - parseFloat(c)) : Buffer.compare(Buffer.from(a), Buffer.from(c));
+    const compact = !php.empty(b['compact']);
+    const uid = 'dt' + php.md5(b['ds'] + b['title']).substring(0, 8);
+    const PAGE = 10;
+    const filtered = php.trim(rq(uid + '_q')) !== '' || rq(uid + '_st') !== '' || rq(uid + '_dr') !== ''
+        || (php.trim(rq(uid + '_tab')) !== '' && php.trim(rq(uid + '_tab')).toLowerCase() !== 'all');
+    // No filter active on a database-backed list: fetch just this page (LIMIT/OFFSET + COUNT) instead of every row.
+    const useDb = !compact && !filtered && php.empty(b['n']) && Domain.handles(b['ds']);
+    let page = Math.max(1, rqInt(uid + '_p', 1));
+    let t = useDb ? await Store.table(b['ds'], [(page - 1) * PAGE, PAGE]) : await Store.table(b['ds']);
+    if (useDb && !t['rows'].length && (t['total'] ?? 0) > 0) {
+        page = Math.ceil(t['total'] / PAGE);
+        t = await Store.table(b['ds'], [(page - 1) * PAGE, PAGE]);
+    }
+    let ids = t['ids'];
+    if (!php.empty(b['n'])) { t['rows'] = t['rows'].slice(0, b['n']); ids = ids.slice(0, b['n']); }
+    let total = t['rows'].length;
+    const types = t['cols'].map((c) => c['type']);
+    let stIdx = types.indexOf('status'); if (stIdx === -1) stIdx = false;
+    for (const [ci, c] of t['cols'].entries()) { if (c['type'] === 'status' && String(c['label']).toLowerCase() === 'status') { stIdx = ci; break; } }   // prefer the column literally named "Status" (e.g. not KYC)
+    let dtIdx = types.indexOf('date'); if (dtIdx === -1) dtIdx = false;
+    let statuses = stIdx === false ? [] : [...new Set(t['rows'].map((r) => str(r[stIdx] ?? '')))];
+    if (useDb && stIdx !== false) { const __o = (await Domain.options(b['ds']))[stIdx]; statuses = (__o !== undefined && __o !== null) ? Object.values(__o) : statuses; }
+    statuses.sort(strcmp);
+    const crud = !compact;
+    const canWrite = can('portal.write');     // read-only roles get no Add / Edit / Delete controls
+    const canDelete = can('portal.delete');
+    const wfUser = auth_user;
+    const wfApprove = crud && canWrite && b['ds'] === 'bookings' && await Access.can(wfUser, 'bookings');
+    const sfBook = crud && canWrite && b['ds'] === 'bookings' && await Access.can(wfUser, 'bookings');
+    const sfCust = crud && canWrite && b['ds'] === 'customs' && await Access.can(wfUser, 'international');
+    const wfShip = crud && canWrite && b['ds'] === 'shipments' && await Access.can(wfUser, 'dispatch');
+    // ── Server-side search / status / date / tab filters and pagination (crud tables only)
+    const server = crud; const all = useDb ? t['total'] : t['rows'].length; let pages = 1;
+    const fq = php.trim(rq(uid + '_q')); const fst = rq(uid + '_st'); const fdr = rq(uid + '_dr'); const ftab = php.trim(rq(uid + '_tab'));
+    const qs = (over) => url_current() + '?' + buildQuery(Object.fromEntries(Object.entries({ ...request.query(), ...over }).filter(([k, v]) => v !== null && v !== undefined && v !== ''))) + '#' + uid;
+    if (server && useDb) {
+        total = t['total'];
+        pages = Math.max(1, Math.ceil(total / PAGE));
+    } else if (server) {
+        const _n = new Date();
+        const todayMs = Date.UTC(_n.getUTCFullYear(), _n.getUTCMonth(), _n.getUTCDate());
+        const parseD = (s) => {
+            s = String(s ?? '').trim();
+            if (s === '') return null;
+            const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?)?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/);
+            if (iso && !iso[7]) return Date.UTC(+iso[1], +iso[2] - 1, +iso[3], +(iso[4] || 0), +(iso[5] || 0), +(iso[6] || 0));
+            const dd = new Date(s); if (isNaN(dd.getTime())) return null;
+            return iso ? dd.getTime() : Date.UTC(dd.getFullYear(), dd.getMonth(), dd.getDate(), dd.getHours(), dd.getMinutes(), dd.getSeconds());
+        };
+        const keep = [];
+        for (const [i, r] of t['rows'].entries()) {
+            const hay = String(r.map((x) => (x !== null && typeof x === 'object') ? '' : str(x)).join(' ')).toLowerCase();
+            if (fq !== '' && !hay.includes(fq.toLowerCase())) continue;
+            if (ftab !== '' && ftab.toLowerCase() !== 'all' && !hay.includes(ftab.toLowerCase())) continue;
+            if (fst !== '' && stIdx !== false && str(r[stIdx] ?? '') !== fst) continue;
+            if (fdr !== '' && dtIdx !== false) {
+                const d = parseD(r[dtIdx]);
+                if (d === null) continue;
+                if (fdr === 'future') { if (d < todayMs) continue; }
+                else if (d > todayMs + 86400000 || d < todayMs - php.intval(fdr) * 86400000) continue;
+            }
+            keep.push(i);
+        }
+        total = keep.length;
+        pages = Math.max(1, Math.ceil(total / PAGE));
+        page = Math.min(pages, Math.max(1, rqInt(uid + '_p', 1)));
+        const kept = keep.slice((page - 1) * PAGE, (page - 1) * PAGE + PAGE);
+        t['rows'] = kept.map((i) => t['rows'][i]);
+        ids = kept.map((i) => ids[i]);
+    }
+    // Real-table screens: dropdowns for fixed choices and read-only computed columns.
+    const real = crud && Domain.handles(b['ds']);
+    const opts = real ? await Domain.options(b['ds']) : {};
+    const ro = real ? await Domain.readonly(b['ds']) : [];
+%>
+<div class="card" id="<%= uid %>" <% if (server) { %>data-server<% } else { %>data-paged<% } %> data-crud-card data-export-url="<%= route('export.dataset', b['ds']) %>">
+    <div class="card-h" style="flex-wrap:wrap">
+        <h3><%= b['title'] %></h3>
+        <span class="flex gap-2 items-center" style="flex-wrap:wrap">
+            <% if (!php.empty(b['tabs'])) { %>
+                <div class="tabs" data-filter><% for (const [i, tb] of b['tabs'].entries()) { %><button type="button" class="<%= (ftab === '' ? i === 0 : ftab.toLowerCase() === String(tb).toLowerCase()) ? 'on' : '' %>" <% if (server) { %>data-href="<%= qs({ [uid + '_tab']: i === 0 ? null : tb, [uid + '_p']: null }) %>"<% } %>><%= tb %></button><% } %></div>
+            <% } %>
+            <% if (crud) { %>
+                <% if (canWrite) { %><button type="button" class="btn btn-sm btn-primary" data-add="<%= uid %>"><%- icon('plus', {style: 'width:15px;height:15px'}) %> Add New</button><% } %>
+            <% } else { %>
+                <a class="link" href="#">View All <%- icon('arrow-right', {style: 'width:14px;height:14px'}) %></a>
+            <% } %>
+        </span>
+    </div>
+    <% if (b['search'] || b['filters']) { %>
+        <div class="tbl-tools">
+            <% if (server) { %>
+                <form method="GET" action="<%= url_current() %>#<%= uid %>" style="display:contents">
+                    <% for (const [qk, qv] of Object.entries(request.query())) { %>
+                        <% if (!qk.startsWith(uid + '_') && qv !== null && typeof qv !== 'object') { %><input type="hidden" name="<%= qk %>" value="<%= qv %>"><% } %>
+                    <% } %>
+                    <% if (ftab !== '') { %><input type="hidden" name="<%= uid %>_tab" value="<%= ftab %>"><% } %>
+            <% } %>
+            <% if (b['search']) { %><div class="tbl-search"><%- icon('search') %><input class="inp" data-search name="<%= uid %>_q" value="<%= fq %>" placeholder="Search…"></div><% } %>
+            <% if (b['filters']) { %>
+                <% if (statuses.length) { %>
+                    <select class="sel" data-f-status name="<%= uid %>_st" <% if (server) { %>onchange="this.form.submit()"<% } %> style="width:auto;height:38px"><option value="">All Status</option><% for (const sv of statuses) { %><option <%= fst === sv ? 'selected' : '' %>><%= sv %></option><% } %></select>
+                <% } %>
+                <% if (dtIdx !== false) { %>
+                    <select class="sel" data-f-date name="<%= uid %>_dr" <% if (server) { %>onchange="this.form.submit()"<% } %> style="width:auto;height:38px"><% for (const [dv, dl] of [['', 'Any date'], ['7', 'Last 7 days'], ['30', 'Last 30 days'], ['365', 'Last 12 months'], ['future', 'Upcoming']]) { %><option value="<%= dv %>" <%= fdr === String(dv) ? 'selected' : '' %>><%= dl %></option><% } %></select>
+                <% } %>
+            <% } %>
+            <% if (server) { %><noscript><button class="btn btn-sm">Apply</button></noscript></form><% } %>
+            <span style="margin-left:auto" class="flex gap-2">
+                <button class="btn btn-sm" type="button"><%- icon('sliders-horizontal', {style: 'width:15px;height:15px'}) %> Filters</button>
+                <button class="btn btn-sm" type="button"><%- icon('download', {style: 'width:15px;height:15px'}) %> Export</button>
+            </span>
+        </div>
+    <% } %>
+    <div class="tbl-wrap">
+        <table class="tbl <%= compact ? 'compact' : '' %> <%= compact && t['cols'].length > 4 ? 'wrap' : '' %>">
+            <thead><tr>
+                <% if (b['select']) { %><th style="width:36px"><input type="checkbox" class="cb" data-checkall></th><% } %>
+                <% for (const c of t['cols']) { %><th><%= c['label'] %></th><% } %>
+                <% if (crud && canWrite) { %><th style="min-width:84px">Actions</th><% } %>
+            </tr></thead>
+            <tbody>
+            <% if (t['rows'].length) { for (const [ri, r] of t['rows'].entries()) { %>
+                <tr data-row data-status="<%= stIdx !== false ? (r[stIdx] ?? '') : '' %>" data-date="<%= dtIdx !== false ? (r[dtIdx] ?? '') : '' %>">
+                    <% if (b['select']) { %><td><input type="checkbox" class="cb"></td><% } %>
+                    <% for (const [ci, c] of t['cols'].entries()) { %>
+                        <td><%- await include('blocks/cell', {type: c['type'], v: r[ci] ?? ''}) %></td>
+                    <% } %>
+                    <% if (crud && canWrite) { %>
+                        <td style="white-space:nowrap">
+                            <% const rowSt = stIdx !== false ? str(r[stIdx] ?? '') : ''; %>
+                            <% if (wfApprove && ['Pending', 'Under Review'].includes(rowSt)) { %>
+                                <form method="POST" action="<%= route('workflow.booking.approve', ids[ri]) %>" style="display:inline" onsubmit="return confirm('Approve this booking and create its shipment?')"><%- csrf_field() %><button class="row-act" title="Approve booking and create shipment" style="width:auto;padding:0 8px;font-size:12px;font-weight:600;color:#16803c">Approve</button></form>
+                            <% } %>
+                            <% if (sfBook && ['Pending', 'Under Review', 'Info Requested', 'Approved'].includes(rowSt)) { %>
+                                <button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px;" data-sf="quote" data-url="<%= route('workflow.booking.quotation', ids[ri]) %>" data-ref="<%= r[0] %>">Quote</button>
+                                <% if (rowSt !== 'Approved') { %><button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px;" data-sf="info" data-url="<%= route('workflow.booking.review', ids[ri]) %>" data-ref="<%= r[0] %>">Request info</button><button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px;color:#c62828" data-sf="reject" data-url="<%= route('workflow.booking.review', ids[ri]) %>" data-ref="<%= r[0] %>">Reject</button><% } %>
+                            <% } %>
+                            <% if (sfCust) { %><button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px;" data-sf="customs" data-url="<%= route('workflow.customs.update', ids[ri]) %>" data-ref="<%= r[0] %>">Update clearance</button><% } %>
+                            <% if (wfShip) { %>
+                                <button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px;" data-sf="milestone" data-url="<%= route('workflow.shipment.milestone', ids[ri]) %>" data-ref="<%= r[0] %>">Milestone</button>
+                                <button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px;" data-sf="location" data-url="<%= route('workflow.shipment.location', ids[ri]) %>" data-ref="<%= r[0] %>">Location</button>
+                                <% if (rowSt === 'Pending') { %>
+                                    <button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px;font-weight:600;color:#1765C0" data-wf="dispatch" data-url="<%= route('workflow.shipment.dispatch', ids[ri]) %>" data-ref="<%= r[0] %>">Dispatch</button>
+                                <% } else if (['In Transit', 'Delayed'].includes(rowSt)) { %>
+                                    <button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px;font-weight:600;color:#16803c" data-wf="deliver" data-url="<%= route('workflow.shipment.deliver', ids[ri]) %>" data-ref="<%= r[0] %>">Deliver</button>
+                                <% } %>
+                                <button type="button" class="row-act" style="width:auto;padding:0 8px;font-size:12px" data-wf="track" data-url="<%= route('workflow.shipment.tracking', ids[ri]) %>" data-ref="<%= r[0] %>">Track</button>
+                            <% } %>
+                            <button type="button" class="row-act" title="Edit" data-edit="<%= uid %>" data-id="<%= ids[ri] %>" data-vals="<%= php.json_encode(r.map((x) => str(x)), php.JSON_UNESCAPED_UNICODE) %>"><%- icon('pencil', {style: 'width:15px;height:15px'}) %></button>
+                            <% if (canDelete) { %><form method="POST" action="<%= route('data.destroy', [b['ds'], ids[ri]]) %>" style="display:inline" onsubmit="return confirm('Delete this record permanently?')">
+                                <%- csrf_field() %> <%- method_field('DELETE') %>
+                                <button class="row-act danger" title="Delete"><%- icon('trash-2', {style: 'width:15px;height:15px'}) %></button>
+                            </form><% } %>
+                        </td>
+                    <% } %>
+                </tr>
+            <% } } else { %>
+                <% if (server && all) { %>
+                    <tr><td colspan="<%= t['cols'].length + 2 %>" style="text-align:center;padding:34px;color:var(--muted)">No records match your search or filters. <a class="link" href="<%= qs({ [uid + '_q']: null, [uid + '_st']: null, [uid + '_dr']: null, [uid + '_tab']: null, [uid + '_p']: null }) %>">Clear filters</a></td></tr>
+                <% } else { %>
+                    <tr><td colspan="<%= t['cols'].length + 2 %>" style="text-align:center;padding:34px;color:var(--muted)">No records yet — click <button type="button" class="link" data-add="<%= uid %>" style="border:0;background:none;padding:0;font:inherit;font-weight:700;cursor:pointer">Add New</button> to create one.</td></tr>
+                <% } %>
+            <% } %>
+            <% if (!server) { %><tr data-nomatch hidden><td colspan="<%= t['cols'].length + 2 %>" style="text-align:center;padding:34px;color:var(--muted)">No records match your search or filters.</td></tr><% } %>
+            </tbody>
+        </table>
+    </div>
+    <div class="tbl-foot" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+        <% if (server) { %>
+            <% const from = total ? (page - 1) * PAGE + 1 : 0; %>
+            <span>Showing <%= from %>–<%= total ? from + t['rows'].length - 1 : 0 %> of <%= total %> records<%= total !== all ? ` (filtered from ${all})` : '' %></span>
+            <% if (pages > 1) { %>
+                <span class="flex gap-2" style="align-items:center">
+                    <% if (page > 1) { %><a class="btn btn-sm" href="<%= qs({ [uid + '_p']: page - 1 }) %>">‹ Prev</a><% } else { %><span class="btn btn-sm" style="opacity:.45">‹ Prev</span><% } %>
+                    <span>Page <%= page %> of <%= pages %></span>
+                    <% if (page < pages) { %><a class="btn btn-sm" href="<%= qs({ [uid + '_p']: page + 1 }) %>">Next ›</a><% } else { %><span class="btn btn-sm" style="opacity:.45">Next ›</span><% } %>
+                </span>
+            <% } %>
+        <% } else { %>
+            <span data-info>Showing <%= total ? '1–' + total : '0' %> of <%= total %> records</span>
+        <% } %>
+    </div>
+
+    <% if (crud && canWrite) { %>
+    <div class="modal" id="<%= uid %>-modal" hidden>
+        <div class="modal-box">
+            <div class="modal-h"><h3 data-mtitle>Add New</h3><button type="button" class="icon-btn" data-mclose aria-label="Close"><%- icon('x') %></button></div>
+            <form method="POST" action="<%= route('data.store', b['ds']) %>" data-store="<%= route('data.store', b['ds']) %>" data-update="<%= url('/admin/data/' + b['ds']) %>">
+                <%- csrf_field() %>
+                <input type="hidden" name="_method" value="POST" data-method>
+                <div class="modal-b fgrid">
+                    <% for (const [ci, c] of t['cols'].entries()) { %>
+                        <div>
+                            <label class="lbl"><%= c['label'] %></label>
+                            <% if (opts[ci] !== undefined && opts[ci] !== null) { %>
+                                <select class="sel" name="f[<%= ci %>]" data-col="<%= ci %>"><option value="">Select…</option><% for (const o of Object.values(opts[ci])) { %><option value="<%= o %>"><%= o %></option><% } %></select>
+                            <% } else if (ro.includes(ci)) { %>
+                                <input class="inp" name="f[<%= ci %>]" data-col="<%= ci %>" type="text" readonly tabindex="-1" placeholder="Automatic" style="background:#f3f6fb;color:#64748b">
+                            <% } else { %>
+                                <input class="inp" name="f[<%= ci %>]" data-col="<%= ci %>" type="<%= ['money', 'xaf', 'num', 'progress', 'rating'].includes(c['type']) ? 'number' : 'text' %>" step="any">
+                            <% } %>
+                        </div>
+                    <% } %>
+                    <% if (b['ds'] === 'drivers') { %>
+                        <div>
+                            <label class="lbl">Driver App Password</label>
+                            <input class="inp" name="f[8]" type="password" minlength="8" autocomplete="new-password" data-password>
+                            <small style="color:#6b7a90">Set an initial password for Driver app login. Leave blank to keep the current password when editing. Minimum 8 characters.</small>
+                        </div>
+                    <% } %>
+                </div>
+                <div class="form-foot" style="padding:14px 20px;margin:0">
+                    <button type="button" class="btn" data-mclose>Cancel</button>
+                    <button class="btn btn-primary"><%- icon('check') %> Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+    <% } %>
+    <% if (wfShip) { %><%- await include('partials/workflow-modals', {uid: uid}) %><% } %>
+</div>
+
+<% if (sfBook || sfCust || wfShip) { %>
+<script>
+if (!window.__sf) { window.__sf = 1;
+  const T = (n, l, o = {}) => ({ n, l, ...o });
+  const MS = ['Pickup Scheduled', 'Pickup Completed', 'Received at Warehouse', 'Packaging Completed', 'Container Assigned', 'Shipment Dispatched', 'In Transit', 'Arrived at Destination', 'Customs Clearance Pending', 'Customs Clearance In Progress', 'Customs Cleared', 'Out for Delivery'];
+  const day = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
+  const DEF = {
+    reject: { t: 'Reject booking', f: [T('note', 'Reason (shown to the customer)', { area: 1, req: 1 })], map: (v) => ({ action: 'reject', note: v.note }) },
+    info: { t: 'Request additional information', f: [T('note', 'What do you need from the customer?', { area: 1, req: 1 })], map: (v) => ({ action: 'request_info', note: v.note }) },
+    quote: { t: 'Prepare quotation', f: [...['freight', 'pickup', 'packaging', 'handling', 'customs', 'insurance', 'additional', 'taxes'].map((k) => T(k, k[0].toUpperCase() + k.slice(1) + ' charges', { num: 1, val: 0 })), T('currency', 'Currency', { val: 'XAF' }), T('valid_until', 'Valid until', { date: 1, val: day(14) }), T('terms', 'Terms and conditions', { area: 1 })],
+      map: (v) => ({ lines: Object.fromEntries(['freight', 'pickup', 'packaging', 'handling', 'customs', 'insurance', 'additional', 'taxes'].map((k) => [k, Number(v[k]) || 0])), currency: v.currency, valid_until: v.valid_until, terms: v.terms }) },
+    customs: { t: 'Update customs clearance', f: [T('status', 'Status', { opts: ['', 'Documents Pending', 'In Progress', 'Cleared', 'Rejected'] }), T('charges', 'Customs charges', { num: 1 }), T('currency', 'Currency', { val: 'XAF' }), T('missing_docs', 'Missing documents (comma separated)'), T('notes', 'Note for the customer', { area: 1 })], map: (v) => Object.fromEntries(Object.entries(v).filter(([, x]) => x !== '')) },
+    milestone: { t: 'Record milestone', f: [T('milestone', 'Milestone', { opts: MS, req: 1 }), T('location', 'Location'), T('container_no', 'Container number (for Container Assigned)'), T('container_type', 'Container type (20GP, 40HC...)')], map: (v) => Object.fromEntries(Object.entries(v).filter(([, x]) => x !== '')) },
+    location: { t: 'Update current location', f: [T('location', 'Current location', { req: 1 }), T('milestone', 'Note (optional)')], map: (v) => v },
+  };
+  const esc = (x) => String(x == null ? '' : x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const field = (f) => '<label style="display:block;margin:8px 0 3px;font-weight:600;font-size:12px">' + esc(f.l) + '</label>' + (f.opts ? '<select name="' + f.n + '" style="width:100%">' + f.opts.map((o) => '<option value="' + esc(o) + '">' + esc(o || '- keep current -') + '</option>').join('') + '</select>'
+    : f.area ? '<textarea name="' + f.n + '" rows="3" style="width:100%"' + (f.req ? ' required' : '') + '></textarea>' : '<input name="' + f.n + '" style="width:100%" type="' + (f.date ? 'date' : f.num ? 'number' : 'text') + '"' + (f.num ? ' min="0" step="any"' : '') + ' value="' + esc(f.val ?? '') + '"' + (f.req ? ' required' : '') + '>');
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-sf]'); if (!b) return; const d = DEF[b.dataset.sf]; if (!d) return;
+    const m = document.createElement('div'); m.className = 'modal'; m.style.cssText = 'display:flex;position:fixed;inset:0;align-items:center;justify-content:center;background:rgba(10,25,50,.5);z-index:60';
+    m.innerHTML = '<div class="modal-box" style="background:#fff;border-radius:14px;padding:18px;max-width:480px;width:94%;max-height:90vh;overflow:auto"><div class="modal-h" style="display:flex;justify-content:space-between;align-items:center"><h3 style="margin:0">' + esc(d.t) + ' <small style="color:#6b7a90">' + esc(b.dataset.ref) + '</small></h3><button type="button" data-x class="icon-btn" aria-label="Close">&times;</button></div><form>' + d.f.map(field).join('') + '<div data-err style="color:#c62828;margin-top:8px;font-size:13px"></div><div style="margin-top:12px;display:flex;gap:8px"><button class="btn btn-primary" data-ok>Save</button><button type="button" class="btn" data-x>Cancel</button></div></form></div>';
+    document.body.appendChild(m); const close = () => m.remove(); m.querySelectorAll('[data-x]').forEach((x) => { x.onclick = close; }); m.onclick = (ev) => { if (ev.target === m) close(); };
+    m.querySelector('form').onsubmit = async (ev) => {
+      ev.preventDefault(); const v = Object.fromEntries(new FormData(ev.target).entries()); const ok = m.querySelector('[data-ok]'); ok.disabled = true; m.querySelector('[data-err]').textContent = '';
+      const tok = document.querySelector('input[name=_token]');
+      try { const r = await fetch(b.dataset.url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': tok ? tok.value : '' }, body: JSON.stringify(d.map(v)) }); const j = await r.json().catch(() => ({}));
+        if (!r.ok) { m.querySelector('[data-err]').textContent = j.errors ? Object.values(j.errors).flat().join(' ') : (j.message || 'Request failed'); ok.disabled = false; return; } location.reload(); }
+      catch (err) { m.querySelector('[data-err]').textContent = 'Network error'; ok.disabled = false; }
+    };
+  });
+}
+</script>
+<% } %>

@@ -1,0 +1,10 @@
+[
+  {
+    "q": "What if I lose network?",
+    "a": "Events and locations are queued offline and synced when you reconnect."
+  },
+  {
+    "q": "Can I change my phone number?",
+    "a": "Submit a profile change request from Profile."
+  }
+]

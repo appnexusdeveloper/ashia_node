@@ -1,0 +1,55 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p>Review identity and business documents — one row per customer</p></div></div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin:14px 0">
+  <div class="card" style="padding:14px"><small>Pending Review</small><div style="font-size:28px;font-weight:800"><%= counts.pending %></div></div>
+  <div class="card" style="padding:14px"><small>Verified</small><div style="font-size:28px;font-weight:800"><%= counts.verified %></div></div>
+  <div class="card" style="padding:14px"><small>Rejected</small><div style="font-size:28px;font-weight:800"><%= counts.rejected %></div></div>
+  <div class="card" style="padding:14px"><small>Customers</small><div style="font-size:28px;font-weight:800"><%= counts.total %></div></div>
+</div>
+<form method="GET" style="display:flex;gap:8px;margin:12px 0">
+  <input type="search" name="search" value="<%= q.search || '' %>" placeholder="Search customer…" style="min-width:240px">
+  <select name="status" onchange="this.form.submit()"><% for (const [v, l] of [['', 'All status'], ['pending', 'Pending review'], ['verified', 'Verified'], ['rejected', 'Rejected']]) { %><option value="<%= v %>" <%- (q.status || '') === v ? 'selected' : '' %>><%= l %></option><% } %></select>
+  <button class="btn">Search</button>
+</form>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%">
+  <thead><tr><th>Customer</th><th>Documents &amp; decision</th><th>Submitted</th><th>KYC Status</th></tr></thead>
+  <tbody>
+  <% if (!rows.length) { %><tr><td colspan="4" style="text-align:center;padding:26px;color:#6b7a90">No KYC submissions match.</td></tr><% } %>
+  <% for (const c of rows) { %>
+    <tr style="vertical-align:top">
+      <td><a class="link" href="/admin/customers/customer-profile?customer=<%= c.id %>" title="View full customer details" style="font-weight:700"><%= c.name %></a><small style="display:block;color:var(--muted)"><%= c.code %></small></td>
+      <td>
+        <% for (const d of c.docs) { %>
+          <form method="POST" action="/admin/kyc-documents/<%= d.id %>/decision" class="kyc-doc" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid #edf2fa"><%- csrf_field() %>
+            <span style="min-width:190px"><b><%= d.label %></b><small style="display:block;color:var(--muted)"><%= d.original_name %></small></span>
+            <span class="pill <%= d.status === 'Verified' ? 'green' : (d.status === 'Rejected' ? 'red' : 'amber') %>" style="min-width:64px;text-align:center"><%= d.status %></span>
+            <a class="btn btn-sm" href="/admin/kyc-documents/<%= d.id %>/file" target="_blank" rel="noopener"><%- icon('eye', {style: 'width:14px;height:14px;vertical-align:-2px'}) %> View</a>
+            <% if (d.status !== 'Verified') { %><button name="decision" value="approve" class="btn primary btn-sm" data-approve>Approve</button><% } %>
+            <% if (d.status !== 'Rejected') { %><button type="button" class="btn btn-sm" data-reject-open>Reject</button><% } %>
+            <span class="kyc-reason" hidden style="display:none;gap:6px;align-items:center;flex-basis:100%">
+              <input name="reason" placeholder="Reason for rejection (required)" maxlength="190" style="flex:1;min-width:220px" disabled>
+              <button name="decision" value="reject" class="btn btn-sm" style="color:#c0392b" disabled>Confirm reject</button>
+              <button type="button" class="btn btn-sm" data-reject-cancel>Cancel</button>
+            </span>
+            <% if (d.status === 'Rejected' && d.reject_reason) { %><small style="flex-basis:100%;color:#c0392b">Reason: <%= d.reject_reason %></small><% } %>
+          </form>
+        <% } %>
+      </td>
+      <td><%= c.submitted %></td>
+      <td><span class="pill <%= c.kyc_status === 'Verified' ? 'green' : (c.kyc_status === 'Rejected' ? 'red' : 'amber') %>"><%= c.kyc_status %></span></td>
+    </tr>
+  <% } %>
+  </tbody></table></div>
+<script>
+document.querySelectorAll('.kyc-doc').forEach(function (f) {
+  var box = f.querySelector('.kyc-reason'), inp = box.querySelector('input'), ok = box.querySelector('button[value=reject]');
+  function show(on) { box.hidden = !on; box.style.display = on ? 'flex' : 'none'; inp.disabled = !on; ok.disabled = !on; if (on) inp.focus(); }
+  var open = f.querySelector('[data-reject-open]'); if (open) open.addEventListener('click', function () { show(true); });
+  box.querySelector('[data-cancel],[data-reject-cancel]').addEventListener('click', function () { show(false); });
+  f.addEventListener('submit', function (e) { if (!inp.disabled && !inp.value.trim()) { e.preventDefault(); inp.focus(); inp.style.borderColor = '#c0392b'; } });
+});
+</script>
+<% __output = end(__output) %>

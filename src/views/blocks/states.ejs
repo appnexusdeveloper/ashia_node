@@ -1,0 +1,6 @@
+<div class="grid12">
+    <div class="span-3"><%- await include('blocks/state', {b: {kind: 'empty', title: 'No shipments yet', text: 'When bookings are dispatched they will appear here.'}}) %></div>
+    <div class="span-3"><%- await include('blocks/state', {b: {kind: 'loading', title: 'Loading data…', text: 'Fetching the latest figures.'}}) %></div>
+    <div class="span-3"><%- await include('blocks/state', {b: {kind: 'error', title: 'Something went wrong', text: 'We could not load this view. Please try again.'}}) %></div>
+    <div class="span-3"><%- await include('blocks/state', {b: {kind: 'denied', title: 'Permission required', text: 'Your role does not include access to this module.'}}) %></div>
+</div>

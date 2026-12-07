@@ -1,0 +1,10 @@
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3></div>
+    <div class="card-b">
+        <div class="tl">
+            <% for (const i of b['items']) { %>
+                <div class="tl-i <%= i['color'] %>"><b><%= i['title'] %></b><p><%= i['text'] %></p><small><%= i['time'] %></small></div>
+            <% } %>
+        </div>
+    </div>
+</div>

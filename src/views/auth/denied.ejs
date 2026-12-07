@@ -1,0 +1,15 @@
+<% const code = locals.code ?? 403 %>
+<% layout('layouts/auth') %>
+<% section('page', 'Access Denied') %>
+<% begin('content', __output) %>
+<div style="text-align:center">
+    <span style="display:inline-grid;place-items:center;width:88px;height:96px;margin-bottom:10px;border-radius:44px 44px 36px 36px;background:linear-gradient(180deg,#f0535a,#d92d34);color:#fff;box-shadow:0 12px 26px rgba(229,72,77,.4)"><%- icon('lock', {style: 'width:42px;height:42px'}) %></span>
+    <h2 style="margin:0;font-size:28px;color:var(--navy);font-weight:800"><%= code == 404 ? 'Page Not Found' : 'Access Denied' %></h2>
+    <p style="color:var(--muted);margin:10px 0 18px"><%= code == 404 ? 'The page you are looking for does not exist or has been moved.' : 'You do not have permission to access this resource. Please contact the system administrator if you believe this is an error.' %></p>
+    <div style="padding:10px;border-radius:10px;background:#fde8e8;border:1px solid #f7c6c8;color:#b4232a;font-weight:700;margin-bottom:20px">Error Code: <%= code %> – <%= code == 404 ? 'Not Found' : 'Forbidden' %></div>
+    <div class="flex gap-3">
+        <a href="<%= route('dashboard') %>" class="btn btn-primary" style="flex:1;justify-content:center;height:46px"><%- icon('home') %> Go to Dashboard</a>
+        <a href="<%= route('screen', ['support', 'support-dashboard']) %>" class="btn" style="flex:1;justify-content:center;height:46px"><%- icon('headset') %> Contact Administrator</a>
+    </div>
+</div>
+<% __output = end(__output) %>

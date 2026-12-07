@@ -1,0 +1,77 @@
+'use strict';
+/** Admin side of customer quotes: list the requests waiting for a price and "Send quote" (price + line items + validity). */
+const { sequelize } = require('../models');
+
+const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
+const one = async (sql, r) => (await q(sql, r))[0];
+const str = (v) => (v == null ? '' : String(v).trim());
+const err = (status, message, errors = {}) => Object.assign(new Error(message), { status, errors });
+const parse = (v) => { if (v && typeof v === 'object') return v; try { return v ? JSON.parse(v) : {}; } catch (e) { return {}; } };
+const VAT = 19.25;
+
+/** Quotes a customer is waiting on (Pending / Under Review), plus ones already sent that can be re-priced. */
+async function list() {
+  const rows = await q("SELECT t.id, t.number, t.status, t.service, t.route, t.amount, t.currency, t.valid_until, t.booking_id, t.lines, t.created_at, c.name customer, b.number booking_no, b.service booking_service, b.currency booking_currency FROM quotations t LEFT JOIN customers c ON c.id = t.customer_id LEFT JOIN bookings b ON b.id = t.booking_id WHERE t.deleted_at IS NULL AND t.status IN ('Pending', 'Under Review', 'Approved') ORDER BY CASE WHEN t.status = 'Approved' THEN 1 ELSE 0 END, t.id DESC LIMIT 100");
+  const out = [];
+  for (const r of rows) {
+    const l = parse(r.lines); let offer = null;
+    if (r.status === 'Under Review') {   // a customer counter-offer is the last event, after the last staff quote
+      const ev = await q("SELECT kind, amount, note, created_at FROM quote_events WHERE quotation_id=:i AND kind IN ('negotiate','quote') ORDER BY id DESC LIMIT 1", { i: r.id });
+      if (ev[0] && ev[0].kind === 'negotiate') offer = { amount: Number(ev[0].amount) || 0, message: ev[0].note || '', at: ev[0].created_at };
+    }
+    const cargo = l.cargo && ['Project & Heavy Lift', 'Specialised & Hazardous', 'Bulk Cargo'].includes(r.booking_service) ? { ...l.cargo, weight_kg: null } : (l.cargo || null);   // quote-only bookings: the kg is server-derived, not entered by the customer
+    out.push({ ...r, amount: Number(r.amount) || 0, cargo, line_items: l.line_items || [], offer });
+  }
+  return out;
+}
+
+/** body: { base, fuel, handling, tax?, valid_days?, currency?, note? } - tax defaults to 19.25% of the other lines. */
+async function price(id, body, user) {
+  const r = await one('SELECT * FROM quotations WHERE id=:i AND deleted_at IS NULL', { i: id });
+  if (!r) throw err(404, 'Quote not found.');
+  if (!['Pending', 'Under Review', 'Approved'].includes(r.status)) throw err(409, `A ${String(r.status).toLowerCase()} quote cannot be priced.`);
+  const errs = {};
+  const n = (k, req) => {
+    const raw = body[k];
+    if (raw === undefined || raw === '' || raw === null) { if (req) errs[k] = [`The ${k} field is required.`]; return 0; }
+    const v = Number(raw); if (!(v >= 0) || !Number.isFinite(v)) errs[k] = [`The ${k} must be zero or more.`];
+    return v;
+  };
+  const base = n('base', true); const fuel = n('fuel'); const handling = n('handling');
+  if (!errs.base && !(base > 0)) errs.base = ['Base freight must be greater than zero.'];
+  const sub = base + fuel + handling;
+  const rate = body.vat_rate === undefined || body.vat_rate === '' ? VAT : Number(body.vat_rate);
+  if (!(rate >= 0 && rate <= 100)) errs.vat_rate = ['The VAT rate must be between 0 and 100.'];
+  const tax = body.tax === undefined || body.tax === '' ? Math.round(sub * rate / 100) : n('tax');
+  const days = body.valid_days === undefined || body.valid_days === '' ? 7 : Number(body.valid_days);
+  if (!Number.isInteger(days) || days < 1 || days > 90) errs.valid_days = ['Validity must be between 1 and 90 days.'];
+  const cur = (str(body.currency) || r.currency || 'XAF').toUpperCase(); if (!/^[A-Z]{3}$/.test(cur)) errs.currency = ['3-letter currency code required.'];
+  if (Object.keys(errs).length) throw err(422, 'The given data was invalid.', errs);
+  const total = sub + tax; const t = new Date(); const valid = new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
+  const lines = parse(r.lines);
+  const alts = []; for (const [k, label] of [['express', 'Express'], ['economy', 'Economy']]) { const a = Number(body[`${k}_amount`]); if (a > 0) alts.push({ id: k, label, amount: Math.round(a), transit_days: Number(body[`${k}_days`]) > 0 ? Number(body[`${k}_days`]) : null, inclusions: [] }); }
+  lines.options = alts; if (Number(body.transit_days) > 0) lines.transit_days = Number(body.transit_days);
+  lines.line_items = [{ code: 'base', label: 'Base freight', amount: base }, { code: 'fuel', label: 'Fuel surcharge', amount: fuel }, { code: 'handling', label: 'Handling', amount: handling }, { code: 'tax', label: `VAT (${rate}%)`, amount: tax }];
+  await sequelize.query("UPDATE quotations SET amount=:a, currency=:c, valid_until=:v, status='Approved', lines=:l, decided_by=:u, updated_at=:t WHERE id=:i", { replacements: { a: total, c: cur, v: valid, l: JSON.stringify(lines), u: (user && user.id) || null, t, i: r.id } });
+  await sequelize.query('INSERT INTO quote_events (quotation_id, kind, amount, note, created_at, updated_at) VALUES (:q,:k,:a,:n,:t,:t)', { replacements: { q: r.id, k: 'quote', a: total, n: str(body.note).slice(0, 255) || 'Priced by operations.', t } });
+  try { await require('./Notifier').notify(r.customer_id, 'quote', 'Quote ready', `Quote ${r.number} is ready: ${total} ${cur}, valid until ${valid}.`, { quote_id: r.id, booking_id: r.booking_id || null }); } catch (e) { /* notification is best effort */ }
+  return { id: r.id, number: r.number, status: 'Approved', customer_status: 'Quoted', amount: total, currency: cur, valid_until: `${valid}T23:59:59+01:00`, valid_until_date: valid, line_items: lines.line_items };
+}
+/** Staff answer to a customer counter-offer: accept (the offered amount becomes the quote) or reject (the quoted price stands). Reprice goes through price(). */
+async function respondOffer(id, body, user) {
+  const r = await one('SELECT * FROM quotations WHERE id=:i AND deleted_at IS NULL', { i: id }); if (!r) throw err(404, 'Quote not found.');
+  if (r.status !== 'Under Review') throw err(409, 'There is no open counter-offer on this quote.');
+  const [ev] = await q("SELECT kind, amount, note FROM quote_events WHERE quotation_id=:i AND kind IN ('negotiate','quote') ORDER BY id DESC LIMIT 1", { i: id });
+  if (!ev || ev.kind !== 'negotiate') throw err(409, 'There is no open counter-offer on this quote.');
+  const action = str(body.action).toLowerCase(); if (!['accept', 'reject'].includes(action)) throw err(422, 'The action must be accept or reject.', { action: ['Use accept or reject.'] });
+  const t = new Date(); const note = str(body.note).slice(0, 255); const valid = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10); const lines = parse(r.lines); let amount = Number(r.amount) || 0;
+  if (action === 'accept') {
+    amount = Number(ev.amount); const items = (lines.line_items || []).filter((x) => x.code !== 'offer_adjustment'); const sum = items.reduce((s, x) => s + (Number(x.amount) || 0), 0);
+    lines.line_items = [...items, { code: 'offer_adjustment', label: 'Agreed discount', amount: amount - sum }];
+  }
+  await sequelize.query("UPDATE quotations SET amount=:a, valid_until=:v, status='Approved', lines=:l, decided_by=:u, updated_at=:t WHERE id=:i", { replacements: { a: amount, v: valid, l: JSON.stringify(lines), u: (user && user.id) || null, t, i: id } });
+  await sequelize.query('INSERT INTO quote_events (quotation_id, kind, amount, note, created_at, updated_at) VALUES (:q,:k,:a,:n,:t,:t)', { replacements: { q: id, k: 'quote', a: amount, n: note || (action === 'accept' ? 'Your offer was accepted.' : 'Your offer was declined; the quoted price stands.'), t } });
+  try { await require('./Notifier').notify(r.customer_id, 'quote', action === 'accept' ? 'Offer accepted' : 'Offer declined', action === 'accept' ? `Your offer on quote ${r.number} was accepted: ${amount} ${r.currency || 'XAF'}.` : `Your offer on quote ${r.number} was declined; the quoted price of ${amount} ${r.currency || 'XAF'} stands.`, { quote_id: id, booking_id: r.booking_id || null }); } catch (e) { /* best effort */ }
+  return { id, number: r.number, status: 'Approved', customer_status: 'Quoted', amount, currency: r.currency || 'XAF', valid_until: `${valid}T23:59:59+01:00`, valid_until_date: valid, action };
+}
+module.exports = { list, price, respondOffer, VAT };

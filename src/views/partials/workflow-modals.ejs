@@ -1,0 +1,80 @@
+<%# Dispatch / Deliver / Track dialogs for the shipment list (see App\Services\Workflow). %>
+<%
+    const { Transporter, Vehicle, Driver } = require('../models');
+    const wfT = await Transporter.findAll({ where: { status: 'Active' }, order: [['name', 'ASC']], attributes: ['id', 'name'] });
+    const wfV = await Vehicle.findAll({ where: { status: 'Available' }, order: [['plate', 'ASC']], attributes: ['id', 'plate', 'type', 'transporter_id'] });
+    const wfD = await Driver.findAll({ where: { status: 'Available' }, order: [['name', 'ASC']], attributes: ['id', 'name'] });
+%>
+<div class="modal" id="<%= uid %>-wf-dispatch" hidden>
+    <div class="modal-box">
+        <div class="modal-h"><h3>Dispatch <span data-wf-ref></span></h3><button type="button" class="icon-btn" data-mclose aria-label="Close"><%- icon('x') %></button></div>
+        <form method="POST" action="#" data-wf-form>
+            <%- csrf_field() %>
+            <div class="modal-b fgrid">
+                <div><label class="lbl">Transporter</label>
+                    <select class="sel" name="transporter_id" required data-wf-t><option value="">Select…</option><% for (const x of wfT) { %><option value="<%= x.id %>"><%= x.name %></option><% } %></select></div>
+                <div><label class="lbl">Vehicle (available)</label>
+                    <select class="sel" name="vehicle_id" required data-wf-v><option value="">Select transporter first…</option><% for (const x of wfV) { %><option value="<%= x.id %>" data-t="<%= x.transporter_id %>" hidden disabled><%= x.plate %> · <%= x.type %></option><% } %></select></div>
+                <div><label class="lbl">Driver (available)</label>
+                    <select class="sel" name="driver_id" required><option value="">Select…</option><% for (const x of wfD) { %><option value="<%= x.id %>"><%= x.name %></option><% } %></select></div>
+                <% if (wfT.length === 0 || wfV.length === 0 || wfD.length === 0) { %>
+                    <div style="grid-column:1/-1;color:#b45309;font-size:13px">No <%= wfT.length === 0 ? 'active transporter' : (wfV.length === 0 ? 'available vehicle' : 'available driver') %> right now - add or free one before dispatching.</div>
+                <% } %>
+            </div>
+            <div class="form-foot" style="padding:14px 20px;margin:0"><button type="button" class="btn" data-mclose>Cancel</button><button class="btn btn-primary"><%- icon('check') %> Dispatch</button></div>
+        </form>
+    </div>
+</div>
+<div class="modal" id="<%= uid %>-wf-deliver" hidden>
+    <div class="modal-box">
+        <div class="modal-h"><h3>Confirm delivery <span data-wf-ref></span></h3><button type="button" class="icon-btn" data-mclose aria-label="Close"><%- icon('x') %></button></div>
+        <form method="POST" action="#" enctype="multipart/form-data" data-wf-form>
+            <%- csrf_field() %>
+            <div class="modal-b fgrid">
+                <div><label class="lbl">Receiver name</label><input class="inp" name="receiver_name" required maxlength="120"></div>
+                <div><label class="lbl">Receiver phone</label><input class="inp" name="receiver_phone" maxlength="40"></div>
+                <div><label class="lbl">Customer satisfaction (optional)</label><select class="inp" name="customer_rating"><option value="">Not rated</option><% for (const [n, l] of [[5, '5 – Excellent'], [4, '4 – Good'], [3, '3 – Fair'], [2, '2 – Poor'], [1, '1 – Very poor']]) { %><option value="<%= n %>"><%= l %></option><% } %></select></div>
+                <div style="grid-column:1/-1"><label class="lbl">Proof of delivery (PDF / JPG / PNG, max 5 MB)</label><input class="inp" type="file" name="pod" accept=".pdf,.jpg,.jpeg,.png"></div>
+                <div style="grid-column:1/-1;color:var(--muted);font-size:13px">Delivering frees the vehicle and driver and generates the customer's invoice. This cannot be repeated.</div>
+            </div>
+            <div class="form-foot" style="padding:14px 20px;margin:0"><button type="button" class="btn" data-mclose>Cancel</button><button class="btn btn-primary"><%- icon('check') %> Confirm delivery</button></div>
+        </form>
+    </div>
+</div>
+<div class="modal" id="<%= uid %>-wf-track" hidden>
+    <div class="modal-box">
+        <div class="modal-h"><h3>Tracking <span data-wf-ref></span></h3><button type="button" class="icon-btn" data-mclose aria-label="Close"><%- icon('x') %></button></div>
+        <div class="modal-b" data-wf-trail style="max-height:60vh;overflow:auto">Loading…</div>
+    </div>
+</div>
+<script>
+(() => {
+    const card = document.getElementById(<%- require('../utils/compat').blade_json(uid) %>);
+    if (!card) return;
+    const esc = (t) => String(t ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const show = (kind, b) => {
+        const m = document.getElementById(<%- require('../utils/compat').blade_json(uid) %> + '-wf-' + kind);
+        m.querySelector('[data-wf-ref]').textContent = b.dataset.ref;
+        const f = m.querySelector('form'); if (f) { f.action = b.dataset.url; f.reset(); f.dispatchEvent(new Event('wf-reset')); }
+        m.hidden = false; return m;
+    };
+    const t = card.querySelector('[data-wf-t]'), v = card.querySelector('[data-wf-v]');
+    t?.addEventListener('change', () => {
+        v.value = '';
+        [...v.options].forEach((o) => { if (!o.dataset.t) return; const on = o.dataset.t === t.value; o.hidden = !on; o.disabled = !on; });
+        v.options[0].textContent = t.value ? 'Select…' : 'Select transporter first…';
+    });
+    card.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-wf]'); if (!b) return;
+        if (b.dataset.wf === 'dispatch') { show('dispatch', b); t?.dispatchEvent(new Event('change')); }
+        else if (b.dataset.wf === 'deliver') show('deliver', b);
+        else {
+            const m = show('track', b), box = m.querySelector('[data-wf-trail]');
+            box.textContent = 'Loading…';
+            fetch(b.dataset.url, { headers: { Accept: 'application/json' } }).then((r) => r.json()).then((d) => {
+                box.innerHTML = d.history.length ? d.history.map((h) => `<div style="padding:8px 0;border-bottom:1px solid #eef2f7"><b>${esc(h.subject)}: ${h.from ? esc(h.from) + ' → ' : ''}${esc(h.to)}</b><div style="color:#64748b;font-size:12px">${esc(h.at ? new Date(h.at).toLocaleString() : '')}${h.by ? ' · ' + esc(h.by) : ''}${h.note ? ' · ' + esc(h.note) : ''}</div></div>`).join('') : 'No tracking events yet.';
+            }).catch(() => (box.textContent = 'Could not load tracking.'));
+        }
+    });
+})();
+</script>

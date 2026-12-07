@@ -1,0 +1,264 @@
+﻿No,Module,API name,Method,Path,Auth,Registered,Test result,HTTP status,Sample source
+1,"Step 1 - Splash, Welcome & Onboarding","App config (version, force-update, feature flags)",GET,/app/config,Public,Yes,PASS - success response,200,endpoint probe
+2,"Step 1 - Splash, Welcome & Onboarding",Onboarding slides (Why Partner with ASHIA),GET,/app/onboarding-slides,Public,Yes,PASS - success response,200,endpoint probe
+3,"Step 1 - Splash, Welcome & Onboarding",Supported languages,GET,/app/languages,Public,Yes,PASS - success response,200,endpoint probe
+4,"Step 1 - Splash, Welcome & Onboarding",Translations bundle (fr / en / ar),GET,/app/translations/{locale},Public,Yes,REGISTERED - validated (HTTP 404),404,
+5,"Step 2 - Language, Country & Authentication",List countries,GET,/master/countries,Public,Yes,PASS - success response,200,endpoint probe
+6,"Step 2 - Language, Country & Authentication",List operating regions of a country,GET,/master/countries/{id}/regions,Public,Yes,PASS - success response,200,real workflow run
+7,"Step 2 - Language, Country & Authentication",Register transporter (Create Account) (PDF),POST,/auth/register,Public,Yes,PASS - success response,201,real workflow run
+8,"Step 2 - Language, Country & Authentication",Login (email or phone + password) (PDF),POST,/auth/login,Public,Yes,REGISTERED - validated (HTTP 422),422,
+9,"Step 2 - Language, Country & Authentication",Social login – Google,POST,/auth/social/google,Public,Yes,NOT CALLED (destructive/session-ending),not called,
+10,"Step 2 - Language, Country & Authentication",Social login – Apple,POST,/auth/social/apple,Public,Yes,PASS - success response,200,real workflow run
+11,"Step 2 - Language, Country & Authentication",Refresh token (PDF),POST,/auth/refresh,Public,Yes,REGISTERED - validated (HTTP 422),422,
+12,"Step 2 - Language, Country & Authentication",Logout (PDF),POST,/auth/logout,Bearer token,Yes,NOT CALLED (destructive/session-ending),not called,
+13,"Step 2 - Language, Country & Authentication","Get terms, privacy & code of conduct",GET,/legal/{type},Public,Yes,REGISTERED - validated (HTTP 404),404,
+14,"Step 2 - Language, Country & Authentication",Accept terms & code of conduct,POST,/auth/accept-terms,Bearer token,Yes,PASS - success response,201,real workflow run
+15,"Step 3 - Account Security (OTP, Email, Password)",Send mobile OTP,POST,/auth/otp/send,Public,Yes,REGISTERED - validated (HTTP 422),422,
+16,"Step 3 - Account Security (OTP, Email, Password)",Verify mobile OTP (PDF),POST,/auth/otp/verify,Public,Yes,REGISTERED - validated (HTTP 422),422,
+17,"Step 3 - Account Security (OTP, Email, Password)",Resend mobile OTP,POST,/auth/otp/resend,Public,Yes,REGISTERED - validated (HTTP 422),422,
+18,"Step 3 - Account Security (OTP, Email, Password)",Change mobile number,PUT,/auth/mobile,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+19,"Step 3 - Account Security (OTP, Email, Password)",Send email verification link,POST,/auth/email/send-verification,Bearer token,Yes,PASS - success response,200,endpoint probe
+20,"Step 3 - Account Security (OTP, Email, Password)",Verify email (link token),POST,/auth/email/verify,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+21,"Step 3 - Account Security (OTP, Email, Password)",Resend verification email,POST,/auth/email/resend,Bearer token,Yes,PASS - success response,200,endpoint probe
+22,"Step 3 - Account Security (OTP, Email, Password)",Forgot password (email/mobile),POST,/auth/forgot-password,Public,Yes,REGISTERED - validated (HTTP 422),422,
+23,"Step 3 - Account Security (OTP, Email, Password)",Reset password,POST,/auth/reset-password,Public,Yes,REGISTERED - validated (HTTP 422),422,
+24,"Step 3 - Account Security (OTP, Email, Password)",Change password,PUT,/auth/password,Bearer token,Yes,PASS - success response,200,real workflow run
+25,Step 4 - Transporter Company Profile (Registration),List transporter types,GET,/master/partner-types,Public,Yes,PASS - success response,200,real workflow run
+26,Step 4 - Transporter Company Profile (Registration),Select transporter type,PUT,/partner/onboarding/type,Bearer token,Yes,PASS - success response,200,real workflow run
+27,Step 4 - Transporter Company Profile (Registration),Save company information,PUT,/partner/onboarding/company,Bearer token,Yes,PASS - success response,200,real workflow run
+28,Step 4 - Transporter Company Profile (Registration),List business types,GET,/master/business-types,Public,Yes,PASS - success response,200,endpoint probe
+29,Step 4 - Transporter Company Profile (Registration),Save business address & contact,PUT,/partner/onboarding/address,Bearer token,Yes,PASS - success response,200,real workflow run
+30,Step 4 - Transporter Company Profile (Registration),List cities by country,GET,/master/countries/{id}/cities,Public,Yes,PASS - success response,200,real workflow run
+31,Step 4 - Transporter Company Profile (Registration),List transport service types,GET,/master/service-types,Public,Yes,PASS - success response,200,endpoint probe
+32,Step 4 - Transporter Company Profile (Registration),Save services & operating coverage,PUT,/partner/onboarding/services,Bearer token,Yes,PASS - success response,200,real workflow run
+33,Step 4 - Transporter Company Profile (Registration),Get onboarding progress (save & resume),GET,/partner/onboarding/progress,Bearer token,Yes,PASS - success response,200,real workflow run
+34,Step 4 - Transporter Company Profile (Registration),Submit registration for review,POST,/partner/onboarding/submit,Bearer token,Yes,PASS - success response,201,real workflow run
+35,Step 4 - Transporter Company Profile (Registration),Get partner profile (PDF),GET,/partner/profile,Bearer token,Yes,PASS - success response,200,real workflow run
+36,Step 4 - Transporter Company Profile (Registration),Update partner profile (PDF),PUT,/partner/profile,Bearer token,Yes,PASS - success response,200,endpoint probe
+37,Step 4 - Transporter Company Profile (Registration),List branches (PDF),GET,/partner/branches,Bearer token,Yes,PASS - success response,200,real workflow run
+38,Step 4 - Transporter Company Profile (Registration),Add branch (PDF),POST,/partner/branches,Bearer token,Yes,PASS - success response,201,real workflow run
+39,Step 4 - Transporter Company Profile (Registration),Update branch,PUT,/partner/branches/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+40,Step 4 - Transporter Company Profile (Registration),Delete branch,DELETE,/partner/branches/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+41,Step 4 - Transporter Company Profile (Registration),"Save routes, corridors & preferred zones",PUT,/partner/coverage/routes,Bearer token,Yes,PASS - success response,200,real workflow run
+42,Step 4 - Transporter Company Profile (Registration),"Get routes, corridors & preferred zones",GET,/partner/coverage/routes,Bearer token,Yes,PASS - success response,200,endpoint probe
+43,Step 5 - Business Registration & KYC,Get compliance checklist with expiry dates (PDF),GET,/partner/compliance,Bearer token,Yes,PASS - success response,200,real workflow run
+44,Step 5 - Business Registration & KYC,List required document types,GET,/master/document-types,Public,Yes,PASS - success response,200,endpoint probe
+45,Step 5 - Business Registration & KYC,Get signed media upload URL,POST,/media/uploads,Bearer token,Yes,PASS - success response,201,real workflow run
+46,Step 5 - Business Registration & KYC,Confirm media upload,POST,/media/uploads/{id}/complete,Bearer token,Yes,PASS - success response,200,real workflow run
+47,Step 5 - Business Registration & KYC,Upload partner document (PDF),POST,/partner/documents,Bearer token,Yes,PASS - success response,201,real workflow run
+48,Step 5 - Business Registration & KYC,List partner documents,GET,/partner/documents,Bearer token,Yes,PASS - success response,200,endpoint probe
+49,Step 5 - Business Registration & KYC,Get / download partner document,GET,/partner/documents/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+50,Step 5 - Business Registration & KYC,Replace / resubmit partner document (PDF),PUT,/partner/documents/{id},Bearer token,Yes,REGISTERED - validated (HTTP 404),404,
+51,Step 5 - Business Registration & KYC,Delete draft document,DELETE,/partner/documents/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+52,Step 5 - Business Registration & KYC,Save authorised representative KYC,PUT,/partner/kyc/representative,Bearer token,Yes,PASS - success response,200,real workflow run
+53,Step 5 - Business Registration & KYC,Submit KYC for verification,POST,/partner/kyc/submit,Bearer token,Yes,PASS - success response,201,real workflow run
+54,Step 5 - Business Registration & KYC,Get verification / review status (PDF),GET,/partner/review-status,Bearer token,Yes,PASS - success response,200,endpoint probe
+55,Step 5 - Business Registration & KYC,Get review notes & rejected documents,GET,/partner/review-notes,Bearer token,Yes,PASS - success response,200,endpoint probe
+56,Step 5 - Business Registration & KYC,Resubmit documents,POST,/partner/kyc/resubmit,Bearer token,Yes,REGISTERED - validated (HTTP 409),409,
+57,Step 6 - Bank Account & Payment Setup,List supported banks,GET,/master/banks,Public,Yes,PASS - success response,200,real workflow run
+58,Step 6 - Bank Account & Payment Setup,List mobile money providers,GET,/master/mobile-money-providers,Public,Yes,PASS - success response,200,endpoint probe
+59,Step 6 - Bank Account & Payment Setup,List currencies,GET,/master/currencies,Public,Yes,PASS - success response,200,endpoint probe
+60,Step 6 - Bank Account & Payment Setup,Add bank account,POST,/partner/payout-accounts/bank,Bearer token,Yes,PASS - success response,201,real workflow run
+61,Step 6 - Bank Account & Payment Setup,Add mobile money account,POST,/partner/payout-accounts/mobile-money,Bearer token,Yes,PASS - success response,201,real workflow run
+62,Step 6 - Bank Account & Payment Setup,List payout accounts (masked),GET,/partner/payout-accounts,Bearer token,Yes,PASS - success response,200,real workflow run
+63,Step 6 - Bank Account & Payment Setup,Update payout account,PUT,/partner/payout-accounts/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+64,Step 6 - Bank Account & Payment Setup,Delete payout account,DELETE,/partner/payout-accounts/{id},Bearer token,Yes,REGISTERED - validated (HTTP 404),404,
+65,Step 6 - Bank Account & Payment Setup,Get payout account verification status,GET,/partner/payout-accounts/{id}/verification,Bearer token,Yes,PASS - success response,200,real workflow run
+66,Step 6 - Bank Account & Payment Setup,Get payment & settlement preferences,GET,/partner/payment-preferences,Bearer token,Yes,PASS - success response,200,endpoint probe
+67,Step 6 - Bank Account & Payment Setup,Save payment & settlement preferences,PUT,/partner/payment-preferences,Bearer token,Yes,PASS - success response,200,real workflow run
+68,Step 7 - Transporter Dashboard,"Dashboard summary (profile, KPIs, rating, quick stats)",GET,/partner/dashboard,Bearer token,Yes,PASS - success response,200,real workflow run
+69,Step 7 - Transporter Dashboard,Dashboard – readiness & compliance,GET,/partner/dashboard/readiness,Bearer token,Yes,PASS - success response,200,real workflow run
+70,Step 7 - Transporter Dashboard,Dashboard – new load opportunities / banners,GET,/partner/dashboard/opportunities,Bearer token,Yes,PASS - success response,200,real workflow run
+71,Step 7 - Transporter Dashboard,Dashboard – active jobs & upcoming milestones,GET,/partner/dashboard/active-jobs,Bearer token,Yes,PASS - success response,200,real workflow run
+72,Step 7 - Transporter Dashboard,Dashboard – fleet availability snapshot,GET,/partner/dashboard/fleet,Bearer token,Yes,PASS - success response,200,real workflow run
+73,Step 7 - Transporter Dashboard,Dashboard – driver readiness & expiring docs,GET,/partner/dashboard/drivers,Bearer token,Yes,PASS - success response,200,real workflow run
+74,Step 7 - Transporter Dashboard,Earnings & performance summary,GET,/partner/earnings/summary,Bearer token,Yes,PASS - success response,200,real workflow run
+75,Step 7 - Transporter Dashboard,Earnings trend (last N months),GET,/partner/earnings/trend,Bearer token,Yes,PASS - success response,200,real workflow run
+76,Step 7 - Transporter Dashboard,Performance scorecard (PDF),GET,/partner/performance,Bearer token,Yes,PASS - success response,200,real workflow run
+77,Step 7 - Transporter Dashboard,My Jobs list (Active / Pending / Completed tabs),GET,/partner/jobs,Bearer token,Yes,PASS - success response,200,real workflow run
+78,Step 7 - Transporter Dashboard,Alerts centre (action required filter),GET,/partner/alerts,Bearer token,Yes,PASS - success response,200,real workflow run
+79,Step 7 - Transporter Dashboard,Notifications list (PDF),GET,/partner/notifications,Bearer token,Yes,PASS - success response,200,real workflow run
+80,Step 7 - Transporter Dashboard,Mark notification read,PUT,/partner/notifications/{id}/read,Bearer token,Yes,PASS - success response,200,real workflow run
+81,Step 7 - Transporter Dashboard,Mark all notifications read,PUT,/partner/notifications/read-all,Bearer token,Yes,PASS - success response,200,real workflow run
+82,Step 7 - Transporter Dashboard,Register push device token,POST,/partner/devices,Bearer token,Yes,PASS - success response,201,real workflow run
+83,Step 7 - Transporter Dashboard,Unregister push device token,DELETE,/partner/devices/{id},Bearer token,Yes,NOT CALLED (destructive/session-ending),not called,
+84,Step 8 - Fleet & Vehicle Management,Fleet overview counts,GET,/partner/fleet/summary,Bearer token,Yes,PASS - success response,200,real workflow run
+85,Step 8 - Fleet & Vehicle Management,List vehicles with search & filters (PDF),GET,/partner/vehicles,Bearer token,Yes,PASS - success response,200,real workflow run
+86,Step 8 - Fleet & Vehicle Management,Add vehicle (PDF),POST,/partner/vehicles,Bearer token,Yes,PASS - success response,201,real workflow run
+87,Step 8 - Fleet & Vehicle Management,Get vehicle detail & compliance (PDF),GET,/partner/vehicles/{id},Bearer token,Yes,PASS - success response,200,endpoint probe
+88,Step 8 - Fleet & Vehicle Management,Update vehicle (PDF),PUT,/partner/vehicles/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+89,Step 8 - Fleet & Vehicle Management,Deactivate vehicle,DELETE,/partner/vehicles/{id},Bearer token,Yes,PASS - success response,200,endpoint probe
+90,Step 8 - Fleet & Vehicle Management,List vehicle types / body types / fuel types,GET,/master/vehicle-types,Public,Yes,PASS - success response,200,real workflow run
+91,Step 8 - Fleet & Vehicle Management,Upload vehicle photos,POST,/partner/vehicles/{id}/photos,Bearer token,Yes,PASS - success response,201,real workflow run
+92,Step 8 - Fleet & Vehicle Management,"Upload vehicle document (registration, insurance, roadworthiness, road tax)",POST,/partner/vehicles/{id}/documents,Bearer token,Yes,PASS - success response,201,real workflow run
+93,Step 8 - Fleet & Vehicle Management,List vehicle documents,GET,/partner/vehicles/{id}/documents,Bearer token,Yes,PASS - success response,200,real workflow run
+94,Step 8 - Fleet & Vehicle Management,Delete vehicle document,DELETE,/partner/vehicles/{id}/documents/{docId},Bearer token,Yes,PASS - success response,200,real workflow run
+95,Step 8 - Fleet & Vehicle Management,Update vehicle status (Active / In Service / Inactive),PUT,/partner/vehicles/{id}/status,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+96,Step 8 - Fleet & Vehicle Management,Set vehicle availability (PDF),POST,/partner/vehicles/{id}/availability,Bearer token,Yes,PASS - success response,201,real workflow run
+97,Step 8 - Fleet & Vehicle Management,Get vehicle availability calendar,GET,/partner/vehicles/{id}/availability,Bearer token,Yes,PASS - success response,200,endpoint probe
+98,Step 8 - Fleet & Vehicle Management,List maintenance records,GET,/partner/vehicles/{id}/maintenance,Bearer token,Yes,PASS - success response,200,endpoint probe
+99,Step 8 - Fleet & Vehicle Management,Add maintenance / service record,POST,/partner/vehicles/{id}/maintenance,Bearer token,Yes,PASS - success response,201,real workflow run
+100,Step 8 - Fleet & Vehicle Management,Vehicle assignment & job history,GET,/partner/vehicles/{id}/history,Bearer token,Yes,PASS - success response,200,endpoint probe
+101,Step 8 - Fleet & Vehicle Management,List trailers / equipment,GET,/partner/trailers,Bearer token,Yes,PASS - success response,200,endpoint probe
+102,Step 8 - Fleet & Vehicle Management,Add trailer / equipment,POST,/partner/trailers,Bearer token,Yes,PASS - success response,201,real workflow run
+103,Step 8 - Fleet & Vehicle Management,Update trailer / equipment,PUT,/partner/trailers/{id},Bearer token,Yes,REGISTERED - validated (HTTP 404),404,
+104,Step 9 - Driver Management,Driver summary counts,GET,/partner/drivers/summary,Bearer token,Yes,PASS - success response,200,real workflow run
+105,Step 9 - Driver Management,List drivers with search & filters (PDF),GET,/partner/drivers,Bearer token,Yes,PASS - success response,200,endpoint probe
+106,Step 9 - Driver Management,Add driver (PDF),POST,/partner/drivers,Bearer token,Yes,PASS - success response,201,real workflow run
+107,Step 9 - Driver Management,Get driver detail,GET,/partner/drivers/{id},Bearer token,Yes,PASS - success response,200,endpoint probe
+108,Step 9 - Driver Management,Update driver (PDF),PUT,/partner/drivers/{id},Bearer token,Yes,PASS - success response,200,endpoint probe
+109,Step 9 - Driver Management,Deactivate driver,DELETE,/partner/drivers/{id},Bearer token,Yes,PASS - success response,200,endpoint probe
+110,Step 9 - Driver Management,"Upload driver document – licence, ID/passport, medical, photo (PDF)",POST,/partner/drivers/{id}/documents,Bearer token,Yes,PASS - success response,201,real workflow run
+111,Step 9 - Driver Management,List driver documents,GET,/partner/drivers/{id}/documents,Bearer token,Yes,PASS - success response,200,endpoint probe
+112,Step 9 - Driver Management,Delete driver document,DELETE,/partner/drivers/{id}/documents/{docId},Bearer token,Yes,REGISTERED - validated (HTTP 404),404,
+113,Step 9 - Driver Management,Assign vehicle to driver,PUT,/partner/drivers/{id}/vehicle,Bearer token,Yes,PASS - success response,200,real workflow run
+114,Step 9 - Driver Management,Update driver status (Available / On Trip / Off Duty),PUT,/partner/drivers/{id}/status,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+115,Step 9 - Driver Management,Set driver availability & schedule,PUT,/partner/drivers/{id}/availability,Bearer token,Yes,PASS - success response,200,real workflow run
+116,Step 9 - Driver Management,Get driver availability / leave calendar,GET,/partner/drivers/{id}/availability,Bearer token,Yes,PASS - success response,200,endpoint probe
+117,Step 9 - Driver Management,Driver performance & incident history,GET,/partner/drivers/{id}/performance,Bearer token,Yes,PASS - success response,200,real workflow run
+118,Step 9 - Driver Management,Driver job history,GET,/partner/drivers/{id}/jobs,Bearer token,Yes,PASS - success response,200,endpoint probe
+119,Step 9 - Driver Management,Invite / activate driver access,POST,/partner/drivers/{id}/invite,Bearer token,Yes,PASS - success response,201,real workflow run
+120,Step 9 - Driver Management,Revoke driver access,DELETE,/partner/drivers/{id}/access,Bearer token,Yes,REGISTERED - validated (HTTP 409),409,
+121,Step 10 - Load Marketplace,Marketplace summary (available / applied / in progress / completed),GET,/partner/opportunities/summary,Bearer token,Yes,PASS - success response,200,real workflow run
+122,Step 10 - Load Marketplace,"List loads (search, filter, sort; map/list) (PDF)",GET,/partner/opportunities,Bearer token,Yes,PASS - success response,200,real workflow run
+123,Step 10 - Load Marketplace,Domestic loads,GET,/partner/opportunities?scope=domestic,Bearer token,Yes,PASS - success response,200,real workflow run
+124,Step 10 - Load Marketplace,International loads,GET,/partner/opportunities?scope=international,Bearer token,Yes,PASS - success response,200,real workflow run
+125,Step 10 - Load Marketplace,Recommended loads (match %),GET,/partner/opportunities/recommended,Bearer token,Yes,PASS - success response,200,real workflow run
+126,Step 10 - Load Marketplace,Load map markers,GET,/partner/opportunities/map,Bearer token,Yes,PASS - success response,200,real workflow run
+127,Step 10 - Load Marketplace,Save search,POST,/partner/saved-searches,Bearer token,Yes,PASS - success response,201,real workflow run
+128,Step 10 - Load Marketplace,List saved searches,GET,/partner/saved-searches,Bearer token,Yes,PASS - success response,200,endpoint probe
+129,Step 10 - Load Marketplace,Delete saved search,DELETE,/partner/saved-searches/{id},Bearer token,Yes,REGISTERED - validated (HTTP 404),404,
+130,Step 10 - Load Marketplace,Get load preferences,GET,/partner/load-preferences,Bearer token,Yes,PASS - success response,200,endpoint probe
+131,Step 10 - Load Marketplace,Save load preferences,PUT,/partner/load-preferences,Bearer token,Yes,PASS - success response,200,real workflow run
+132,Step 10 - Load Marketplace,List cargo types / load types,GET,/master/cargo-types,Public,Yes,PASS - success response,200,real workflow run
+133,Step 11 - Load Details & Bidding,Load / opportunity detail (PDF),GET,/partner/opportunities/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+134,Step 11 - Load Details & Bidding,Cargo & vehicle requirements,GET,/partner/opportunities/{id}/requirements,Bearer token,Yes,PASS - success response,200,endpoint probe
+135,Step 11 - Load Details & Bidding,"Route, checkpoints & border crossings",GET,/partner/opportunities/{id}/route,Bearer token,Yes,PASS - success response,200,endpoint probe
+136,Step 11 - Load Details & Bidding,Job documents & instructions preview,GET,/partner/opportunities/{id}/documents,Bearer token,Yes,PASS - success response,200,endpoint probe
+137,Step 11 - Load Details & Bidding,Save load to watchlist (PDF),POST,/partner/opportunities/{id}/watch,Bearer token,Yes,PASS - success response,201,real workflow run
+138,Step 11 - Load Details & Bidding,Remove load from watchlist,DELETE,/partner/opportunities/{id}/watch,Bearer token,Yes,PASS - success response,200,real workflow run
+139,Step 11 - Load Details & Bidding,List watchlist / saved loads,GET,/partner/watchlist,Bearer token,Yes,PASS - success response,200,real workflow run
+140,Step 11 - Load Details & Bidding,Eligible vehicles for a load,GET,/partner/opportunities/{id}/eligible-vehicles,Bearer token,Yes,PASS - success response,200,real workflow run
+141,Step 11 - Load Details & Bidding,Submit quotation / bid (PDF),POST,/partner/opportunities/{id}/quotes,Bearer token,Yes,PASS - success response,201,real workflow run
+142,Step 11 - Load Details & Bidding,Accept fixed-rate load,POST,/partner/opportunities/{id}/accept,Bearer token,Yes,REGISTERED - validated (HTTP 409),409,
+143,Step 11 - Load Details & Bidding,No-bid / decline with reason,POST,/partner/opportunities/{id}/decline,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+144,Step 11 - Load Details & Bidding,Request clarification,POST,/partner/opportunities/{id}/clarifications,Bearer token,Yes,PASS - success response,201,real workflow run
+145,Step 11 - Load Details & Bidding,List my quotes / bids (PDF),GET,/partner/quotes,Bearer token,Yes,PASS - success response,200,endpoint probe
+146,Step 11 - Load Details & Bidding,Get bid status & detail,GET,/partner/quotes/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+147,Step 11 - Load Details & Bidding,Update / revise bid (PDF),PUT,/partner/quotes/{id}/revision,Bearer token,Yes,PASS - success response,200,real workflow run
+148,Step 11 - Load Details & Bidding,Withdraw bid (PDF),POST,/partner/quotes/{id}/withdraw,Bearer token,Yes,REGISTERED - validated (HTTP 409),409,
+149,Step 11 - Load Details & Bidding,List negotiation messages,GET,/partner/quotes/{id}/messages,Bearer token,Yes,PASS - success response,200,endpoint probe
+150,Step 11 - Load Details & Bidding,Send negotiation message,POST,/partner/quotes/{id}/messages,Bearer token,Yes,PASS - success response,201,real workflow run
+151,Step 11 - Load Details & Bidding,Accept counter-offer,POST,/partner/quotes/{id}/accept-offer,Bearer token,Yes,PASS - success response,200,real workflow run
+152,Step 11 - Load Details & Bidding,Bid result (awarded / unsuccessful / expired),GET,/partner/quotes/{id}/result,Bearer token,Yes,PASS - success response,200,real workflow run
+153,Step 12 - Awarded Jobs & Dispatch,List awarded jobs (PDF),GET,/partner/awards,Bearer token,Yes,PASS - success response,200,real workflow run
+154,Step 12 - Awarded Jobs & Dispatch,Awarded job detail & contract terms (PDF),GET,/partner/jobs/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+155,Step 12 - Awarded Jobs & Dispatch,Accept awarded job (PDF),POST,/partner/jobs/{id}/accept,Bearer token,Yes,PASS - success response,200,real workflow run
+156,Step 12 - Awarded Jobs & Dispatch,Decline awarded job,POST,/partner/jobs/{id}/reject,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+157,Step 12 - Awarded Jobs & Dispatch,Available vehicles & drivers for job,GET,/partner/jobs/{id}/available-resources,Bearer token,Yes,PASS - success response,200,real workflow run
+158,Step 12 - Awarded Jobs & Dispatch,"Assign vehicle, trailer & driver (PDF)",POST,/partner/jobs/{id}/resources,Bearer token,Yes,PASS - success response,201,real workflow run
+159,Step 12 - Awarded Jobs & Dispatch,Change nominated resources (PDF),PUT,/partner/jobs/{id}/resources,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+160,Step 12 - Awarded Jobs & Dispatch,Dispatch readiness validation (PDF),GET,/partner/jobs/{id}/readiness,Bearer token,Yes,PASS - success response,200,real workflow run
+161,Step 12 - Awarded Jobs & Dispatch,Get pre-trip inspection checklist,GET,/partner/jobs/{id}/pre-trip-checklist,Bearer token,Yes,PASS - success response,200,endpoint probe
+162,Step 12 - Awarded Jobs & Dispatch,Submit pre-trip inspection,POST,/partner/jobs/{id}/pre-trip-checklist,Bearer token,Yes,PASS - success response,201,real workflow run
+163,Step 12 - Awarded Jobs & Dispatch,Acknowledge safety & handling instructions,POST,/partner/jobs/{id}/acknowledge-instructions,Bearer token,Yes,PASS - success response,201,real workflow run
+164,Step 12 - Awarded Jobs & Dispatch,"Dispatch instructions (info, documents, instructions)",GET,/partner/jobs/{id}/dispatch,Bearer token,Yes,PASS - success response,200,endpoint probe
+165,Step 12 - Awarded Jobs & Dispatch,Job documents list,GET,/partner/jobs/{id}/documents,Bearer token,Yes,PASS - success response,200,endpoint probe
+166,Step 13 - Trip & Shipment Monitoring,Active trips summary & list,GET,/partner/trips,Bearer token,Yes,PASS - success response,200,real workflow run
+167,Step 13 - Trip & Shipment Monitoring,Trip detail (overview / route / cargo / documents),GET,/partner/trips/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+168,Step 13 - Trip & Shipment Monitoring,Start trip & location-sharing consent,POST,/partner/jobs/{id}/start-trip,Bearer token,Yes,PASS - success response,201,real workflow run
+169,Step 13 - Trip & Shipment Monitoring,Live driver & vehicle location,GET,/partner/trips/{id}/live-location,Bearer token,Yes,PASS - success response,200,real workflow run
+170,Step 13 - Trip & Shipment Monitoring,Post location ping (PDF),POST,/partner/jobs/{id}/locations,Bearer token,Yes,PASS - success response,201,real workflow run
+171,Step 13 - Trip & Shipment Monitoring,Batch sync location pings (offline),POST,/partner/jobs/{id}/locations/batch,Bearer token,Yes,PASS - success response,200,real workflow run
+172,Step 13 - Trip & Shipment Monitoring,Checkpoints & transit updates,GET,/partner/jobs/{id}/checkpoints,Bearer token,Yes,PASS - success response,200,endpoint probe
+173,Step 13 - Trip & Shipment Monitoring,Record checkpoint / border event (PDF),POST,/partner/jobs/{id}/checkpoints,Bearer token,Yes,PASS - success response,201,real workflow run
+174,Step 13 - Trip & Shipment Monitoring,Post job event / milestone (PDF),POST,/partner/jobs/{id}/events,Bearer token,Yes,PASS - success response,201,real workflow run
+175,Step 13 - Trip & Shipment Monitoring,Job timeline (PDF),GET,/partner/jobs/{id}/timeline,Bearer token,Yes,PASS - success response,200,real workflow run
+176,Step 13 - Trip & Shipment Monitoring,ETA & trip progress,GET,/partner/trips/{id}/eta,Bearer token,Yes,PASS - success response,200,real workflow run
+177,Step 13 - Trip & Shipment Monitoring,Report delay / waiting time / deviation,POST,/partner/jobs/{id}/delays,Bearer token,Yes,PASS - success response,201,real workflow run
+178,Step 13 - Trip & Shipment Monitoring,List delay reasons,GET,/master/delay-reasons,Public,Yes,PASS - success response,200,real workflow run
+179,Step 13 - Trip & Shipment Monitoring,Share live location link,POST,/partner/trips/{id}/share-location,Bearer token,Yes,PASS - success response,201,real workflow run
+180,Step 13 - Trip & Shipment Monitoring,Contact driver (call / message info),GET,/partner/trips/{id}/driver-contact,Bearer token,Yes,PASS - success response,200,real workflow run
+181,Step 13 - Trip & Shipment Monitoring,Operations requests for extra updates/documents,GET,/partner/jobs/{id}/requests,Bearer token,Yes,PASS - success response,200,endpoint probe
+182,"Step 14 - Delivery, POD & Incident Management",Pickup confirmation detail,GET,/partner/jobs/{id}/pickup,Bearer token,Yes,PASS - success response,200,endpoint probe
+183,"Step 14 - Delivery, POD & Incident Management",Confirm arrival at pickup (geofence),POST,/partner/jobs/{id}/arrive-pickup,Bearer token,Yes,PASS - success response,201,real workflow run
+184,"Step 14 - Delivery, POD & Incident Management",Confirm pickup / loading (PDF),POST,/partner/jobs/{id}/pickup,Bearer token,Yes,PASS - success response,201,real workflow run
+185,"Step 14 - Delivery, POD & Incident Management",Update pickup time,PUT,/partner/jobs/{id}/pickup-time,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+186,"Step 14 - Delivery, POD & Incident Management",Upload loading evidence & cargo photos,POST,/partner/jobs/{id}/loading-evidence,Bearer token,Yes,PASS - success response,201,real workflow run
+187,"Step 14 - Delivery, POD & Incident Management","Capture quantity, seal & package count",POST,/partner/jobs/{id}/loading-details,Bearer token,Yes,PASS - success response,201,real workflow run
+188,"Step 14 - Delivery, POD & Incident Management",Confirm loading & depart,POST,/partner/jobs/{id}/depart,Bearer token,Yes,PASS - success response,201,real workflow run
+189,"Step 14 - Delivery, POD & Incident Management",Delivery details,GET,/partner/jobs/{id}/delivery,Bearer token,Yes,PASS - success response,200,endpoint probe
+190,"Step 14 - Delivery, POD & Incident Management",Confirm arrival at delivery,POST,/partner/jobs/{id}/arrive-delivery,Bearer token,Yes,PASS - success response,201,real workflow run
+191,"Step 14 - Delivery, POD & Incident Management","Upload delivery evidence – photos, stamps (PDF)",POST,/partner/jobs/{id}/delivery-evidence,Bearer token,Yes,PASS - success response,201,real workflow run
+192,"Step 14 - Delivery, POD & Incident Management","Submit POD (signature, receiver, condition) (PDF)",POST,/partner/jobs/{id}/pod,Bearer token,Yes,PASS - success response,201,real workflow run
+193,"Step 14 - Delivery, POD & Incident Management",Get POD (PDF),GET,/partner/jobs/{id}/pod,Bearer token,Yes,PASS - success response,200,real workflow run
+194,"Step 14 - Delivery, POD & Incident Management",Partial / refused delivery,POST,/partner/jobs/{id}/delivery-exception,Bearer token,Yes,PASS - success response,201,real workflow run
+195,"Step 14 - Delivery, POD & Incident Management",Confirm delivery,POST,/partner/jobs/{id}/deliver,Bearer token,Yes,PASS - success response,200,real workflow run
+196,"Step 14 - Delivery, POD & Incident Management",Completed job summary & acknowledgement,GET,/partner/jobs/{id}/completion,Bearer token,Yes,PASS - success response,200,real workflow run
+197,"Step 14 - Delivery, POD & Incident Management",Download job report,GET,/partner/jobs/{id}/report,Bearer token,Yes,PASS - success response,200,real workflow run
+198,"Step 14 - Delivery, POD & Incident Management",Report incident / damage / delay (PDF),POST,/partner/jobs/{id}/exceptions,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+199,"Step 14 - Delivery, POD & Incident Management",List incident categories,GET,/master/incident-categories,Public,Yes,PASS - success response,200,endpoint probe
+200,"Step 14 - Delivery, POD & Incident Management",Upload incident evidence,POST,/partner/exceptions/{id}/evidence,Bearer token,Yes,PASS - success response,200,real workflow run
+201,"Step 14 - Delivery, POD & Incident Management",Breakdown & recovery request,POST,/partner/jobs/{id}/breakdown,Bearer token,Yes,PASS - success response,201,real workflow run
+202,"Step 14 - Delivery, POD & Incident Management",List incidents,GET,/partner/exceptions,Bearer token,Yes,PASS - success response,200,endpoint probe
+203,"Step 14 - Delivery, POD & Incident Management",Incident status & resolution history,GET,/partner/exceptions/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+204,"Step 14 - Delivery, POD & Incident Management",Emergency contacts & escalation,GET,/partner/emergency-contacts,Bearer token,Yes,PASS - success response,200,real workflow run
+205,Step 15 - Earnings & Settlements,Earnings dashboard (PDF),GET,/partner/earnings,Bearer token,Yes,PASS - success response,200,endpoint probe
+206,Step 15 - Earnings & Settlements,Job-wise earning list,GET,/partner/earnings/jobs,Bearer token,Yes,PASS - success response,200,real workflow run
+207,Step 15 - Earnings & Settlements,Job earning & rate breakdown,GET,/partner/earnings/jobs/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+208,Step 15 - Earnings & Settlements,Commission & deductions breakdown,GET,/partner/earnings/jobs/{id}/deductions,Bearer token,Yes,PASS - success response,200,real workflow run
+209,Step 15 - Earnings & Settlements,Commission policy,GET,/partner/commission-policy,Bearer token,Yes,PASS - success response,200,real workflow run
+210,Step 15 - Earnings & Settlements,Download earnings report,GET,/partner/earnings/report,Bearer token,Yes,PASS - success response,200,real workflow run
+211,Step 15 - Earnings & Settlements,Settlement balance (available for settlement),GET,/partner/settlements/balance,Bearer token,Yes,PASS - success response,200,real workflow run
+212,Step 15 - Earnings & Settlements,Request settlement,POST,/partner/settlements/requests,Bearer token,Yes,PASS - success response,201,real workflow run
+213,Step 15 - Earnings & Settlements,List settlements (PDF),GET,/partner/settlements,Bearer token,Yes,PASS - success response,200,endpoint probe
+214,Step 15 - Earnings & Settlements,Settlement statement & reconciliation,GET,/partner/settlements/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+215,Step 15 - Earnings & Settlements,Dispute settlement item (PDF),POST,/partner/settlements/{id}/disputes,Bearer token,Yes,PASS - success response,201,real workflow run
+216,Step 15 - Earnings & Settlements,Transaction & payout history,GET,/partner/transactions,Bearer token,Yes,PASS - success response,200,real workflow run
+217,Step 15 - Earnings & Settlements,Remittance advice,GET,/partner/settlements/{id}/remittance,Bearer token,Yes,PASS - success response,200,real workflow run
+218,Step 15 - Earnings & Settlements,Download transaction history,GET,/partner/transactions/export,Bearer token,Yes,PASS - success response,200,real workflow run
+219,Step 15 - Earnings & Settlements,Create / submit invoice (PDF),POST,/partner/invoices,Bearer token,Yes,PASS - success response,201,real workflow run
+220,Step 15 - Earnings & Settlements,List invoices (PDF),GET,/partner/invoices,Bearer token,Yes,PASS - success response,200,real workflow run
+221,Step 15 - Earnings & Settlements,Invoice detail & status,GET,/partner/invoices/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+222,"Step 16 - Reports, Support & Account Settings",Fleet & operational report summary,GET,/partner/reports/summary,Bearer token,Yes,PASS - success response,200,real workflow run
+223,"Step 16 - Reports, Support & Account Settings",Trip report,GET,/partner/reports/trips,Bearer token,Yes,PASS - success response,200,real workflow run
+224,"Step 16 - Reports, Support & Account Settings",Vehicle utilisation report,GET,/partner/reports/vehicle-utilisation,Bearer token,Yes,PASS - success response,200,real workflow run
+225,"Step 16 - Reports, Support & Account Settings",Driver performance report,GET,/partner/reports/driver-performance,Bearer token,Yes,PASS - success response,200,real workflow run
+226,"Step 16 - Reports, Support & Account Settings",Earnings report,GET,/partner/reports/earnings,Bearer token,Yes,PASS - success response,200,real workflow run
+227,"Step 16 - Reports, Support & Account Settings",Download report (PDF / Excel),GET,/partner/reports/download,Bearer token,Yes,PASS - success response,200,real workflow run
+228,"Step 16 - Reports, Support & Account Settings",Performance overview & job history,GET,/partner/performance/jobs,Bearer token,Yes,PASS - success response,200,real workflow run
+229,"Step 16 - Reports, Support & Account Settings",List support tickets,GET,/partner/support-tickets,Bearer token,Yes,PASS - success response,200,endpoint probe
+230,"Step 16 - Reports, Support & Account Settings",Create support ticket (PDF),POST,/partner/support-tickets,Bearer token,Yes,PASS - success response,201,real workflow run
+231,"Step 16 - Reports, Support & Account Settings",Ticket detail & conversation,GET,/partner/support-tickets/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+232,"Step 16 - Reports, Support & Account Settings",Reply to ticket,POST,/partner/support-tickets/{id}/replies,Bearer token,Yes,PASS - success response,201,real workflow run
+233,"Step 16 - Reports, Support & Account Settings",Ticket categories,GET,/master/ticket-categories,Public,Yes,PASS - success response,200,endpoint probe
+234,"Step 16 - Reports, Support & Account Settings",Support contact info (call / live chat),GET,/partner/support/contact,Bearer token,Yes,PASS - success response,200,real workflow run
+235,"Step 16 - Reports, Support & Account Settings",List conversations (PDF),GET,/partner/conversations,Bearer token,Yes,PASS - success response,200,real workflow run
+236,"Step 16 - Reports, Support & Account Settings",List messages in a conversation,GET,/partner/conversations/{id}/messages,Bearer token,Yes,REGISTERED - validated (HTTP 404),404,
+237,"Step 16 - Reports, Support & Account Settings",Send message / attachment (PDF),POST,/partner/conversations/{id}/messages,Bearer token,Yes,PASS - success response,201,real workflow run
+238,"Step 16 - Reports, Support & Account Settings",Announcements & policy updates,GET,/partner/announcements,Bearer token,Yes,PASS - success response,200,real workflow run
+239,"Step 16 - Reports, Support & Account Settings",Knowledge base & FAQs,GET,/partner/knowledge-base,Bearer token,Yes,PASS - success response,200,real workflow run
+240,"Step 16 - Reports, Support & Account Settings",Document centre,GET,/partner/document-centre,Bearer token,Yes,PASS - success response,200,real workflow run
+241,"Step 16 - Reports, Support & Account Settings",Get notification preferences,GET,/partner/notification-preferences,Bearer token,Yes,PASS - success response,200,endpoint probe
+242,"Step 16 - Reports, Support & Account Settings",Update notification preferences,PUT,/partner/notification-preferences,Bearer token,Yes,PASS - success response,200,real workflow run
+243,"Step 16 - Reports, Support & Account Settings","Get app preferences (language, currency, date/time)",GET,/partner/preferences,Bearer token,Yes,PASS - success response,200,real workflow run
+244,"Step 16 - Reports, Support & Account Settings",Update app preferences,PUT,/partner/preferences,Bearer token,Yes,PASS - success response,200,real workflow run
+245,"Step 16 - Reports, Support & Account Settings",Upload / change company logo,POST,/partner/profile/logo,Bearer token,Yes,REGISTERED - validated (HTTP 422),422,
+246,"Step 16 - Reports, Support & Account Settings",Team members list,GET,/partner/team,Bearer token,Yes,PASS - success response,200,endpoint probe
+247,"Step 16 - Reports, Support & Account Settings",Invite team member,POST,/partner/team/invitations,Bearer token,Yes,PASS - success response,201,real workflow run
+248,"Step 16 - Reports, Support & Account Settings",Update team member,PUT,/partner/team/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+249,"Step 16 - Reports, Support & Account Settings",Remove team member,DELETE,/partner/team/{id},Bearer token,Yes,PASS - success response,200,real workflow run
+250,"Step 16 - Reports, Support & Account Settings",List roles & permissions,GET,/partner/roles,Bearer token,Yes,PASS - success response,200,real workflow run
+251,"Step 16 - Reports, Support & Account Settings",Assign role / permissions,PUT,/partner/team/{id}/role,Bearer token,Yes,PASS - success response,200,real workflow run
+252,"Step 16 - Reports, Support & Account Settings",Enable / disable 2FA,PUT,/auth/2fa,Bearer token,Yes,PASS - success response,200,real workflow run
+253,"Step 16 - Reports, Support & Account Settings",Set PIN / biometric,PUT,/auth/pin,Bearer token,Yes,PASS - success response,200,real workflow run
+254,"Step 16 - Reports, Support & Account Settings",List active sessions & devices,GET,/auth/sessions,Bearer token,Yes,PASS - success response,200,real workflow run
+255,"Step 16 - Reports, Support & Account Settings",Revoke session / device,DELETE,/auth/sessions/{id},Bearer token,Yes,NOT CALLED (destructive/session-ending),not called,
+256,"Step 16 - Reports, Support & Account Settings",Logout from all devices,POST,/auth/logout-all,Bearer token,Yes,PASS - success response,200,real workflow run
+257,"Step 16 - Reports, Support & Account Settings",Privacy & location permission settings,PUT,/partner/privacy,Bearer token,Yes,PASS - success response,200,real workflow run
+258,"Step 16 - Reports, Support & Account Settings",Deactivate account,POST,/partner/account/deactivate,Bearer token,Yes,PASS - success response,201,real workflow run
+259,"Step 16 - Reports, Support & Account Settings",Sync offline event queue,POST,/partner/sync,Bearer token,Yes,PASS - success response,200,real workflow run
+260,"Step 16 - Reports, Support & Account Settings",Get audit trail of a record,GET,/partner/audit-logs,Bearer token,Yes,PASS - success response,200,real workflow run
+-,Additional routes,(not in screen spec),GET,/partner/files/:token,see route,Yes,REGISTERED (not exercised in this run),,
+-,Additional routes,(not in screen spec),GET,/partner/privacy,see route,Yes,REGISTERED (not exercised in this run),,
+-,Additional routes,(not in screen spec),POST,/media/uploads/:id/content,see route,Yes,REGISTERED (not exercised in this run),,

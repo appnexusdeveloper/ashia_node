@@ -1,0 +1,21 @@
+<%
+    const roles = ['Super Admin', 'Finance Manager', 'Operations Manager', 'Dispatcher', 'Support Lead', 'Auditor'];
+    const perms = ['View', 'Create', 'Edit', 'Delete', 'Approve', 'Export'];
+    const mods = ['Executive Dashboard', 'Global Operations', 'Shipments', 'Bookings & Requests', 'Dispatch & Allocation', 'Customers & Corporate', 'Transporters & Fleet', 'Drivers', 'Pricing & Quotations', 'Finance & Accounting', 'Payments & Wallets', 'CRM & Marketing', 'Support & Claims', 'HR & Employees', 'Users & Permissions', 'Master Data', 'Integrations & API'];
+%>
+<div class="card">
+    <div class="card-h" style="flex-wrap:wrap"><h3><%= b['title'] %></h3>
+        <div class="tabs" data-roletabs><% roles.forEach((r, i) => { %><button class="<%= i === 2 ? 'on' : '' %>"><%= r %></button><% }) %></div>
+    </div>
+    <div class="tbl-wrap"><table class="tbl mx">
+        <thead><tr><th>Module</th><% for (const p of perms) { %><th><%= p %></th><% } %><th>Scope</th></tr></thead>
+        <tbody>
+        <% mods.forEach((m, r) => { %>
+            <tr><td><%= m %></td>
+                <% perms.forEach((p, k) => { %><td><input type="checkbox" class="cb" <%= (((r * 7 + k * 3 + 18) % 5) !== 0) ? 'checked' : '' %>></td><% }) %>
+                <td><select class="sel" style="height:32px;width:130px"><option>All branches</option><option>Own branch</option><option>Own records</option></select></td>
+            </tr>
+        <% }) %>
+        </tbody>
+    </table></div>
+</div>

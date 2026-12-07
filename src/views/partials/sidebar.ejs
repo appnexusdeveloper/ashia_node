@@ -1,0 +1,37 @@
+<%
+    const mods = Portal.modules();
+    const curModule = locals.module ?? '';
+    const curSlug = locals.slug ?? '';
+%>
+<aside class="sidebar">
+    <div class="sb-logo"><%- await include('partials/logo', {dark: true}) %></div>
+    <div class="sb-scroll">
+        <div class="sb-top-wrap <%= curModule === 'dashboard' && curSlug !== 'enterprise-overview' ? 'open' : '' %>">
+            <a href="<%= route('screen', ['dashboard', 'enterprise-overview']) %>" class="sb-top"><%- icon('layout-dashboard') %><span>Executive Dashboard</span></a>
+            <button type="button" class="sb-tg" aria-label="Toggle"><%- icon('chevron-down') %></button>
+            <div class="sb-sub" style="margin-top:6px">
+                <% for (const [sl, sc] of Object.entries(mods['dashboard']['screens'])) { %>
+                    <a href="<%= route('screen', ['dashboard', sl]) %>" class="<%= curModule === 'dashboard' && curSlug === sl ? 'on' : '' %>"><%= sc['title'] %></a>
+                <% } %>
+            </div>
+        </div>
+        <% for (const [group, keys] of Object.entries(Portal.GROUPS)) { %>
+            <div class="sb-label"><span><%= group %></span></div>
+            <% for (const k of keys) { %>
+                <% if (!(await Access.can(auth_user, k))) continue; %>
+                <% const m = mods[k]; %>
+                <div class="sb-item <%= curModule === k ? 'open active' : '' %>">
+                    <button type="button" title="<%= m['title'] %>">
+                        <%- icon(m['icon']) %><span class="t"><%= m['title'] %></span><%- icon('chevron-right', {class: 'chev'}) %>
+                    </button>
+                    <div class="sb-sub">
+                        <% for (const [sl, sc] of Object.entries(m['screens'])) { %>
+                            <% if (k === 'smart-wms' && !(await require('path').join(process.cwd(), 'src/services/wms/core') && require(require('path').join(process.cwd(), 'src/services/wms/core')).can(auth_user, require(require('path').join(process.cwd(), 'src/support/screens/Wms')).group(sl), 'r'))) continue; %>
+                            <a href="<%= route('screen', [k, sl]) %>" class="<%= curModule === k && curSlug === sl ? 'on' : '' %>"><%= sc['title'] %></a>
+                        <% } %>
+                    </div>
+                </div>
+            <% } %>
+        <% } %>
+    </div>
+</aside>

@@ -1,0 +1,19 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p><%= screen.desc %></p></div></div>
+<form method="GET" style="display:flex;gap:8px;margin:12px 0">
+  <select name="kind" onchange="this.form.submit()"><option value="">All types</option><% for (const k of kinds) { %><option value="<%= k %>" <%- q.kind === k ? 'selected' : '' %>><%= k.replace(/_/g, ' ') %></option><% } %></select>
+</form>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%">
+  <thead><tr><th>#</th><th>Customer</th><th>Type</th><th>Details</th><th>Status</th><th>Submitted</th></tr></thead>
+  <tbody>
+  <% if (!rows.length) { %><tr><td colspan="6" style="text-align:center;padding:24px;color:#6b7a90">Nothing submitted from the Customer App yet.</td></tr><% } %>
+  <% for (const r of rows) { let d = {}; try { d = typeof r.data === 'object' ? (r.data || {}) : JSON.parse(r.data || '{}'); } catch (e) {} %>
+    <tr><td><%= r.id %></td><td><%= r.customer %></td><td><%= String(r.kind).replace(/_/g, ' ') %></td>
+      <td><%= Object.entries(d).map(([k, v]) => k.replace(/_/g, ' ') + ': ' + (typeof v === 'object' ? JSON.stringify(v) : v)).join(' · ') %></td>
+      <td><%= r.status || '-' %></td><td><%= new Date(r.created_at).toISOString().slice(0, 16).replace('T', ' ') %></td></tr>
+  <% } %>
+  </tbody></table></div>
+<% __output = end(__output) %>

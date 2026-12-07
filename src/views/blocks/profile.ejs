@@ -1,0 +1,47 @@
+<%
+    const key = locals.module + '/' + locals.slug + '/profile';
+    const _row = await db.table('block_overrides').where('block_key', key).first();
+    let ov = _row ? _row.data : null;
+    if (typeof ov === 'string') { ov = (ov === '' || ov === '0') ? null : JSON.parse(ov); }
+    ov = ov || {};
+    const title = ov['title'] ?? b['title'];
+    const sub = ov['sub'] ?? b['sub'];
+    const avatar = ov['title'] != null ? Mock.initials(ov['title']) : b['avatar'];
+    const uid = 'pf' + md5(key).substr(0, 8);
+    const _m = (mi, d) => (ov['m'] ?? {})[mi] ?? d;
+%>
+<div class="card profile">
+    <div class="avatar lg"><%= avatar %></div>
+    <div>
+        <h2><%= title %></h2>
+        <div class="sub"><%= sub %></div>
+        <div class="badges"><% for (const bd of b['badges']) { %><span class="pill <%= bd[1] %>"><%= bd[0] %></span><% } %></div>
+    </div>
+    <div class="pmeta"><% b['meta'].forEach((m, mi) => { %><div><small><%= m[0] %></small><b><%= _m(mi, m[1]) %></b></div><% }) %></div>
+    <div class="flex gap-2 flex-wrap" style="width:100%;justify-content:flex-end">
+        <% for (const a of (b['actions'] ?? [])) { %>
+            <% const _p = String(a).split('|'); const al = _p[0] ?? '', ai = _p[1] ?? '', ak = _p[2] ?? ''; %>
+            <% if (!/^edit/i.test(al) || can('portal.write')) { %><button type="button" class="btn btn-sm <%= ak === 'primary' ? 'btn-primary' : '' %>" <% if (/^edit/i.test(al)) { %> data-open-modal="<%= uid %>" <% } %>><%- icon(ai || 'circle', {style: 'width:15px;height:15px'}) %> <%= al %></button><% } %>
+        <% } %>
+    </div>
+    <div class="modal" id="<%= uid %>" hidden style="text-align:left">
+        <div class="modal-box">
+            <div class="modal-h"><h3>Edit Profile</h3><button type="button" class="icon-btn" data-mclose aria-label="Close"><%- icon('x') %></button></div>
+            <form method="POST" action="<%= route('block.save') %>">
+                <%- csrf_field() %>
+                <input type="hidden" name="key" value="<%= key %>">
+                <div class="modal-b fgrid">
+                    <div><label class="lbl">Name</label><input class="inp" name="d[title]" value="<%= title %>"></div>
+                    <div><label class="lbl">Details</label><input class="inp" name="d[sub]" value="<%= sub %>"></div>
+                    <% b['meta'].forEach((m, mi) => { %>
+                        <div><label class="lbl"><%= m[0] %></label><input class="inp" name="d[m][<%= mi %>]" value="<%= _m(mi, m[1]) %>"></div>
+                    <% }) %>
+                </div>
+                <div class="form-foot" style="padding:14px 20px;margin:0">
+                    <button type="button" class="btn" data-mclose>Cancel</button>
+                    <button class="btn btn-primary"><%- icon('check') %> Save</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>

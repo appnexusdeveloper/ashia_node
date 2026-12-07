@@ -1,0 +1,13 @@
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3><a class="link" href="#"><%- icon('upload', {style: 'width:14px;height:14px'}) %> Upload</a></div>
+    <div class="card-b">
+        <% for (const d of b['items']) { %>
+            <div class="doc">
+                <div class="tile"><%- icon('file-text', {style: 'width:20px;height:20px'}) %></div>
+                <div style="flex:1;min-width:0"><div class="li-t" style="font-size:13px"><%= d['name'] %></div><div class="li-s"><%= d['meta'] %></div></div>
+                <% if (d['status']) { %><span class="pill <%= Mock.statusColor(d['status']) %>"><%= d['status'] %></span><% } %>
+                <%- icon('download', {style: 'width:16px;height:16px;color:#8a9bb8;cursor:pointer'}) %>
+            </div>
+        <% } %>
+    </div>
+</div>

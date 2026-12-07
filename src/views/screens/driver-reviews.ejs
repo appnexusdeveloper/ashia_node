@@ -1,0 +1,48 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p><%= screen.desc %></p></div></div>
+<p><a class="btn" href="/admin/drivers/driver-reviews">← Driver Applications</a></p>
+<form method="GET" style="display:flex;gap:8px;margin:12px 0"><input type="hidden" name="legacy" value="1">
+  <select name="kind" onchange="this.form.submit()"><option value="">All types</option><% for (const k of kinds) { %><option value="<%= k %>" <%- q.kind === k ? 'selected' : '' %>><%= k.replace(/_/g, ' ') %></option><% } %></select>
+  <select name="status" onchange="this.form.submit()"><option value="">Waiting for review</option><option value="all" <%- q.status === 'all' ? 'selected' : '' %>>Everything</option></select>
+</form>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%">
+  <thead><tr><th>#</th><th>Driver</th><th>Type</th><th>Details</th><th>Files</th><th>Status</th><th>Submitted</th><th>Decision</th></tr></thead>
+  <tbody>
+  <% if (!rows.length) { %><tr><td colspan="8" style="text-align:center;padding:24px;color:#6b7a90">Nothing is waiting for review.</td></tr><% } %>
+  <% for (const r of rows) { %>
+    <tr>
+      <td><%= r.id %></td><td><%= r.driver %></td><td><%= r.kind.replace(/_/g, ' ') %></td><td><%= r.summary %></td><td><%= r.files %></td><td><%= r.status.replace(/_/g, ' ') %></td><td><%= new Date(r.created_at).toISOString().slice(0, 16).replace('T', ' ') %></td>
+      <td>
+        <% if (r.open) { %>
+        <form method="POST" action="/admin/driver-reviews/<%= r.id %>/decision" style="display:flex;gap:6px;align-items:center"><%- csrf_field() %>
+          <input name="reason" placeholder="Reason (required to reject)" style="width:170px">
+          <button name="decision" value="approve" class="btn primary">Approve</button>
+          <button name="decision" value="reject" class="btn">Reject</button>
+        </form>
+        <% } else { %>—<% } %>
+      </td>
+    </tr>
+  <% } %>
+  </tbody></table></div>
+<h2 style="margin:22px 0 8px">Transporter submissions</h2>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%">
+  <thead><tr><th>#</th><th>Transporter</th><th>Type</th><th>Details</th><th>Files</th><th>Status</th><th>Submitted</th><th>Decision</th></tr></thead><tbody>
+  <% if (!partnerRows.length) { %><tr><td colspan="8" style="text-align:center;padding:20px;color:#6b7a90">No transporter submissions are waiting.</td></tr><% } %>
+  <% for (const r of partnerRows) { %><tr><td><%= r.id %></td><td><%= r.transporter %></td><td><%= r.kind.replace(/_/g, ' ') %></td><td><%= r.summary %></td><td><%= r.files %></td><td><%= r.status.replace(/_/g, ' ') %></td><td><%= new Date(r.created_at).toISOString().slice(0, 16).replace('T', ' ') %></td><td>
+    <% if (r.open) { %><form method="POST" action="/admin/partner-reviews/<%= r.id %>/decision" style="display:flex;gap:6px;align-items:center"><%- csrf_field() %>
+      <input name="reason" placeholder="Reason (required to reject)" style="width:170px"><button name="decision" value="approve" class="btn primary">Approve</button><button name="decision" value="reject" class="btn">Reject</button></form><% } else { %>—<% } %></td></tr><% } %>
+  </tbody></table></div>
+<h2 style="margin:22px 0 8px">Driver payouts awaiting payment</h2>
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%">
+  <thead><tr><th>Payout</th><th>Driver</th><th>Amount (XAF)</th><th>Status</th><th>Action</th></tr></thead><tbody>
+  <% if (!payouts.length) { %><tr><td colspan="5" style="text-align:center;padding:20px;color:#6b7a90">No payouts are waiting.</td></tr><% } %>
+  <% for (const p of payouts) { %><tr><td><%= p.number %></td><td><%= drivers[p.driver_id] || '-' %></td><td><%= p.amount %></td><td><%= p.status %></td><td>
+    <form method="POST" action="/admin/driver-payouts/<%= p.id %>" style="display:flex;gap:6px;align-items:center"><%- csrf_field() %>
+    <% if (p.status === 'Pending') { %><button name="to" value="Approved" class="btn primary">Approve</button>
+    <% } else { %><select name="method"><% for (const m of ['Bank', 'MTN MoMo', 'Orange Money', 'Cash']) { %><option><%= m %></option><% } %></select><input name="reference" placeholder="Payment reference" style="width:150px"><button name="to" value="Paid" class="btn primary">Mark as paid</button><% } %>
+    <button name="to" value="Cancelled" class="btn">Cancel</button></form></td></tr><% } %>
+  </tbody></table></div>
+<% __output = end(__output) %>

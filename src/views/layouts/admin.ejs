@@ -1,0 +1,15 @@
+<% layout('layouts/base') %>
+<% begin('body', __output) %>
+<div class="app">
+    <%- await include('partials/sidebar') %>
+    <div class="sb-backdrop" id="sb-backdrop"></div>
+    <div class="main">
+        <%- await include('partials/topbar') %>
+        <main class="content">
+            <% if (session('ok')) { %><div class="toast ok" id="toast"><%- icon('circle-check') %> <%= session('ok') %></div><% } %>
+            <% if (errors.any()) { %><div class="toast err" id="toast"><%- icon('triangle-alert') %> <%= errors.first() %></div><% } %>
+            <%- yieldContent('content') %>
+        </main>
+    </div>
+</div>
+<% __output = end(__output) %>

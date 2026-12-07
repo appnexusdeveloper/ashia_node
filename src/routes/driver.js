@@ -1,0 +1,203 @@
+'use strict';
+/** Driver app routes: mounted at /api/v1/driver. 247 endpoints from docs/DRIVER_APP_API_ENDPOINTS.md. Handlers live in DriverAppController. */
+const express = require('express');
+const H = require('../controllers/Api/DriverAppController');
+const C = require('../controllers/Api/MobileAuthController');
+const AC = require('../controllers/Api/CustomerAccountController');
+const { ApiError, ok } = require('../utils/apiResponse');
+const { Op } = require('sequelize');
+const { DriverRecord: R } = require('../models');
+
+const M = H.M;
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+const J = (v) => { if (v == null) return {}; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch (e) { return {}; } };
+const E = (f, m) => new ApiError(422, 'The given data was invalid.', { [f]: [m] });
+const cr = H.create;
+
+module.exports = (authApi, limit) => {
+  const r = express.Router();
+  const pub = (m, p, ...h) => r[m](p, ...h.map(wrap));
+  const sec = (m, p, ...h) => r[m](p, authApi, ...h.map(wrap));
+  const lim = (m, p, h) => r[m](p, limit, wrap(h));
+
+  // Base path: /api/v1/driver/ (no 404 when hit directly)
+  r.all('/', (q, s) => ok(s, { name: 'ASHIA Driver App API', version: 'v1', endpoints: 247, acknowledge: 'POST /api/v1/driver/app/legal/acknowledge' }));
+  // 1 Splash & onboarding
+  pub('get', '/app/config', H.appConfig);
+  pub('get', '/app/onboarding-slides', async (q, s) => ok(s, M.onboardingSlides));
+  pub('get', '/app/legal/:type', H.legal);
+  // Onboarding runs before login, so no token is required; with a valid driver token the acknowledgement is also stored.
+  pub('post', '/app/legal/acknowledge', H.acknowledgePolicies);
+  pub('get', '/app/version', H.appVersion);
+  // 2 Language & country (public masters + preferences)
+  pub('get', '/master/languages', H.master('languages'));
+  pub('get', '/master/countries', C.countries);
+  sec('put', '/driver/preferences/language', async (q, s) => { await H.driverOf(q); const l = (q.body || {}).language; if (!M.languages.some((x) => x.code === l)) throw E('language', 'The language must be one of: en, fr, ar.'); ok(s, await H.kv(q, 'settings', { language: l }), 'Language updated.'); });
+  sec('put', '/driver/preferences/country', async (q, s) => { await H.driverOf(q); const c = String((q.body || {}).country || '').toUpperCase(); if (!/^[A-Z]{2}$/.test(c)) throw E('country', 'Provide a 2-letter country code.'); ok(s, await H.kv(q, 'settings', { country: c }), 'Country updated.'); });
+  // 3 Auth
+  lim('post', '/auth/login', H.login);
+  lim('post', '/auth/2fa/verify', AC.verify2fa);
+  lim('post', '/auth/activate/verify-details', H.activateVerify);
+  lim('post', '/auth/otp/send', C.otpSend); lim('post', '/auth/otp/resend', C.otpResend); lim('post', '/auth/otp/verify', C.otpVerify);
+  r.post('/auth/activate/set-credentials', authApi, wrap(H.setCredentials)); r.post('/auth/activate/confirm', authApi, wrap(H.activateConfirm));
+  lim('post', '/auth/phone/change', H.phoneChange);
+  lim('post', '/auth/password/forgot', C.forgotPassword); lim('post', '/auth/pin/forgot', H.pinForgot); lim('post', '/auth/password/reset', H.passwordReset);
+  lim('post', '/auth/pin/login', H.pinLogin); sec('post', '/auth/biometric/enable', H.biometricEnable); lim('post', '/auth/biometric/login', H.biometricLogin);
+  lim('post', '/auth/refresh', C.refresh); sec('post', '/auth/logout', C.logout); sec('get', '/auth/session-status', H.sessionStatus);
+  sec('post', '/devices/register', H.deviceRegister); sec('get', '/devices', H.devices); sec('put', '/devices/fcm-token', H.fcmToken); sec('delete', '/devices/:deviceId', H.deviceRevoke);
+  // 4 Identity verification
+  sec('get', '/verification/status', async (q, s) => { await H.driverOf(q); const g = async (k) => (await R.findAll({ where: { driver_id: q.driver.id, kind: k } })); const docs = (await g('verification_document')); const self = (await g('verification_selfie')); const sub = (await g('verification_submission')).pop(); ok(s, { status: sub ? sub.status : 'not_submitted', documents: docs.length, selfie: self.length > 0, rejection_reason: sub ? J(sub.data).rejection_reason || null : null }); });
+  sec('post', '/verification/documents', async (q, s) => { await H.driverOf(q); const b = q.body || {}; if (!['national_id', 'passport'].includes(b.type)) throw E('type', 'The type must be national_id or passport.'); const f = H.files(q); const x = await H.add(q, 'verification_document', { type: b.type, number: b.number || null, files: f }, { status: 'pending_review' }); ok(s, H.out(x), 'Uploaded.', 201); });
+  sec('post', '/verification/selfie', async (q, s) => { await H.driverOf(q); const f = H.files(q, { allowed: ['png', 'jpg', 'webp'], field: 'selfie' }); const x = await H.add(q, 'verification_selfie', { files: f }, { status: 'pending_review' }); ok(s, H.out(x), 'Selfie uploaded.', 201); });
+  sec('post', '/verification/submit', async (q, s) => { await H.driverOf(q); const d = await R.count({ where: { driver_id: q.driver.id, kind: 'verification_document' } }); const f = await R.count({ where: { driver_id: q.driver.id, kind: 'verification_selfie' } }); if (!d || !f) throw new ApiError(422, 'The given data was invalid.', { documents: d ? undefined : ['Upload an identity document first.'], selfie: f ? undefined : ['Upload a selfie first.'] }); const x = await H.add(q, 'verification_submission', {}, { status: 'pending_review' }); ok(s, H.out(x), 'Submitted for verification.', 201); });
+  // 5 Profile
+  sec('get', '/profile', H.profile);
+  sec('put', '/profile/personal', H.profilePart('personal', ['name', 'date_of_birth', 'gender', 'blood_group', 'national_id'], []));
+  sec('put', '/profile/contact', H.profilePart('contact', [], []));
+  sec('put', '/profile/emergency-contact', H.profilePart('emergency_contact', ['name', 'phone', 'relationship'], ['name', 'phone', 'relationship']));
+  sec('put', '/profile/address', H.profilePart('address', ['street', 'city', 'region', 'country', 'nationality'], ['city']));
+  sec('post', '/profile/photo', H.photo); sec('post', '/profile/change-requests', H.changeRequestCreate); sec('get', '/profile/change-requests', H.lister('change_request', 'd'));
+  pub('get', '/master/blood-groups', H.master('bloodGroups')); pub('get', '/master/nationalities', H.master('nationalities')); pub('get', '/master/relationships', H.master('relationships'));
+  // 6 Licence & compliance
+  sec('get', '/licence', async (q, s) => { await H.driverOf(q); ok(s, await H.kv(q, 'licence')); }); sec('put', '/licence', H.licenceSave);
+  pub('get', '/master/licence-categories', H.master('licenceCategories')); pub('get', '/master/vehicle-types', H.master('vehicleTypes'));
+  sec('put', '/licence/categories', H.licenceCategories); sec('post', '/licence/documents', H.licenceDocs);
+  sec('post', '/documents', H.docUpload); sec('get', '/documents', H.lister('document', 'd')); sec('get', '/documents/:id', H.docShow); sec('delete', '/documents/:id', H.docDelete); sec('post', '/documents/:id/renew', H.docRenew);
+  sec('get', '/medical-certificates', H.certificates); sec('post', '/medical-certificates', H.certUpload);
+  sec('get', '/training-records', async (q, s) => { await H.driverOf(q); ok(s, (await R.findAll({ where: { driver_id: q.driver.id, kind: 'document' }, order: [['id', 'DESC']] })).filter((x) => ['training', 'defensive_driving'].includes(J(x.data).type)).map(H.out)); });
+  sec('get', '/permits', H.permits); sec('get', '/compliance/status', H.compliance); sec('get', '/compliance/expiry-alerts', H.expiryAlerts); sec('put', '/compliance/reminder-preferences', H.reminderPrefs);
+  // 7 Vehicle
+  sec('get', '/vehicle', H.vehicle); sec('get', '/vehicles/:id', H.vehicleShow); sec('get', '/vehicles/:id/documents', H.vehicleDocs); sec('get', '/vehicles/:id/insurance', H.vehicleInsurance); sec('post', '/vehicles/:id/documents', H.vehicleDocUpload);
+  sec('get', '/vehicle/assignment-confirmation', H.vehicleConfirmation); sec('post', '/assignments/:id/vehicle/confirm', H.vehicleConfirm); sec('post', '/assignments/:id/vehicle/mismatch', H.vehicleMismatch);
+  // 8 Dashboard, availability, notifications
+  sec('get', '/dashboard', H.dashboard); sec('get', '/dashboard/briefing', H.briefing);
+  sec('get', '/availability', async (q, s) => { await H.driverOf(q); ok(s, { online: false, auto_accept: false, ...(await H.kv(q, 'availability')) }); });
+  sec('put', '/availability/status', H.availabilitySet); sec('put', '/availability/auto-accept', H.autoAccept);
+  sec('post', '/availability/requests', cr({ kind: 'availability_request', scope: 'd', need: ['type', 'start_date', 'end_date'], status: 'pending', check: (b) => { if (!['leave', 'rest', 'unavailable'].includes(b.type)) throw E('type', 'The type must be leave, rest or unavailable.'); if (Number.isNaN(Date.parse(b.start_date)) || Number.isNaN(Date.parse(b.end_date))) throw E('start_date', 'Provide valid dates.'); if (Date.parse(b.end_date) < Date.parse(b.start_date)) throw E('end_date', 'The end date must be on or after the start date.'); } }));
+  sec('get', '/availability/requests', H.lister('availability_request', 'd')); sec('get', '/schedule', H.schedule); sec('get', '/duty-summary', H.duty);
+  sec('get', '/notifications', H.notifications); sec('get', '/notifications/unread-count', H.unread); sec('post', '/notifications/read-all', H.readAll); sec('get', '/notifications/preferences', H.notifPrefs.get); sec('put', '/notifications/preferences', H.notifPrefs.put); sec('post', '/notifications/:id/read', H.markRead);
+  // 9 Assignments
+  sec('get', '/assignments', H.assignments); sec('get', '/assignments/new', H.assignmentNew); sec('get', '/assignments/:id', H.assignment);
+  sec('get', '/assignments/:id/cargo', H.cargo); sec('get', '/assignments/:id/locations', H.locations); sec('get', '/assignments/:id/route', H.route); sec('get', '/assignments/:id/instructions', H.instructions);
+  sec('get', '/assignments/:id/documents', H.jobDocs); sec('get', '/assignments/:id/documents/:docId/download', H.jobDocDownload);
+  sec('post', '/assignments/:id/accept', H.accept); sec('post', '/assignments/:id/reject', H.reject); pub('get', '/master/rejection-reasons', H.master('rejectionReasons'));
+  sec('post', '/assignments/:id/acknowledge', cr({ kind: 'assignment_ack', scope: 'a', once: true, status: 'acknowledged' }));
+  sec('post', '/assignments/:id/acknowledge-instructions', cr({ kind: 'instructions_ack', scope: 'a', once: true, status: 'acknowledged' }));
+  sec('get', '/assignments/:id/readiness', H.readiness);
+  sec('post', '/assignments/:id/readiness-acknowledgement', cr({ kind: 'readiness_ack', scope: 'a', once: true, status: 'acknowledged', from: ['accepted', 'inspected'], to: undefined, check: undefined }));
+  sec('get', '/assignments/:id/dispatch-status', H.dispatchStatus); sec('get', '/assignments/:id/crew', H.crew);
+  sec('post', '/assignments/:id/crew/confirm', cr({ kind: 'crew', scope: 'a', status: 'confirmed', check: (b) => { if (b.co_driver !== undefined && b.co_driver !== null && typeof b.co_driver !== 'object') throw E('co_driver', 'The co-driver must be an object with name and phone.'); } }));
+  sec('post', '/assignments/:id/issues', cr({ kind: 'assignment_issue', scope: 'a', need: ['type', 'description'], status: 'open', notify: 'Issue reported' }));
+  sec('get', '/assignments/:id/timeline', H.timeline);
+  // 10 Pre-trip inspection
+  const insp = async (q) => { await H.driverOf(q); const x = await R.findOne({ where: { id: parseInt(q.params.inspId, 10) || 0, driver_id: q.driver.id, kind: 'inspection' } }); if (!x) throw new ApiError(404, 'Inspection not found.'); return x; };
+  const draft = async (q) => { const x = await insp(q); if (x.status !== 'draft') throw new ApiError(409, 'The inspection has already been submitted.'); return x; };
+  const patch = (x, d) => x.update({ data: { ...J(x.data), ...d } });
+  sec('get', '/assignments/:id/inspection-template', async (q, s) => { await H.asg(q); ok(s, M.inspectionTemplate); });
+  sec('post', '/assignments/:id/inspections', async (q, s) => { const a = await H.asg(q); const st = await H.stateOf(a); if (!['accepted', 'inspected'].includes(st)) throw new ApiError(409, `Inspection is not allowed while the trip is "${st}".`, {}, 'INVALID_TRIP_STATE'); const ex = await R.findOne({ where: { dispatch_id: a.id, kind: 'inspection', status: 'draft' } }); if (ex) return ok(s, H.out(ex), 'Draft resumed.'); ok(s, H.out(await H.add(q, 'inspection', { checklist: [], defects: [], photos: [] }, { a, status: 'draft' })), 'Inspection started.', 201); });
+  sec('put', '/inspections/:inspId/checklist', async (q, s) => { const x = await draft(q); const it = (q.body || {}).items; if (!Array.isArray(it) || !it.length) throw E('items', 'Provide the checklist items.'); for (const i of it) { if (!i.item) throw E('items', 'Every item needs a name.'); if (!M.inspectionTemplate.results.includes(i.result)) throw E('items', 'Each result must be pass, fail or na.'); if (i.result === 'fail' && !i.comment) throw E('items', `A comment is required for failed item "${i.item}".`); } await patch(x, { checklist: it }); ok(s, H.out(x), 'Checklist saved.'); });
+  sec('put', '/inspections/:inspId/fuel-odometer', async (q, s) => { const x = await draft(q); const b = q.body || {}; for (const f of ['odometer', 'fuel_level']) { if (b[f] === undefined) throw E(f, `The ${f.replace('_', ' ')} field is required.`); if (!Number.isFinite(Number(b[f])) || Number(b[f]) < 0) throw E(f, `The ${f.replace('_', ' ')} must be a positive number.`); } if (Number(b.fuel_level) > 100) throw E('fuel_level', 'The fuel level is a percentage (0-100).'); await patch(x, { odometer: Number(b.odometer), fuel_level: Number(b.fuel_level), fuel_added: Number(b.fuel_added || 0) }); ok(s, H.out(x), 'Saved.'); });
+  sec('post', '/inspections/:inspId/fuel-receipt', async (q, s) => { const x = await draft(q); const f = H.files(q, { field: 'receipt' }); await patch(x, { fuel_receipt: f }); ok(s, H.out(x), 'Receipt uploaded.'); });
+  sec('post', '/inspections/:inspId/photos', async (q, s) => { const x = await draft(q); const f = H.files(q, { allowed: ['png', 'jpg', 'webp'] }); await patch(x, { photos: [...(J(x.data).photos || []), ...f] }); ok(s, H.out(x), 'Photos uploaded.'); });
+  sec('post', '/inspections/:inspId/defects', async (q, s) => { const x = await draft(q); const b = q.body || {}; if (!b.description) throw E('description', 'The description field is required.'); if (!['minor', 'major', 'critical'].includes(b.severity)) throw E('severity', 'The severity must be minor, major or critical.'); await patch(x, { defects: [...(J(x.data).defects || []), { description: b.description, severity: b.severity, comment: b.comment || null }] }); ok(s, H.out(x), 'Defect reported.', 201); });
+  sec('post', '/inspections/:inspId/submit', async (q, s) => { const x = await draft(q); const d = J(x.data); if ((q.body || {}).declaration !== true) throw E('declaration', 'You must accept the declaration.'); if (!(d.checklist || []).length) throw E('checklist', 'Complete the checklist first.'); if (d.odometer === undefined) throw E('odometer', 'Record the fuel level and odometer first.'); const a = await R.sequelize.models.Dispatch.findByPk(x.dispatch_id); const crit = (d.defects || []).some((y) => y.severity === 'critical') || (d.checklist || []).some((y) => y.result === 'fail' && /brake/i.test(y.item)); await x.update({ status: crit ? 'under_review' : 'submitted' }); if (!crit && (await H.stateOf(a)) === 'accepted') await H.add(q, 'state', {}, { a, status: 'inspected' }); ok(s, { ...H.out(x), trip_state: crit ? 'accepted' : 'inspected', blocked: crit }, crit ? 'Inspection submitted for review. A critical defect blocks departure.' : 'Inspection submitted.'); });
+  sec('get', '/inspections', H.lister('inspection', 'd')); sec('get', '/inspections/:inspId', async (q, s) => ok(s, H.out(await insp(q))));
+  // 11 Pickup & loading
+  sec('get', '/assignments/:id/pickup', async (q, s) => { const a = await H.asg(q); const sh = await require('../models').Shipment.findByPk(a.shipment_id); ok(s, { address: sh && sh.origin, instructions: M.defaultInstructions, trip_state: await H.stateOf(a) }); });
+  sec('post', '/assignments/:id/navigation/start', cr({ kind: 'navigation_log', scope: 'a', status: 'started', geo: true, from: ['accepted', 'inspected'], to: undefined }));
+  sec('post', '/assignments/:id/arrival', cr({ kind: 'arrival', scope: 'a', status: 'confirmed', geo: true, from: ['accepted', 'inspected'], to: 'at_pickup', repeat: false }));
+  sec('post', '/assignments/:id/arrival/photos', cr({ kind: 'arrival_photo', scope: 'a', files: true, status: 'uploaded' }));
+  sec('post', '/assignments/:id/loading/start', cr({ kind: 'loading_start', scope: 'a', status: 'started', from: ['at_pickup'], to: 'loading' }));
+  sec('get', '/assignments/:id/loading/checklist', async (q, s) => { const a = await H.asg(q); const d = await R.findOne({ where: { dispatch_id: a.id, kind: 'cargo_verification' } }); ok(s, { items: M.loadingChecklist.map((i) => ({ item: i, done: !!d && (J(d.data).checklist || []).includes(i) })) }); });
+  sec('post', '/assignments/:id/loading/cargo-verification', cr({ kind: 'cargo_verification', scope: 'a', need: ['package_count'], num: ['package_count'], status: 'submitted', check: (b) => { if (!Number.isInteger(Number(b.package_count)) || Number(b.package_count) < 1) throw E('package_count', 'The package count must be a whole number of at least 1.'); } }));
+  sec('post', '/assignments/:id/loading/barcode-scan', cr({ kind: 'barcode_scan', scope: 'a', need: ['barcode'], status: 'scanned', check: undefined }));
+  sec('post', '/assignments/:id/loading/seal', cr({ kind: 'seal', scope: 'a', need: ['seal_number'], status: 'recorded' }));
+  sec('post', '/assignments/:id/loading/photos', cr({ kind: 'loading_photo', scope: 'a', files: true, status: 'uploaded' }));
+  sec('post', '/assignments/:id/loading/documents', cr({ kind: 'loading_document', scope: 'a', files: true, need: ['type'], status: 'uploaded' }));
+  sec('post', '/assignments/:id/loading/discrepancy', cr({ kind: 'cargo_discrepancy', scope: 'a', need: ['type', 'description'], status: 'open', files: 'optional', notify: 'Cargo discrepancy reported' }));
+  sec('post', '/assignments/:id/loading/complete', cr({ kind: 'loading_complete', scope: 'a', status: 'done', from: ['loading'], to: 'loaded', fn: async (q, a) => { if (!(await R.findOne({ where: { dispatch_id: a.id, kind: 'cargo_verification' } }))) throw E('cargo_verification', 'Submit the cargo verification first.'); return {}; } }));
+  sec('post', '/assignments/:id/departure-request', cr({ kind: 'departure_request', scope: 'a', status: 'pending', check: undefined, fn: async (q, a) => { const st = await H.stateOf(a); if (st !== 'loaded') throw new ApiError(409, `Complete loading before requesting departure (trip is "${st}").`, {}, 'INVALID_TRIP_STATE'); return {}; } }));
+  sec('get', '/assignments/:id/departure-request', H.single('departure_request', 'a', { status: 'not_requested' }));
+  // 12 Navigation & tracking
+  const ACTIVE = ['in_transit', 'at_delivery'];
+  sec('get', '/assignments/:id/active-trip', H.activeTrip);
+  sec('post', '/assignments/:id/start-journey', cr({ kind: 'journey_start', scope: 'a', status: 'started', geo: true, from: ['loaded'], to: 'in_transit' }));
+  const EV = ['departed_pickup', 'checkpoint', 'break_start', 'break_end', 'delay', 'fuel', 'arrived', 'other'];
+  sec('post', '/assignments/:id/events', cr({ kind: 'event', scope: 'a', need: ['event_type', 'occurred_at'], status: 'synced', geo: true, check: (b) => { if (!EV.includes(b.event_type)) throw E('event_type', `The event type must be one of: ${EV.join(', ')}.`); if (Number.isNaN(Date.parse(b.occurred_at))) throw E('occurred_at', 'Invalid date.'); } }));
+  sec('post', '/assignments/:id/events/batch', H.batch);
+  const ping = cr({ kind: 'location', scope: 'a', need: ['lat', 'lng'], status: 'ping', geo: true, num: ['accuracy', 'speed'], fn: async (q, a) => { const st = await H.stateOf(a); if (!['loaded', 'in_transit', 'at_delivery', 'at_pickup', 'loading'].includes(st)) throw new ApiError(409, 'Location pings are only accepted during an active trip.', {}, 'INVALID_TRIP_STATE'); return {}; } });
+  sec('post', '/assignments/:id/locations', ping); sec('post', '/assignments/:id/locations/batch', H.batch);
+  sec('get', '/assignments/:id/progress', H.progress);
+  sec('post', '/assignments/:id/eta-update', cr({ kind: 'eta_update', scope: 'a', need: ['eta', 'reason'], status: 'submitted', check: (b) => { if (Number.isNaN(Date.parse(b.eta))) throw E('eta', 'The ETA is not a valid date.'); } }));
+  sec('post', '/assignments/:id/route-deviation', cr({ kind: 'route_deviation', scope: 'a', need: ['reason'], status: 'pending', from: ['in_transit'], to: 'in_transit', notify: 'Route deviation requested' }));
+  sec('get', '/assignments/:id/route-deviation/:reqId', H.deviationGet);
+  sec('get', '/assignments/:id/stops', H.lister('stop', 'a'));
+  sec('post', '/assignments/:id/stops', cr({ kind: 'stop', scope: 'a', need: ['type'], status: 'active', check: (b) => { if (!['rest', 'fuel', 'break', 'planned'].includes(b.type)) throw E('type', 'The type must be rest, fuel, break or planned.'); }, fn: async () => ({ started_at: new Date().toISOString() }) }));
+  sec('put', '/assignments/:id/stops/:stopId/end', H.stopEnd);
+  sec('post', '/assignments/:id/location-sharing', H.sharing); sec('get', '/assignments/:id/location-sharing', H.sharingGet); sec('post', '/tracking/consent', H.consent);
+  sec('post', '/assignments/:id/navigation/open', cr({ kind: 'navigation_log', scope: 'a', status: 'map_opened', need: ['app'] }));
+  // 13 Checkpoints & border
+  sec('get', '/assignments/:id/checkpoints', H.checkpoints); sec('post', '/assignments/:id/checkpoints/:cpId/arrival', H.checkpointStep('arrival')); sec('post', '/assignments/:id/checkpoints/:cpId/departure', H.checkpointStep('departure'));
+  sec('get', '/assignments/:id/border', H.border);
+  sec('post', '/assignments/:id/border/arrival', cr({ kind: 'border_arrival', scope: 'a', status: 'arrived', geo: true, from: ['in_transit'], to: 'in_transit', repeat: false, once: true }));
+  sec('post', '/assignments/:id/border/documents', cr({ kind: 'border_document', scope: 'a', files: true, need: ['type'], status: 'uploaded' })); sec('get', '/assignments/:id/border/documents', H.lister('border_document', 'a'));
+  sec('get', '/assignments/:id/border/clearance-status', H.borderClearance);
+  sec('post', '/assignments/:id/border/exception', cr({ kind: 'border_exception', scope: 'a', need: ['type', 'description'], status: 'open', files: 'optional', notify: 'Border exception reported', check: (b) => { if (!['missing_papers', 'hold', 'inspection', 'closure', 'other'].includes(b.type)) throw E('type', 'Unknown exception type.'); } }));
+  sec('post', '/assignments/:id/border/exit', H.borderExit);
+  // 14 Expenses & incidents
+  sec('get', '/assignments/:id/expenses', H.expenses);
+  sec('post', '/assignments/:id/expenses', cr({ kind: 'expense', scope: 'a', need: ['type', 'amount'], num: ['amount'], status: 'submitted', files: 'optional', check: (b) => { if (!M.expenseTypes.some((t) => t.code === b.type)) throw E('type', 'Unknown expense type.'); if (Number(b.amount) <= 0) throw E('amount', 'The amount must be greater than zero.'); } }));
+  sec('put', '/expenses/:expenseId', H.expenseUpdate); sec('delete', '/expenses/:expenseId', H.expenseDelete); sec('post', '/expenses/:expenseId/receipts', H.expenseReceipt);
+  pub('get', '/master/expense-types', async (q, s) => ok(s, { expense_types: M.expenseTypes, fuel_types: M.fuelTypes }));
+  sec('get', '/safety/centre', async (q, s) => { await H.driverOf(q); ok(s, { ...M.safetyCentre, contacts: M.emergencyContacts }); });
+  sec('post', '/assignments/:id/incidents', cr({ kind: 'incident', scope: 'a', need: ['category', 'description'], status: 'reported', files: 'optional', notify: 'Incident reported', type: 'system', check: (b) => { if (!M.incidentCategories.some((c) => c.code === b.category)) throw E('category', 'Unknown incident category.'); if (b.severity && !M.incidentSeverities.includes(b.severity)) throw E('severity', 'Unknown severity.'); }, geo: true }));
+  sec('post', '/incidents/drafts/sync', H.incidentDraftSync);
+  sec('post', '/incidents/:incId/evidence', H.incidentEvidence); sec('post', '/incidents/:incId/support-request', H.incidentSupport);
+  sec('get', '/incidents', H.lister('incident', 'd', { statusQ: true })); sec('get', '/incidents/:incId', H.incident);
+  sec('post', '/emergency/sos', H.sos); sec('get', '/emergency/contacts', async (q, s) => { await H.driverOf(q); ok(s, M.emergencyContacts); });
+  pub('get', '/master/incident-categories', async (q, s) => ok(s, { categories: M.incidentCategories, severities: M.incidentSeverities }));
+  // 15 Delivery & POD
+  sec('get', '/assignments/:id/delivery', H.delivery);
+  sec('post', '/assignments/:id/delivery/arrival', cr({ kind: 'delivery_arrival', scope: 'a', status: 'confirmed', geo: true, from: ['in_transit'], to: 'at_delivery' }));
+  const atDel = async (q, a) => { if ((await H.stateOf(a)) !== 'at_delivery') throw new ApiError(409, 'Confirm delivery arrival first.', {}, 'INVALID_TRIP_STATE'); return {}; };
+  sec('post', '/assignments/:id/delivery/arrival-photos', cr({ kind: 'delivery_arrival_photo', scope: 'a', files: true, status: 'uploaded', fn: atDel }));
+  sec('post', '/assignments/:id/delivery/receiver', cr({ kind: 'receiver', scope: 'a', need: ['name'], status: 'recorded', fn: atDel }));
+  sec('post', '/assignments/:id/delivery/otp/send', H.otpSend); sec('post', '/assignments/:id/delivery/otp/verify', H.otpVerify);
+  sec('post', '/assignments/:id/delivery/unloading', cr({ kind: 'unloading', scope: 'a', need: ['delivered_quantity'], num: ['delivered_quantity'], status: 'submitted', fn: atDel, check: (b) => { if (Number(b.delivered_quantity) < 0) throw E('delivered_quantity', 'The quantity cannot be negative.'); } }));
+  sec('post', '/assignments/:id/delivery/returnables', cr({ kind: 'returnables', scope: 'a', need: ['items'], status: 'recorded', fn: atDel, check: (b) => { if (!Array.isArray(b.items)) throw E('items', 'The items must be an array.'); } }));
+  sec('post', '/assignments/:id/delivery/signature', cr({ kind: 'signature', scope: 'a', files: true, status: 'captured', fn: atDel }));
+  sec('post', '/assignments/:id/delivery/photos', cr({ kind: 'delivery_photo', scope: 'a', files: true, status: 'uploaded', fn: atDel }));
+  const OUT = ['full', 'partial', 'refused', 'damaged', 'failed'];
+  sec('post', '/assignments/:id/delivery/outcome', cr({ kind: 'delivery_outcome', scope: 'a', need: ['outcome'], status: 'submitted', fn: atDel, check: (b) => { if (!OUT.includes(b.outcome)) throw E('outcome', `The outcome must be one of: ${OUT.join(', ')}.`); if (b.outcome !== 'full' && !b.reason) throw E('reason', 'A reason is required for a non-full delivery.'); } }));
+  sec('post', '/assignments/:id/pod', H.pod); sec('get', '/assignments/:id/pod', H.podGet); sec('get', '/assignments/:id/pod/pdf', H.podPdf);
+  sec('post', '/assignments/:id/pod/additional-evidence', cr({ kind: 'pod_evidence', scope: 'a', files: true, status: 'uploaded', fn: async (q, a) => { if (!(await R.findOne({ where: { dispatch_id: a.id, kind: 'pod' } }))) throw new ApiError(409, 'No proof of delivery has been submitted yet.'); return {}; } }));
+  // 16 Completion
+  sec('post', '/assignments/:id/post-trip-inspection', cr({ kind: 'post_trip_inspection', scope: 'a', need: ['odometer'], num: ['odometer'], status: 'submitted', once: true, files: 'optional' }));
+  sec('post', '/assignments/:id/return-condition', cr({ kind: 'return_condition', scope: 'a', need: ['odometer', 'fuel_level'], num: ['odometer', 'fuel_level'], status: 'submitted', once: true }));
+  sec('post', '/assignments/:id/maintenance-report', cr({ kind: 'maintenance_report', scope: 'a', need: ['description'], status: 'open', files: 'optional' }));
+  sec('get', '/assignments/:id/completion-summary', H.completion); sec('post', '/assignments/:id/close-out', H.closeOut); sec('get', '/assignments/:id/close-out-status', H.closeOutStatus);
+  sec('get', '/assignments/:id/delivered-cargo', H.deliveredCargo); sec('get', '/assignments/:id/rating', H.rating);
+  sec('get', '/performance', H.performance); sec('get', '/performance/details', async (q, s) => { await H.driverOf(q); ok(s, { metrics: [{ key: 'on_time', label: 'On-time delivery' }, { key: 'acceptance_rate', label: 'Trip acceptance rate' }, { key: 'incidents', label: 'Incidents reported' }, { key: 'rating', label: 'Customer rating' }] }); });
+  sec('get', '/trips/history', H.history);
+  // 17 Earnings
+  sec('get', '/earnings/summary', H.earningsSummary); sec('get', '/earnings/trips', H.earningsTrips); sec('get', '/earnings/trips/:id', H.earningsTrip); sec('get', '/allowances', H.allowances);
+  sec('get', '/payments/pending', H.paymentsPending); sec('get', '/payments/history', H.paymentsHistory); sec('get', '/payments/:id', H.paymentShow);
+  sec('post', '/advances', H.moneyRequest('advance', ['reason'])); sec('get', '/advances', H.lister('advance', 'd'));
+  sec('post', '/reimbursements', H.moneyRequest('reimbursement', ['assignment_id'])); sec('get', '/reimbursements', H.lister('reimbursement', 'd'));
+  sec('post', '/settlements/request', H.moneyRequest('settlement')); sec('get', '/settlements', H.lister('settlement', 'd'));
+  // 18 Messages
+  sec('get', '/conversations', H.conversations); sec('get', '/conversations/:id/messages', H.messages); sec('post', '/conversations/:id/messages', H.send); sec('post', '/conversations/:id/attachments', H.attach); sec('post', '/conversations/:id/read', H.convRead);
+  sec('get', '/announcements', H.announcements); sec('get', '/announcements/:id', H.announcement);
+  // 19 Support
+  sec('get', '/support/contacts', async (q, s) => { await H.driverOf(q); ok(s, { contacts: M.supportContacts, phone: process.env.SUPPORT_PHONE || null, emergency: M.emergencyContacts }); });
+  sec('get', '/support/tickets', H.tickets); sec('post', '/support/tickets', H.ticketCreate); sec('get', '/support/tickets/:id', H.ticketShow); sec('post', '/support/tickets/:id/replies', H.ticketReply); sec('post', '/support/tickets/:id/attachments', H.ticketAttach);
+  pub('get', '/master/ticket-categories', H.master('ticketCategories'));
+  sec('get', '/help/articles', H.helpArticles); sec('get', '/help/faqs', async (q, s) => { await H.driverOf(q); ok(s, M.faqs); }); sec('get', '/help/videos', async (q, s) => { await H.driverOf(q); ok(s, M.videos); }); sec('get', '/help/about', async (q, s) => { await H.driverOf(q); ok(s, M.about); });
+  // 20 Settings & security
+  sec('get', '/settings', H.settings.get); sec('put', '/settings', H.settings.put); sec('get', '/settings/permissions', H.permissionsGet); sec('post', '/settings/permissions', H.permissionsPost); sec('get', '/settings/privacy', H.privacy);
+  sec('put', '/security/password', H.changePassword); sec('put', '/security/pin', H.changePin); sec('put', '/security/biometric', H.securityToggle); sec('put', '/security/2fa', H.securityToggle);
+  sec('get', '/sessions', async (q, s) => { await H.driverOf(q); return AC.sessions(q, s); }); sec('delete', '/sessions/:id', async (q, s) => { await H.driverOf(q); return AC.terminateSession(q, s); });
+  sec('get', '/sync/status', H.syncStatus); sec('post', '/sync/retry', H.syncRetry); sec('post', '/diagnostics/logs', H.diagnostics); sec('post', '/account/deactivation-request', H.deactivation);
+  r.get('/files/:token', wrap(H.download));
+  return r;
+};

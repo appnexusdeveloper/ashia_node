@@ -1,0 +1,14 @@
+<div class="kpis">
+<% for (const k of b['items']) { %>
+    <% const [dir, dtxt] = Fmt.delta(k['delta']); %>
+    <div class="kpi kpi-<%= k['color'] %>">
+        <div class="tile"><%- icon(k['icon']) %></div>
+        <div>
+            <div class="lb"><%= k['label'] %></div>
+            <div class="vl" <% if ([...String(k['value'])].length > 9) { %> style="font-size:21px" <% } %>><%= k['value'] %></div>
+            <% if (dtxt !== '') { %><div class="dl <%= dir %>"><% if (dir === 'up') { %>▲<% } else if (dir === 'down') { %>▼<% } %> <%= dtxt %></div><% } %>
+        </div>
+        <%- icon(k['icon'], {class: 'ghost'}) %>
+    </div>
+<% } %>
+</div>

@@ -1,0 +1,18 @@
+<%
+    // November 2026 starts on a Sunday; today = Nov 10
+    const byDay = {};
+    for (const e of b['events']) { (byDay[e['d']] = byDay[e['d']] || []).push(e); }
+%>
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3>
+        <div class="flex gap-2"><button class="btn btn-sm"><%- icon('chevron-left', {style: 'width:14px;height:14px'}) %></button><button class="btn btn-sm">Today</button><button class="btn btn-sm"><%- icon('chevron-right', {style: 'width:14px;height:14px'}) %></button></div>
+    </div>
+    <div class="cal">
+        <% for (const d of ['Sun','Mon','Tue','Wed','Thu','Fri','Sat']) { %><div class="dow"><%= d %></div><% } %>
+        <% for (let i = 1; i <= 35; i++) { const d = i <= 30 ? i : null; %>
+            <div class="day <%= d === 10 ? 'today' : '' %> <%= d ? '' : 'out' %>">
+                <% if (d) { %><b><%= d %></b><% for (const e of (byDay[d] ?? [])) { %><div class="ev <%= e['c'] %>"><%= e['t'] %></div><% } %> <% } else { %><b><%= i - 30 %></b><% } %>
+            </div>
+        <% } %>
+    </div>
+</div>

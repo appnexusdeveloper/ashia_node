@@ -1,0 +1,65 @@
+<%
+    // Cache::remember('notifications.' . (auth()->id() ?? 0), 60, ...)
+    const __nKey = 'notifications.' + ((auth_user && auth_user.id) || 0);
+    const __nCache = (globalThis.__ashiaNoteCache = globalThis.__ashiaNoteCache || new Map());
+    let notes;
+    const __hit = __nCache.get(__nKey);
+    if (__hit && __hit.exp > Date.now()) {
+        notes = __hit.v;
+    } else {
+        const ExecutiveDashboard = require('../services/ExecutiveDashboard');
+        notes = await (await ExecutiveDashboard.make({ query: {} }, auth_user)).alerts();
+        __nCache.set(__nKey, { v: notes, exp: Date.now() + 10000 });
+    }
+    const realNotes = notes.filter((n) => n[0] !== 'All clear');
+    const __read = Object.assign({}, session('read_notes') || {});
+    const __sig = (n) => n[0] + '|' + n[1];
+    try {
+        const __uid = (auth_user && auth_user.id) || 0; const __sha = require('node:crypto');
+        const __rows = await require('../models').sequelize.query('SELECT key FROM portal_settings WHERE key LIKE :p AND value = :v', { replacements: { p: 'notif_read.' + __uid + '.%', v: true }, type: 'SELECT' });
+        const __done = new Set(__rows.map((r) => r.key));
+        for (const n of realNotes) if (__done.has('notif_read.' + __uid + '.' + __sha.createHash('sha1').update(__sig(n)).digest('hex'))) __read[__sig(n)] = true;
+    } catch (e) { /* fall back to session only */ }
+    const unread = realNotes.filter((n) => !__read[__sig(n)]);
+    const __uname = (auth_user && auth_user.name) || 'Gyan Jaiswal';
+    const __role = (Access.ROLES[(auth_user && auth_user.role) || 'super_admin'] || {})['label'] ?? 'Super Admin';
+%>
+<header class="topbar">
+    <button class="icon-btn" id="sb-toggle" type="button" aria-label="Menu" style="color:#123B78"><%- icon('menu', {style: 'width:24px;height:24px'}) %></button>
+    <div class="tb-title"><b>Super Admin / Head Office Portal</b><small>Enterprise Logistics Management System</small></div>
+    <div class="tb-search"><%- icon('search') %><input type="search" id="gsearch" autocomplete="off" data-url="<%= route('search') %>" aria-label="Global search" placeholder="Search shipments, bookings, customers, vehicles, drivers..."><div id="gsearch-res" class="dd-menu" hidden style="display:none;position:absolute;top:48px;left:0;right:0;max-height:360px;overflow:auto;padding:0"></div></div>
+    <div class="flex items-center gap-2 ml-auto">
+        <%- await include('partials/lang') %>
+        <div class="dd">
+            <button class="icon-btn" data-dd type="button" aria-label="Notifications"><%- icon('bell', {style: 'width:22px;height:22px'}) %><% if (unread.length) { %><span class="badge-dot"><%= unread.length %></span><% } %></button>
+            <div class="dd-menu" style="width:340px;padding:0">
+                <div style="padding:12px 14px;font-weight:700;border-bottom:1px solid var(--line);display:flex;justify-content:space-between">Notifications <span><% if (unread.length) { %><a class="link" href="/admin/notifications/read?<%= unread.map((n) => 'all=' + encodeURIComponent(__sig(n))).join('&') %>&m=dashboard&s=business-alerts" style="margin-right:10px">Mark all read</a><% } %><a class="link" href="<%= route('screen', ['dashboard','business-alerts']) %>">View all</a></span></div>
+                <% if (unread.length) { for (const [t, s, ti, c, i, lnk] of unread) { %>
+                    <a href="/admin/notifications/read?sig=<%= encodeURIComponent(__sig([t, s])) %>&m=<%= (lnk || ['dashboard','business-alerts'])[0] %>&s=<%= (lnk || ['dashboard','business-alerts'])[1] %>" style="display:flex;gap:10px;padding:11px 14px;border-bottom:1px solid #edf2fa;<%= __read[__sig([t, s])] ? 'opacity:.55' : '' %>">
+                        <span class="ico-circle <%= c %>" style="width:34px;height:34px"><%- icon(i, {style: 'width:16px;height:16px'}) %></span>
+                        <span style="flex:1"><b style="font-size:13px"><%= t %></b><small style="display:block;color:var(--muted)"><%= s %></small></span><small style="color:#8a9bb8"><%= ti %></small>
+                    </a>
+                <% } } else { %>
+                    <div style="padding:22px 14px;color:var(--muted);text-align:center">You're all caught up.</div>
+                <% } %>
+            </div>
+        </div>
+        <a class="icon-btn" href="<%= route('screen', ['support','support-dashboard']) %>" aria-label="Help"><%- icon('circle-help', {style: 'width:22px;height:22px'}) %></a>
+        <button class="icon-btn" id="fs" type="button" aria-label="Fullscreen"><%- icon('maximize', {style: 'width:22px;height:22px'}) %></button>
+        <div class="dd">
+            <button class="user-btn" data-dd type="button">
+                <span class="avatar" style="width:42px;height:42px"><%= Mock.initials(__uname) %></span>
+                <span style="text-align:left;line-height:1.2"><b style="display:block;font-size:14px"><%= __uname %></b><small style="color:var(--blue);font-weight:600"><%= __role %></small></span>
+                <%- icon('chevron-down', {style: 'width:14px;height:14px'}) %>
+            </button>
+            <div class="dd-menu">
+                <a href="<%= route('screen', ['hr','employee-profile']) %>"><%- icon('user') %> My Profile</a>
+                <a href="<%= route('screen', ['users','security-policies']) %>"><%- icon('shield') %> Security & 2FA</a>
+                <a href="<%= route('screen', ['master','system-settings']) %>"><%- icon('settings') %> Settings</a>
+                <a href="<%= route('expired') %>"><%- icon('timer-off') %> Preview: Session Expired</a>
+                <a href="<%= route('denied') %>"><%- icon('lock') %> Preview: Access Denied</a>
+                <form method="POST" action="<%= route('logout') %>"><%- csrf_field() %><button style="color:var(--red)"><%- icon('log-out') %> Sign out</button></form>
+            </div>
+        </div>
+    </div>
+</header>

@@ -1,0 +1,65 @@
+<% const __f = (x) => String(Number(Number(x).toPrecision(14))); /* PHP echo float: precision=14 */ %>
+<svg viewBox="<%= (locals.fit ?? 'meet') === 'slice' ? '60 0 400 420' : '0 0 600 420' %>" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+        <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d4e4f9"/><stop offset="1" stop-color="#c3d8f4"/></linearGradient>
+        <filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="2" stdDeviation="2" flood-color="#123B78" flood-opacity=".25"/></filter>
+    </defs>
+    <rect x="-2000" y="-2000" width="5000" height="5000" fill="#cfe0f6"/>
+    <rect width="600" height="420" fill="url(#sea)"/>
+    <%# land (extends beyond the viewBox so wide containers stay filled) %>
+    <path d="M118 -900H1800V900H215L210 420L190 372L150 330L118 290L92 250L60 222L22 200L0 178V130L55 108L84 62Z" fill="#f1f5fc" stroke="#c4d4ec" stroke-width="1.5"/>
+    <%# country borders %>
+    <g fill="none" stroke="#cbd9ee" stroke-width="1.4">
+        <path d="M84 62L150 96L200 90L230 120L222 160L190 180L150 200L110 190L84 160"/>
+        <path d="M200 90L260 100L300 150L330 150L370 120L430 120L450 200L420 260L330 280L270 250L222 160"/>
+        <path d="M150 200L170 250L214 270L270 250"/>
+        <path d="M118 290L170 250M214 270L240 330L330 280M240 330L210 420"/>
+        <path d="M60 222L110 190"/>
+    </g>
+    <g font-family="Inter,sans-serif" font-size="13" font-weight="600" fill="#1e2b45">
+        <text x="74" y="140">Nigeria</text><text x="270" y="64">Chad</text><text x="125" y="212">Cameroon</text>
+        <text x="312" y="168">C.A.R</text><text x="100" y="262">Gabon</text><text x="168" y="302">Congo</text>
+        <text x="360" y="268">DRC</text><text x="168" y="384">Angola</text>
+    </g>
+    <% if (locals.pins !== undefined && locals.pins !== null) { %>
+        <%# data-driven: one pin per branch (colour = delivery health), dashed lines = active shipments between branches %>
+        <g fill="none" stroke="#1765C0" stroke-linecap="round" stroke-dasharray="5 4">
+            <% for (const r of locals.routes) { %>
+                <path d="M<%= r['x1'] %> <%= r['y1'] %>Q<%= __f((r['x1'] + r['x2']) / 2) %> <%= Math.min(r['y1'], r['y2']) - 30 %> <%= r['x2'] %> <%= r['y2'] %>" stroke-width="<%= __f(Math.min(4, 1.5 + r['count'] / 3)) %>"><title><%= r['label'] %>: <%= r['count'] %> active</title></path>
+            <% } %>
+        </g>
+        <g filter="url(#sh)" font-family="Inter,sans-serif" font-size="10" font-weight="700" fill="#1e2b45">
+            <% for (const pin of locals.pins) { %>
+                <g transform="translate(<%= pin['x'] %>,<%= pin['y'] %>)"><title><%= pin['name'] %> — <%= pin['total'] %> shipments, <%= pin['active'] %> active, <%= pin['delayed'] %> delayed</title>
+                    <path d="M0 0C-10-14-12-26-0-26C12-26 10-14 0 0Z" fill="<%= pin['color'] %>"/><circle cy="-19" r="4" fill="#fff"/>
+                    <text y="12" text-anchor="middle" stroke="#fff" stroke-width="3" paint-order="stroke"><%= pin['city'] %></text>
+                </g>
+            <% } %>
+        </g>
+    <% } else { %>
+    <%# routes %>
+    <g fill="none" stroke="#1765C0" stroke-width="2" stroke-dasharray="5 4" stroke-linecap="round">
+        <path d="M88 202C120 160 190 150 232 118"/>
+        <path d="M88 202C150 232 220 214 282 168C320 140 340 140 372 150"/>
+        <path d="M88 202C110 260 140 300 168 318"/>
+        <path d="M168 318C250 300 300 330 320 330"/>
+        <path d="M372 150C400 190 380 250 330 300"/>
+    </g>
+    <%# pins %>
+    <g filter="url(#sh)">
+        <% for (const [x, y] of [[88,202],[168,318],[332,326],[374,152]]) { %>
+            <g transform="translate(<%= x %>,<%= y %>)"><path d="M0 0C-10-14-12-26-0-26C12-26 10-14 0 0Z" fill="#E5484D"/><circle cy="-19" r="4" fill="#fff"/></g>
+        <% } %>
+        <% for (const [x, y] of [[232,118],[282,168],[320,326]]) { %>
+            <g transform="translate(<%= x %>,<%= y %>)"><circle r="13" fill="#22A559" stroke="#fff" stroke-width="2.5"/><path d="M-6 -3h8v6h-8zM2 -1h3l2 2v2h-5z" fill="#fff"/></g>
+        <% } %>
+        <g transform="translate(126,118)"><circle r="12" fill="#1765C0" stroke="#fff" stroke-width="2.5"/><path d="M-5 -3h7v6h-7zM2 -1h3l2 2v2h-5z" fill="#fff"/></g>
+        <g transform="translate(372,262)"><circle r="12" fill="#22A559" stroke="#fff" stroke-width="2.5"/><path d="M-5 -3h7v6h-7zM2 -1h3l2 2v2h-5z" fill="#fff"/></g>
+    </g>
+    <% } %>
+    <% if (!empty(locals.live)) { %>
+        <% for (const [x, y] of [[150,150],[250,100],[300,200],[340,170],[190,300],[260,310],[400,200],[110,240]]) { %>
+            <circle cx="<%= x %>" cy="<%= y %>" r="4" fill="#F5B800" class="pulse"/><circle cx="<%= x %>" cy="<%= y %>" r="4" fill="#F5B800" stroke="#fff" stroke-width="1.5"/>
+        <% } %>
+    <% } %>
+</svg>

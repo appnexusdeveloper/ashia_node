@@ -1,0 +1,168 @@
+<%
+    const php = require('../utils/compat');
+    const ExecutiveDashboard = require('../services/ExecutiveDashboard');
+    const dash = locals.dash ?? await ExecutiveDashboard.make({ query: request.query() }, auth_user);
+    const D = await dash.data();
+    const icons = { 'Total Shipments': ['truck', 'blue'], 'Total Bookings': ['calendar-check', 'green'], 'Total Revenue': ['coins', 'yellow'], 'Active Vehicles': ['truck', 'purple'], 'Active Drivers': ['user', 'sky'], 'Active Transporters': ['users', 'pink'] };
+    const kpis = { t: 'kpis', span: 12, items: [] };
+    for (const [label, [val, delta]] of Object.entries(D['kpis'])) {
+        kpis['items'].push({ label: label, value: val, delta: delta, icon: icons[label][0], color: icons[label][1] });
+    }
+    const svc = D['services'];
+    const totalShip = D['totalShipments'];
+    const trend = D['trend'];
+    const donut = totalShip > 0
+        ? { labels: svc.map((x) => x[0]), data: svc.map((x) => x[3]), colors: svc.map((x) => x[2]) }
+        : { labels: ['No shipments'], data: [1], colors: ['#e8eef8'] };
+    const st = D['status'];
+    const noData = (msg) => '<div style="position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:0 12px;color:var(--muted);font-weight:600;font-size:13px;background:rgba(255,255,255,.75);border-radius:10px">' + e(msg) + '</div>';
+%>
+<div style="display:flex;flex-direction:column;gap:18px">
+    <%- await include('blocks/kpis', {b: kpis}) %>
+
+    <div class="grid12">
+        <%# Map %>
+        <div class="span-5"><div class="card" style="height:100%;display:flex;flex-direction:column">
+            <div class="card-h"><h3>Shipment Coverage & Live Operations</h3></div>
+            <div class="card-b exec-map" style="flex:1;display:grid;grid-template-columns:1fr 128px;gap:12px">
+                <div class="map" style="min-height:380px"><%- await include('partials/map-svg', {live: false, fit: 'slice', pins: D['map']['pins'], routes: D['map']['routes']}) %><div class="map-zoom"><button>+</button><button>−</button></div></div>
+                <div class="exec-stats" style="display:grid;gap:10px;align-content:start">
+                    <% for (const [l, v, i, c, bg] of [['In Transit', st['In Transit'], 'truck', '#1765C0', '#e1edfd'], ['Delivered', st['Delivered'], 'circle-check', '#22A559', '#dff5e7'], ['Delayed', st['Delayed'], 'triangle-alert', '#E5484D', '#ffe7e8'], ['At Risk', st['At Risk'], 'clock', '#F59E0B', '#fff1d9']]) { %>
+                        <div class="sbox" style="flex-direction:column;align-items:flex-start;gap:4px;padding:12px">
+                            <small style="display:flex;align-items:center;gap:6px"><span class="ico-circle" style="width:26px;height:26px;background:<%= bg %>;color:<%= c %>"><%- icon(i, {style: 'width:14px;height:14px'}) %></span><%= l %></small>
+                            <b <% if (l === 'At Risk') { %>title="In Transit shipments due within a day or overdue (a subset of In Transit)"<% } %>><%= php.number_format(v) %></b>
+                        </div>
+                    <% } %>
+                </div>
+            </div>
+        </div></div>
+
+        <%# Trend + metrics %>
+        <div class="span-4" style="display:flex;flex-direction:column;gap:18px">
+            <div class="card">
+                <div class="card-h"><h3>Shipment Trend</h3>
+                    <div class="flex gap-3 text-xs" style="font-weight:600"><span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:#1765C0"></i>Shipments</span><span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:#F5B800"></i>Bookings</span></div></div>
+                <div class="card-b"><div style="height:200px;position:relative"><canvas data-chart='<%- php.blade_json(trend) %>'></canvas><%- trend['empty'] ? noData('No shipments or bookings in this period') : '' %></div></div>
+            </div>
+            <div class="card">
+                <div class="card-h"><h3>Key Business Metrics</h3></div>
+                <div class="card-b exec-metrics" style="display:grid;grid-template-columns:repeat(2,1fr);gap:10px">
+                    <% for (const [l, v, i, c, bg] of D['metrics']) { %>
+                        <div class="metric">
+                            <span class="ico-circle" style="width:38px;height:38px;background:<%= bg %>;color:<%= c %>"><%- icon(i) %></span>
+                            <div><small><%= l %></small><b><%= v %></b></div>
+                        </div>
+                    <% } %>
+                </div>
+            </div>
+        </div>
+
+        <%# Service donut + revenue %>
+        <div class="span-3" style="display:flex;flex-direction:column;gap:18px">
+            <div class="card">
+                <div class="card-h"><h3>Shipments by Service</h3></div>
+                <div class="card-b">
+                    <div style="position:relative;width:168px;height:168px;margin:0 auto 10px">
+                        <canvas data-donut='<%- php.blade_json(donut) %>'></canvas>
+                        <div style="position:absolute;inset:0;display:grid;place-items:center;text-align:center;pointer-events:none"><div><b style="font-size:22px;font-weight:800;color:#14213d"><%= php.number_format(totalShip) %></b><small style="display:block;color:var(--muted);font-weight:600">Shipments</small></div></div>
+                    </div>
+                    <% for (const s of svc) { %>
+                        <div class="flex items-center gap-2" style="padding:3px 0;font-size:12.5px"><i style="width:9px;height:9px;border-radius:99px;background:<%= s[2] %>"></i><%= s[0] %><b style="margin-left:auto" title="<%= php.number_format(s[3]) %> shipments"><%= Number(s[1]) + 0 %>%</b></div>
+                    <% } %>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-h"><h3>Revenue by Service (USD)</h3></div>
+                <div class="card-b">
+                    <% if (D['revenueByService'] === null) { %><div style="color:var(--muted);padding:10px 0">Revenue figures are restricted for your role.</div><% } %>
+                    <% for (const r of (D['revenueByService'] ?? [])) { %>
+                        <div class="hb" style="grid-template-columns:18px 1fr 66px 34px;padding:6px 0">
+                            <%- icon(r[4], {style: 'color:' + r[5] + ';width:16px;height:16px'}) %>
+                            <div><div style="font-weight:600;margin-bottom:3px"><%= r[0] %></div><div class="bar"><i style="width:<%= r[3] %>%;background:<%= r[5] %>"></i></div></div>
+                            <b style="text-align:right;font-size:12px"><%= r[1] %></b><span style="color:var(--muted);font-size:11.5px"><%= r[2] %></span>
+                        </div>
+                    <% } %>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="grid12">
+        <div class="span-5">
+            <div class="card" style="height:100%">
+                <div class="card-h"><h3>Recent Shipments</h3></div>
+                <div class="tbl-wrap"><table class="tbl compact wrap">
+                    <thead><tr><th>Shipment No.</th><th>Customer</th><th>Route</th><th>Service</th><th>Status</th><th>ETA</th></tr></thead>
+                    <tbody>
+                    <% if (D['recent'].length) { for (const r of D['recent']) { %>
+                        <tr><% for (const [ci, v] of r.entries()) { %><td><%- await include('blocks/cell', {type: ({0: 'link', 4: 'status'})[ci] ?? 'text', v: v}) %></td><% } %></tr>
+                    <% } } else { %>
+                        <tr><td colspan="6" style="text-align:center;padding:34px;color:var(--muted)">No shipments for the selected filters.</td></tr>
+                    <% } %>
+                    </tbody>
+                </table></div>
+            </div>
+        </div>
+        <div class="span-4">
+            <div class="card" style="height:100%">
+                <div class="card-h"><h3>Branch Performance (Top 5)</h3></div>
+                <div class="tbl-wrap"><table class="tbl compact">
+                    <thead><tr><th>Branch</th><th>Shipments</th><th>Revenue (USD)</th><th>Growth</th></tr></thead>
+                    <tbody>
+                    <% if (D['branches'].length) { for (const r of D['branches']) { %>
+                        <tr><td><%= r['name'] %></td><td><%= php.number_format(r['shipments']) %></td><td><%= r['revenue'] === null ? '—' : Fmt.money(r['revenue']) %></td>
+                            <td><span class="dl <%= r['growth'][1] %>" style="font-weight:700"><%= r['growth'][0] %></span></td></tr>
+                    <% } } else { %>
+                        <tr><td colspan="4" style="text-align:center;padding:34px;color:var(--muted)">No branches for the selected filters.</td></tr>
+                    <% } %>
+                    </tbody>
+                </table></div>
+            </div>
+        </div>
+        <div class="span-3">
+            <%- await include('blocks/alerts', {b: B.alerts('Business Alerts & Notifications', D['alerts'])}) %>
+        </div>
+    </div>
+
+    <div class="grid12">
+        <div class="span-6">
+            <div class="card" style="height:100%">
+                <div class="card-h"><h3>Revenue Trend (USD)</h3></div>
+                <div class="card-b"><div style="height:220px;position:relative">
+                    <% if (D['revenueTrend'] === null) { %>
+                        <%- noData('Revenue figures are restricted for your role.') %>
+                    <% } else { %>
+                        <canvas data-chart='<%- php.blade_json(D['revenueTrend']) %>'></canvas><%- D['revenueTrend']['empty'] ? noData('No invoiced revenue in this period') : '' %>
+                    <% } %>
+                </div></div>
+            </div>
+        </div>
+        <div class="span-6">
+            <div class="card" style="height:100%">
+                <div class="card-h"><h3>Country-wise Performance</h3></div>
+                <div class="tbl-wrap"><table class="tbl compact">
+                    <thead><tr><th>Country</th><th>Branches</th><th>Bookings</th><th>Shipments</th><th>Revenue (USD)</th></tr></thead>
+                    <tbody>
+                    <% if (D['countries'].length) { for (const r of D['countries']) { %>
+                        <tr><td><%= r['country'] %></td><td><%= r['branches'] %></td><td><%= php.number_format(r['bookings']) %></td><td><%= php.number_format(r['shipments']) %></td><td><%= r['revenue'] === null ? '—' : Fmt.money(r['revenue']) %></td></tr>
+                    <% } } else { %>
+                        <tr><td colspan="5" style="text-align:center;padding:34px;color:var(--muted)">No countries for the selected filters.</td></tr>
+                    <% } %>
+                    </tbody>
+                </table></div>
+            </div>
+        </div>
+    </div>
+
+    <%- await include('blocks/customer_app_panels', {}) %>
+
+    <div class="card qa">
+        <h3><%- icon('zap', {style: 'color:#F5B800;fill:#F5B800;width:26px;height:26px'}) %> Quick Actions</h3>
+        <a class="btn btn-primary" href="<%= route('screen', ['bookings', 'create-booking']) %>"><%- icon('plus') %> Create Booking</a>
+        <a class="btn" href="<%= route('screen', ['dispatch', 'vehicle-allocation']) %>"><%- icon('truck', {style: 'color:#1765C0'}) %> Assign Shipment</a>
+        <a class="btn" href="<%= route('screen', ['customers', 'customer-directory']) %>"><%- icon('user-plus', {style: 'color:#1765C0'}) %> Add Customer</a>
+        <a class="btn" href="<%= route('screen', ['transporters', 'transporter-onboarding']) %>"><%- icon('building-2', {style: 'color:#1765C0'}) %> Add Transporter</a>
+        <a class="btn" href="<%= route('screen', ['fleet', 'vehicle-registration']) %>"><%- icon('truck', {style: 'color:#1765C0'}) %> Add Vehicle</a>
+        <a class="btn" href="<%= route('screen', ['reports', 'report-builder']) %>"><%- icon('bar-chart-3', {style: 'color:#1765C0'}) %> Generate Report</a>
+    </div>
+</div>

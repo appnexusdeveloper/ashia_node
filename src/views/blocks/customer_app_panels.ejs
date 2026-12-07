@@ -1,0 +1,54 @@
+<%
+  const CAD = require('../services/CustomerAppDashboard');
+  const X = await CAD.data();
+  const f = (n, c) => Number(n || 0).toLocaleString('en-US') + ' ' + (c || 'XAF');
+  const pill = (s) => ({ Pending: 'amber', 'Under Review': 'amber', Approved: 'blue', Confirmed: 'green', Success: 'green', Paid: 'green', 'Partially Paid': 'amber', Unpaid: 'red', Failed: 'red', Cancelled: 'red', Rejected: 'red' }[s] || 'blue');
+  const stat = (label, value, sub) => '<div style="flex:1;min-width:110px"><div style="font-size:12px;color:var(--muted);font-weight:600">' + label + '</div><div style="font-size:22px;font-weight:800;color:#123B78">' + value + '</div>' + (sub ? '<div style="font-size:11px;color:var(--muted)">' + sub + '</div>' : '') + '</div>';
+%>
+<div class="grid12">
+  <div class="span-6"><div class="card" style="height:100%">
+    <div class="card-h"><h3>Pending Approvals</h3><a class="link" href="<%= route('screen', ['bookings', 'booking-approval']) %>">Review all</a></div>
+    <div class="card-b">
+      <div style="display:flex;gap:12px;margin-bottom:10px"><%- stat('Awaiting approval', X.approvals.count, 'bookings in Pending') %></div>
+      <% if (!X.approvals.recent.length) { %><div class="muted">Nothing waiting for approval.</div><% } else { %>
+      <table class="tbl" style="width:100%"><thead><tr><th>Booking</th><th>Service</th><th>Route</th><th>Amount</th></tr></thead><tbody>
+        <% for (const r of X.approvals.recent) { %><tr><td><b><%= r.number %></b></td><td><%= r.service %></td><td><%= r.origin %> → <%= r.destination %></td><td><%= r.amount > 0 ? f(r.amount, r.currency) : 'Quote' %></td></tr><% } %>
+      </tbody></table><% } %>
+    </div>
+  </div></div>
+
+  <div class="span-6"><div class="card" style="height:100%">
+    <div class="card-h"><h3>Quote Requests</h3><a class="link" href="<%= route('screen', ['pricing', 'quotation-approval']) %>">Price &amp; send</a></div>
+    <div class="card-b">
+      <div style="display:flex;gap:12px;margin-bottom:10px"><%- stat('Waiting for a price', X.quotes.waiting, 'Pending / Under Review') %><%- stat('Quoted', X.quotes.quoted, 'awaiting customer') %><%- stat('Accepted', X.quotes.accepted) %></div>
+      <% if (!X.quotes.recent.length) { %><div class="muted">No quote requests waiting.</div><% } else { %>
+      <table class="tbl" style="width:100%"><thead><tr><th>Quote</th><th>Customer</th><th>Booking</th><th>Route</th></tr></thead><tbody>
+        <% for (const r of X.quotes.recent) { %><tr><td><b><%= r.number %></b></td><td><%= r.customer || '—' %></td><td><%= r.booking_no || '—' %></td><td><%= r.route %></td></tr><% } %>
+      </tbody></table><% } %>
+    </div>
+  </div></div>
+</div>
+
+<div class="grid12">
+  <div class="span-6"><div class="card" style="height:100%">
+    <div class="card-h"><h3>Parcel &amp; Express</h3><a class="link" href="<%= route('screen', ['bookings', 'all-bookings']) %>">All bookings</a></div>
+    <div class="card-b">
+      <div style="display:flex;gap:12px;margin-bottom:10px"><%- stat('Parcels', X.parcels.total) %><%- stat('Pending approval', X.parcels.pending) %><%- stat('Parcel revenue', f(X.parcels.revenue)) %></div>
+      <% if (!X.parcels.recent.length) { %><div class="muted">No parcel bookings yet.</div><% } else { %>
+      <table class="tbl" style="width:100%"><thead><tr><th>Booking</th><th>Route</th><th>Weight</th><th>Price</th><th>Status</th></tr></thead><tbody>
+        <% for (const r of X.parcels.recent) { %><tr><td><b><%= r.number %></b></td><td><%= r.origin %> → <%= r.destination %></td><td><%= r.weight_kg %> kg</td><td><%= f(r.amount, r.currency) %></td><td><span class="pill <%= pill(r.status) %>"><%= r.status %></span></td></tr><% } %>
+      </tbody></table><% } %>
+    </div>
+  </div></div>
+
+  <div class="span-6"><div class="card" style="height:100%">
+    <div class="card-h"><h3>Payments</h3><a class="link" href="<%= route('screen', ['payments', 'transactions']) %>">Transactions</a></div>
+    <div class="card-b">
+      <div style="display:flex;gap:12px;margin-bottom:10px"><%- stat('Collected', f(X.payments.collected)) %><%- stat('Outstanding', f(X.payments.due)) %><%- stat('Paid / Partial / Unpaid', X.payments.paid + ' / ' + X.payments.partial + ' / ' + X.payments.unpaid, 'bookings') %></div>
+      <% if (!X.payments.recent.length) { %><div class="muted">No payments yet.</div><% } else { %>
+      <table class="tbl" style="width:100%"><thead><tr><th>Payment</th><th>Booking</th><th>Method</th><th>Amount</th><th>Status</th></tr></thead><tbody>
+        <% for (const r of X.payments.recent) { %><tr><td><b><%= r.number %></b></td><td><%= r.booking_no || '—' %></td><td><%= r.method %></td><td><%= f(r.amount) %></td><td><span class="pill <%= pill(r.status) %>"><%= r.status %></span></td></tr><% } %>
+      </tbody></table><% } %>
+    </div>
+  </div></div>
+</div>

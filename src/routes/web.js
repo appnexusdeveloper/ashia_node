@@ -1,0 +1,240 @@
+'use strict';
+/**
+ * Port of routes/web.php - identical URLs, names, middleware and registration ORDER (Laravel matches first-registered-wins).
+ * Every route is also recorded in routes/registry.js (name -> uri) for route().
+ *
+ * Middleware mapping: 'auth' => middleware/auth.js#auth; PortalAccess => middleware/PortalAccess.js;
+ * 'can.do:x' => middleware/EnsureAbility.js; 'throttle:N,M' => middleware/throttle.js.
+ * (PortalAccess is applied per route, not per group, because it reads req.params.module - Express params exist only on the matched route.)
+ */
+const express = require('express');
+const registry = require('./registry');
+const { auth } = require('../middleware/auth');
+const portalAccess = require('../middleware/PortalAccess');
+const ensureAbility = require('../middleware/EnsureAbility');
+const throttle = require('../middleware/throttle');
+const notFound = require('../middleware/notFound');
+
+const AuthController = require('../controllers/AuthController');
+const ScreenController = require('../controllers/ScreenController');
+const DatasetController = require('../controllers/Api/DatasetController');
+
+/** Controllers owned by another agent: loaded lazily so a missing/broken module only affects its own routes. */
+function lazy(modPath) {
+  let mod = null;
+  const load = () => { if (!mod) mod = require(modPath); return mod; };
+  return new Proxy({}, { get: (_, action) => (req, res, next) => { const c = load(); if (typeof c[action] !== 'function') throw new Error(`${modPath}.${action} is not implemented`); return c[action](req, res, next); } });
+}
+const DataController = lazy('../controllers/DataController');
+const WorkflowController = lazy('../controllers/WorkflowController');
+
+const router = express.Router();
+
+const toExpress = (uri) => uri.replace(/\{(\w+)\}/g, ':$1');
+const bind = (c, action) => (req, res, next) => c[action](req, res, next);
+
+/**
+ * @param methods  'GET' | 'POST' | ...
+ * @param uri      Laravel-style URI ({param})
+ * @param name     route name (or null)
+ * @param handlers middleware... then the final handler
+ */
+function route(method, uri, name, ...handlers) {
+  registry.add({ name, methods: [method], uri, middleware: handlers.length > 1 ? handlers.slice(0, -1).map((h) => h.name || 'mw') : [] });
+  const tag = (req, res, next) => { req.route_name = name; next(); };
+  router[method.toLowerCase()](toExpress(uri), tag, ...handlers);
+}
+
+const view = (name, locals) => (req, res) => res.render(name, typeof locals === 'function' ? locals(req) : (locals || {}));
+
+// ── Step 1: Authentication & secure access
+registry.add({ name: null, methods: ['GET'], uri: '/' });
+router.get('/', (req, res) => res.redirect(registry.to('/login', req)));                          // Route::redirect('/', '/login')
+route('GET', '/login', 'login', view('auth/login'));
+route('POST', '/login', 'login.post', bind(AuthController, 'login'));
+route('POST', '/logout', 'logout', bind(AuthController, 'logout'));
+// Route::middleware('auth')->group(...)
+route('GET', '/2fa', '2fa', auth, bind(AuthController, 'twoFactor'));
+route('POST', '/2fa', '2fa.verify', auth, throttle(10, 1, '2fa.verify'), bind(AuthController, 'verifyTwoFactor'));
+route('POST', '/2fa/resend', '2fa.resend', auth, throttle(3, 1, '2fa.resend'), bind(AuthController, 'resendTwoFactor'));
+route('GET', '/forgot-password', 'forgot', view('auth/forgot'));
+route('POST', '/forgot-password', 'password.email', throttle(5, 1, 'password.email'), bind(AuthController, 'sendResetLink'));
+route('GET', '/reset-password', 'reset', view('auth/reset'));
+route('GET', '/reset-password/{token}', 'password.reset', (req, res) => res.render('auth/reset', { token: req.params.token, email: req.query.email === undefined ? null : req.query.email }));
+route('POST', '/reset-password', 'password.update', throttle(5, 1, 'password.update'), bind(AuthController, 'resetPassword'));
+route('GET', '/session-expired', 'expired', view('auth/expired'));
+route('GET', '/access-denied', 'denied', view('auth/denied'));
+
+// Campaign tracking link (public): records the first click, then forwards to the landing page.
+router.get('/t/:code', async (req, res, next) => {
+  try { const to = await require('../services/Campaigns').click(req.params.code); return to ? res.redirect(to) : next(); } catch (e) { return next(e); }
+});
+
+// ── Portal screens (data-driven; see src/support/screens)
+const A = [auth, portalAccess];                     // Route::prefix('admin')->middleware(['auth', PortalAccess::class])
+route('POST', '/admin/data/{ds}', 'data.store', ...A, ensureAbility('write'), bind(DataController, 'store'));
+route('PUT', '/admin/data/{ds}/{id}', 'data.update', ...A, ensureAbility('write'), bind(DataController, 'update'));
+route('DELETE', '/admin/data/{ds}/{id}', 'data.destroy', ...A, ensureAbility('delete'), bind(DataController, 'destroy'));
+route('POST', '/admin/form/{module}/{screen}', 'form.submit', ...A, ensureAbility('write'), bind(DataController, 'form'));
+route('GET', '/admin/export/dataset/{ds}', 'export.dataset', ...A, bind(DataController, 'exportDataset'));
+route('GET', '/admin/export/screen/{module}/{screen}', 'export.screen', ...A, bind(DataController, 'exportScreen'));
+route('POST', '/admin/block', 'block.save', ...A, ensureAbility('write'), bind(DataController, 'block'));
+route('POST', '/admin/action', 'action.log', ...A, bind(DataController, 'action'));
+route('POST', '/admin/toggle', 'toggle', ...A, ensureAbility('admin'), bind(DataController, 'toggle'));
+route('GET', '/admin/api/{ds}/options', 'api.options', ...A, bind(DatasetController, 'options'));
+route('GET', '/admin/api/{ds}', 'api.index', ...A, bind(DatasetController, 'index'));
+// Route::prefix('workflow')->name('workflow.')
+route('GET', '/admin/driver-reviews/data', 'driver.reviews.data', ...A, bind(require('../controllers/DriverReviewController'), 'index'));
+route('POST', '/admin/driver-payouts/{id}', 'driver.payout', ...A, ensureAbility('write'), bind(require('../controllers/DriverReviewController'), 'payout'));
+route('GET', '/admin/kyc-documents/{id}/file', 'kyc.file', ...A, bind(require('../controllers/KycReviewController'), 'file'));
+route('POST', '/admin/kyc-documents/{id}/decision', 'kyc.decide', ...A, ensureAbility('write'), bind(require('../controllers/KycReviewController'), 'decide'));
+route('POST', '/admin/partner-reviews/{id}/decision', 'partner.reviews.decide', ...A, ensureAbility('write'), bind(require('../controllers/DriverReviewController'), 'partnerDecide'));
+route('POST', '/admin/driver-reviews/{id}/decision', 'driver.reviews.decide', ...A, ensureAbility('write'), bind(require('../controllers/DriverReviewController'), 'decide'));
+route('POST', '/admin/workflow/bookings', 'workflow.booking.store', ...A, bind(WorkflowController, 'storeBooking'));
+route('POST', '/admin/workflow/bookings/{booking}/approve', 'workflow.booking.approve', ...A, bind(WorkflowController, 'approveBooking'));
+route('GET', '/admin/workflow/dispatch/ready', 'workflow.dispatch.ready', ...A, bind(WorkflowController, 'readyForDispatch'));
+route('POST', '/admin/workflow/shipments/{shipment}/dispatch', 'workflow.shipment.dispatch', ...A, bind(WorkflowController, 'dispatch'));
+route('POST', '/admin/workflow/shipments/{shipment}/status', 'workflow.shipment.status', ...A, bind(WorkflowController, 'status'));
+const SO = require('../controllers/OrdersController').staff;
+route('GET', '/admin/orders-api/trade/dashboard', 'ord.trade.dash', ...A, SO.tradeDashboard);
+route('GET', '/admin/orders-api/business/dashboard', 'ord.biz.dash', ...A, SO.businessDashboard);
+route('GET', '/admin/orders-api/trade', 'ord.trade.list', ...A, SO.listTrade);
+route('POST', '/admin/orders-api/trade', 'ord.trade.create', ...A, SO.createTrade);
+route('GET', '/admin/orders-api/trade/{id}', 'ord.trade.get', ...A, SO.getTrade);
+route('PATCH', '/admin/orders-api/trade/{id}', 'ord.trade.update', ...A, SO.updateTrade);
+route('POST', '/admin/orders-api/trade/{id}/stage', 'ord.trade.stage', ...A, SO.stageTrade);
+route('POST', '/admin/orders-api/trade/{id}/reject', 'ord.trade.reject', ...A, SO.rejectTrade);
+route('POST', '/admin/orders-api/trade/{id}/container', 'ord.trade.container', ...A, SO.containerTrade);
+route('POST', '/admin/orders-api/trade/{id}/freight', 'ord.trade.freight', ...A, SO.freightTrade);
+route('POST', '/admin/orders-api/trade/{id}/customs', 'ord.trade.customs', ...A, SO.customsTrade);
+route('POST', '/admin/orders-api/trade/{id}/documents', 'ord.trade.doc', ...A, SO.uploadTradeDoc);
+route('POST', '/admin/orders-api/documents/{id}/verify', 'ord.doc.verify', ...A, SO.verifyDoc);
+route('GET', '/admin/orders-api/documents/{id}/file', 'ord.doc.file', ...A, SO.downloadDoc);
+route('GET', '/admin/orders-api/business/customers', 'ord.biz.customers', ...A, SO.listProfiles);
+route('POST', '/admin/orders-api/business/customers', 'ord.biz.customer.create', ...A, SO.businessCustomer);
+route('PUT', '/admin/orders-api/business/customers/{id}', 'ord.biz.customer.update', ...A, SO.updateProfile);
+route('GET', '/admin/orders-api/transport', 'ord.tr.list', ...A, SO.listTransport);
+route('POST', '/admin/orders-api/transport', 'ord.tr.create', ...A, SO.createTransport);
+route('GET', '/admin/orders-api/transport/{id}', 'ord.tr.get', ...A, SO.getTransport);
+route('PATCH', '/admin/orders-api/transport/{id}', 'ord.tr.update', ...A, SO.updateTransport);
+route('POST', '/admin/orders-api/transport/{id}/stage', 'ord.tr.stage', ...A, SO.stageTransport);
+route('POST', '/admin/orders-api/transport/{id}/reject', 'ord.tr.reject', ...A, SO.rejectTransport);
+route('POST', '/admin/orders-api/transport/{id}/charges', 'ord.tr.charges', ...A, SO.chargesTransport);
+route('POST', '/admin/orders-api/transport/{id}/payments', 'ord.tr.pay', ...A, SO.payTransport);
+route('GET', '/admin/orders-api/transport/{id}/receipts/{no}', 'ord.tr.receipt', ...A, SO.receiptTransport);
+route('POST', '/admin/orders-api/transport/{id}/trips', 'ord.tr.trip', ...A, SO.tripCreate);
+route('POST', '/admin/orders-api/rules', 'ord.rules.create', ...A, SO.createRule);
+route('POST', '/admin/orders-api/rules/{id}/toggle', 'ord.rules.toggle', ...A, SO.toggleRule);
+route('POST', '/admin/orders-api/customs/{id}/submit', 'ord.customs.submit', ...A, SO.submitCustoms);
+route('POST', '/admin/orders-api/compliance/vehicle/{id}', 'ord.comp.vehicle', ...A, SO.vehicleCompliance);
+route('POST', '/admin/orders-api/compliance/driver/{id}', 'ord.comp.driver', ...A, SO.driverCompliance);
+route('POST', '/admin/orders-api/transport/{id}/trips/{trip}/status', 'ord.tr.trip.status', ...A, SO.tripStatus);
+const SF = lazy('../controllers/StaffFreightController');
+route('POST', '/admin/workflow/bookings/{id}/review', 'workflow.booking.review', ...A, bind(SF, 'review'));
+route('POST', '/admin/workflow/bookings/{id}/quotation', 'workflow.booking.quotation', ...A, bind(SF, 'quotation'));
+route('POST', '/admin/quotes/{id}/price', 'admin.quote.price', ...A, async (req, res, next) => {
+  try {
+    const Access = require('../support/Access'); if (!(await Access.can(req.user, 'pricing'))) return res.status(403).json({ message: 'Forbidden.' });
+    res.json(await require('../services/QuotePricing').price(parseInt(req.params.id, 10) || 0, req.body || {}, req.user));
+  } catch (e) { if (e.status) return res.status(e.status).json({ message: e.message, errors: e.errors || {} }); next(e); }
+});
+route('POST', '/admin/quotes/{id}/offer', 'admin.quote.offer', ...A, async (req, res, next) => {
+  try {
+    const Access = require('../support/Access'); if (!(await Access.can(req.user, 'pricing'))) return res.status(403).json({ message: 'Forbidden.' });
+    res.json(await require('../services/QuotePricing').respondOffer(parseInt(req.params.id, 10) || 0, req.body || {}, req.user));
+  } catch (e) { if (e.status) return res.status(e.status).json({ message: e.message, errors: e.errors || {} }); next(e); }
+});
+route('POST', '/admin/workflow/customs/{id}', 'workflow.customs.update', ...A, bind(SF, 'customs'));
+route('POST', '/admin/workflow/shipments/{id}/milestone', 'workflow.shipment.milestone', ...A, bind(SF, 'milestone'));
+route('POST', '/admin/workflow/shipments/{id}/location', 'workflow.shipment.location', ...A, bind(SF, 'location'));
+route('GET', '/customer', 'customer.app', (req, res) => res.sendFile(require('path').join(__dirname, '../../public/customer-app/index.html')));
+route('POST', '/admin/workflow/shipments/{shipment}/deliver', 'workflow.shipment.deliver', ...A, bind(WorkflowController, 'deliver'));
+route('GET', '/admin/workflow/shipments/{shipment}/pod', 'workflow.shipment.pod', ...A, bind(WorkflowController, 'pod'));
+route('GET', '/admin/workflow/shipments/{shipment}/tracking', 'workflow.shipment.tracking', ...A, bind(WorkflowController, 'tracking'));
+route('POST', '/admin/workflow/devices', 'workflow.device.register', ...A, bind(WorkflowController, 'registerDevice'));
+route('POST', '/admin/workflow/loads', 'workflow.load.store', ...A, bind(WorkflowController, 'postLoad'));
+route('POST', '/admin/workflow/loads/{load}/bids', 'workflow.load.bid', ...A, bind(WorkflowController, 'placeBid'));
+route('POST', '/admin/workflow/loads/{load}/award/{bid}', 'workflow.load.award', ...A, bind(WorkflowController, 'awardLoad'));
+route('POST', '/admin/workflow/loads/{load}/cancel', 'workflow.load.cancel', ...A, bind(WorkflowController, 'cancelLoad'));
+route('POST', '/admin/workflow/bids/{bid}/counter', 'workflow.bid.counter', ...A, bind(WorkflowController, 'counterBid'));
+route('POST', '/admin/workflow/bids/{bid}/reject', 'workflow.bid.reject', ...A, bind(WorkflowController, 'rejectBid'));
+// Shipments Management: JSON API + create / edit / detail pages (registered before the generic /admin/{module}/{screen})
+router.use('/admin/shipments-api', require('./shipmentOps'));
+const SP = (mode) => (req, res, next) => ScreenController.shipmentPage(req, res, next, mode);
+route('GET', '/admin/shipments/all-shipments/new', 'shipments.create', ...A, ensureAbility('write'), SP('create'));
+route('GET', '/admin/shipments/all-shipments/{id}/edit', 'shipments.edit', ...A, ensureAbility('write'), SP('edit'));
+route('GET', '/admin/shipments/shipment-details/{id}', 'shipments.show', ...A, SP('detail'));
+// Bookings & Requests: JSON API + detail / edit pages (registered before the generic /admin/{module}/{screen})
+router.use('/admin/bookings-api', require('./bookingOps'));
+const BP = (mode) => (req, res, next) => ScreenController.bookingPage(req, res, next, mode);
+route('GET', '/admin/bookings/booking-details/{id}', 'bookings.show', ...A, BP('detail'));
+route('GET', '/admin/bookings/create-booking/{id}/edit', 'bookings.edit', ...A, ensureAbility('write'), BP('edit'));
+// Customers & Corporate: JSON API + list / new / detail / edit pages (registered before the generic /admin/{module}/{screen})
+router.use('/admin/customers-api', require('./customerMgmt'));
+const CP = (mode) => (req, res, next) => ScreenController.customersPage(req, res, next, mode);
+route('GET', '/admin/customers/{slug}/new', 'customers.create', ...A, ensureAbility('write'), CP('new'));
+route('GET', '/admin/customers/{slug}/{id}/edit', 'customers.edit', ...A, ensureAbility('write'), CP('edit'));
+route('GET', '/admin/customers/{slug}/{id}', 'customers.show', ...A, CP('detail'));
+// Import & Export Management JSON API
+router.use('/admin/ie-api', require('./ieOps'));
+// Transporters & Fleet Partners JSON API (registered before the generic /admin/{module} routes)
+router.use('/admin/fp-api', require('./fleetPartners'));
+// Fleet & Vehicles JSON API + vehicle detail page (registered before the generic /admin/{module}/{screen})
+router.use('/admin/vehicles-api', require('./vehicleOps'));
+route('GET', '/admin/fleet/all-vehicles/{id}', 'fleet.show', ...A, (req, res, next) => ScreenController.fleetPage(req, res, next));
+// Driver Administration JSON API (registered before the generic /admin/{module}/{screen} routes)
+router.use('/admin/driver-api', require('./driverAdmin'));
+// Dispatch & Allocation JSON API (mounted before the generic /admin/{module}/{screen} routes).
+router.use('/admin/dispatch-api', require('./dispatchOps'));
+// Smart Warehouse Management JSON API used by the portal screens (session + CSRF; permissions enforced in the services)
+router.use('/admin/wms/api', require('./wms').build((req, res, next) => {
+  if (!req.user || !req.user.is_active) return res.status(401).json({ success: false, error: { code: 'UNAUTHENTICATED', message: 'Sign in again.' } });
+  req.expectsJson = () => true; req.wmsUser = req.user; return next();
+}));
+// Load Marketplace: JSON API + detail / edit pages (registered before the generic /admin/{module}/{screen})
+router.use('/admin/marketplace-api', require('./marketplaceOps'));
+const MP = (mode) => (req, res, next) => ScreenController.marketplacePage(req, res, next, mode);
+route('GET', '/admin/marketplace/available-loads/{id}', 'marketplace.load', ...A, MP('load'));
+route('GET', '/admin/marketplace/create-load/{id}/edit', 'marketplace.edit', ...A, MP('edit'));
+route('GET', '/admin/marketplace/load-awards/{id}', 'marketplace.award', ...A, MP('award'));
+// International Freight: JSON API + list / new / detail / edit pages (registered before the generic /admin/{module}/{screen})
+router.use('/admin/api/international-freight', require('./intlFreight'));
+const IP = (mode) => (req, res, next) => ScreenController.intlPage(req, res, next, mode);
+route('GET', '/admin/international/{slug}', 'intl.list', ...A, IP('list'));
+route('GET', '/admin/international/{slug}/new', 'intl.create', ...A, ensureAbility('write'), IP('create'));
+route('GET', '/admin/international/{slug}/{id}', 'intl.show', ...A, IP('detail'));
+route('GET', '/admin/international/{slug}/{id}/edit', 'intl.edit', ...A, ensureAbility('write'), IP('edit'));
+const IE = (mode) => (req, res, next) => ScreenController.iePage(req, res, next, mode);
+route('GET', '/admin/trade/order/{id}', 'trade.order', ...A, IE('order'));
+route('GET', '/admin/trade/shipment/{id}', 'trade.shipment', ...A, IE('shipment'));
+// Branches & Regions: JSON API + detail page (registered before the generic /admin/{module}/{screen})
+router.use('/admin/branches-api', require('./branchOps'));
+route('GET', '/admin/branches/branch-directory/{id}', 'branches.show', ...A, (req, res, next) => ScreenController.branchPage(req, res, next));
+route('GET', '/admin/search', 'search', ...A, bind(ScreenController, 'search'));
+route('GET', '/admin/notifications/read', 'notifications.read', ...A, async (req, res) => {
+  const q = req.query || {}; const safe = (v) => /^[a-z0-9-]+$/i.test(String(v || ''));
+  const sigs = [...(q.sig ? [q.sig] : []), ...(q.all ? [].concat(q.all) : [])].map((g) => String(g).slice(0, 300));
+  req.session.read_notes = req.session.read_notes || {};
+  const uid = (req.user && req.user.id) || 0; const now = new Date();
+  for (const g of sigs) {
+    req.session.read_notes[g] = true;
+    // Persist per user so read state survives server restarts / new sessions.
+    try {
+      const key = `notif_read.${uid}.${require('node:crypto').createHash('sha1').update(g).digest('hex')}`;
+      await require('../models').sequelize.query('INSERT INTO portal_settings (key, value, created_at, updated_at) VALUES (:k, :v, :t, :t) ON CONFLICT (key) DO UPDATE SET value=:v, updated_at=:t', { replacements: { k: key, v: true, t: now } });
+    } catch (e) { /* session copy still applies */ }
+  }
+  if (safe(q.m) && safe(q.s)) return res.redirect(`/admin/${q.m}/${q.s}`);
+  return res.redirect('/admin/dashboard/business-alerts');
+});
+route('GET', '/admin/dashboard', 'dashboard', ...A, bind(ScreenController, 'dashboard'));
+route('GET', '/admin/{module}', 'module', ...A, bind(ScreenController, 'module'));
+route('GET', '/admin/{module}/{screen}', 'screen', ...A, bind(ScreenController, 'show'));
+
+// Route::fallback(fn () => response()->view('auth.denied', ['code' => 404], 404))
+// Warehouse mobile app (installable PWA, public shell; all data calls need the API Bearer token)
+router.get('/warehouse-app', (req, res) => res.sendFile(require('node:path').join(require('../config').paths.public, 'wms-app', 'index.html')));
+router.get('/wms-app/sw.js', (req, res) => { res.set('Service-Worker-Allowed', '/'); res.type('js').sendFile(require('node:path').join(require('../config').paths.public, 'wms-app', 'sw.js')); });
+router.use(notFound);
+
+module.exports = router;

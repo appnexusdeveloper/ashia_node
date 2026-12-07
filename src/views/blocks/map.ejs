@@ -1,0 +1,18 @@
+<div class="card" style="height:100%">
+    <div class="card-h"><h3><%= b['title'] %></h3>
+        <div class="flex gap-3 text-xs" style="font-weight:600">
+            <% if (b['pins'] != null) { %>
+            <span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:#22A559"></i>On time</span>
+            <span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:#1765C0"></i>Active</span>
+            <span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:#E5484D"></i>Delayed</span>
+            <span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:#94A3B8"></i>No shipments</span>
+        <% } else { %>
+            <span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:#22A559"></i>On time</span>
+            <span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:#E5484D"></i>Hub</span>
+            <span class="inline-flex items-center gap-1.5"><i style="width:9px;height:9px;border-radius:99px;background:#F5B800"></i>Vehicle</span>
+        <% } %>
+        </div>
+    </div>
+    <div class="card-b"><div class="map" style="height:<%= b['h'] %>px"><%- await include('partials/map-svg', {live: b['live'] ?? false, ...(b['pins'] != null ? {pins: b['pins'], routes: b['routes']} : {})}) %>
+        <div class="map-zoom"><button>+</button><button>−</button></div></div></div>
+</div>

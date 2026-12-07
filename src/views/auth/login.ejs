@@ -1,0 +1,58 @@
+<% layout('layouts/base') %>
+<% section('title', 'Sign in') %>
+<% begin('body', __output) %>
+<div class="auth-split">
+    <section class="auth-hero" style="padding:44px 56px;display:flex;flex-direction:column">
+        <div><%- await include('partials/logo', {dark: true}) %></div>
+        <div style="margin-top:9vh;max-width:460px;position:relative;z-index:2">
+            <div style="font-size:22px;font-weight:500;opacity:.9">Welcome to</div>
+            <h1 style="font-size:46px;line-height:1.05;font-weight:900;margin:4px 0 14px;letter-spacing:-.02em">ASHIA LOGISTICS<br><span style="color:#fff">Super Admin Portal</span></h1>
+            <p style="font-size:16px;opacity:.9;max-width:380px;line-height:1.5">Central command centre to manage operations, fleet, customers, finance and global logistics.</p>
+        </div>
+        <%# decorative skyline %>
+        <svg class="skyline" viewBox="0 0 800 300" preserveAspectRatio="xMaxYMax meet"><g transform="translate(0,0)">
+            <g fill="#0a2a63" opacity=".55"><rect x="-300" y="170" width="1400" height="140"/></g>
+            <% for (const [x, y, w, h, c] of [[400,150,60,40,'#f5b800'],[465,160,60,30,'#e5484d'],[530,150,60,40,'#1765C0'],[595,160,60,30,'#22a559'],[660,120,70,70,'#7c5cfc'],[735,140,60,50,'#f5b800']]) { %>
+                <rect x="<%= x %>" y="<%= y %>" width="<%= w %>" height="<%= h %>" fill="<%= c %>" opacity=".85"/>
+                <path d="M<%= x %> <%= y + 10 %>h<%= w %>M<%= x %> <%= y + 20 %>h<%= w %>" stroke="#fff" stroke-opacity=".25"/>
+            <% } %>
+            <g transform="translate(560,200) scale(.5)"><rect width="190" height="62" rx="4" fill="#fff"/><rect x="0" y="0" width="190" height="62" rx="4" fill="#1765C0" opacity=".9"/><rect x="190" y="22" width="58" height="40" rx="6" fill="#fff"/><rect x="204" y="28" width="34" height="16" rx="3" fill="#9cc3f5"/><circle cx="40" cy="66" r="14" fill="#0b1b3a"/><circle cx="130" cy="66" r="14" fill="#0b1b3a"/><circle cx="220" cy="66" r="14" fill="#0b1b3a"/><text x="30" y="38" fill="#fff" font-weight="900" font-size="20" font-style="italic">ASHIA</text></g>
+            <g transform="translate(520,30) rotate(-10) scale(.9)" fill="#fff" opacity=".95"><path d="M0 18L110 8L130 0L140 4L125 14L150 18L125 22L140 32L130 36L110 28L0 18Z"/></g>
+        </g></svg>
+        <div style="margin-top:auto;display:flex;gap:42px;position:relative;z-index:2;font-size:12.5px;font-weight:600">
+            <% for (const [i, a, b2] of [['bar-chart-3', 'Manage', 'Operations'], ['truck', 'Control', 'Fleet & Drivers'], ['trending-up', 'Track', 'Business Performance']]) { %>
+                <div style="text-align:center"><%- icon(i, {style: 'width:24px;height:24px'}) %><div style="margin-top:4px;opacity:.9"><%= a %><br><%= b2 %></div></div>
+            <% } %>
+        </div>
+    </section>
+
+    <section class="auth-panel">
+        <div style="position:absolute;top:20px;right:24px"><%- await include('partials/lang') %></div>
+        <div class="auth-card" style="max-width:440px">
+            <div class="flex items-center gap-3" style="margin-bottom:6px">
+                <span class="ico-circle blue" style="width:46px;height:46px"><%- icon('user-round', {style: 'width:24px;height:24px'}) %></span>
+                <div><b style="font-size:20px;color:var(--navy)">Admin Login</b><small style="display:block;color:var(--muted)">Sign in to access the Head Office Management System.</small></div>
+            </div>
+            <div class="seg" style="margin:18px 0"><button class="on">Username / Email</button><button>Corporate SSO</button></div>
+            <form method="POST" action="<%= route('login.post') %>">
+                <%- csrf_field() %>
+                <% if (errors.has('email')) { const message = errors.first('email'); %><div style="background:#ffe7e8;color:#b42318;border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:12px"><%= message %></div><% } %>
+                <label class="lbl">Username or Email <span style="color:var(--red)">*</span></label>
+                <div class="field"><%- icon('mail') %><input class="inp" name="email" value="<%= old('email', config('app.debug') ? 'admin@ashialogistics.com' : '') %>"></div>
+                <label class="lbl" style="margin-top:14px">Password <span style="color:var(--red)">*</span></label>
+                <div class="field"><%- icon('lock') %><input class="inp" type="password" name="password" value="<%= config('app.debug') ? 'Admin@12345' : '' %>"><button type="button" class="eye" data-eye><%- icon('eye', {style: 'width:18px'}) %></button></div>
+                <div class="flex items-center justify-between" style="margin:14px 0 18px;font-size:13px">
+                    <label class="flex items-center gap-2"><input type="checkbox" class="cb" name="remember" value="1" checked> Remember me</label>
+                    <a href="<%= route('forgot') %>" class="link">Forgot Password?</a>
+                </div>
+                <button class="btn btn-primary btn-block"><%- icon('log-in') %> Sign In</button>
+                <div style="text-align:center;color:var(--muted);margin:14px 0;font-size:12.5px">or</div>
+                <button type="button" class="btn btn-block" style="font-weight:600">
+                    <svg width="18" height="18" viewBox="0 0 18 18"><rect width="8.5" height="8.5" fill="#f25022"/><rect x="9.5" width="8.5" height="8.5" fill="#7fba00"/><rect y="9.5" width="8.5" height="8.5" fill="#00a4ef"/><rect x="9.5" y="9.5" width="8.5" height="8.5" fill="#ffb900"/></svg> Login with Microsoft
+                </button>
+            </form>
+        </div>
+        <div style="position:absolute;bottom:16px;font-size:12px;color:#5a6b87;display:flex;gap:14px;align-items:center"><span class="inline-flex items-center gap-1"><%- icon('shield-check', {style: 'width:14px;height:14px'}) %> Enterprise</span>|<span>Secure</span>|<span>Role-Based Access</span></div>
+    </section>
+</div>
+<% __output = end(__output) %>

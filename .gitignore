@@ -1,0 +1,16 @@
+*.log
+.DS_Store
+.env
+.env.*
+!.env.example
+/node_modules
+/public/build
+/storage/logs/*
+/storage/uploads/*
+/storage/app/private/*
+/storage/app/public/*
+!/storage/**/.gitkeep
+*.sqlite
+Thumbs.db
+/.idea
+/.vscode

@@ -1,0 +1,10 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p><%= screen.desc %></p></div><div class="ph-actions" id="cu-actions"></div></div>
+<link rel="stylesheet" href="/book/book.css?v=1">
+<div id="cu-root" data-slug="<%= slug %>" data-mode="<%= mode %>" data-id="<%= sid || '' %>" data-base="/admin/customers-api" data-token="<%= csrf_token() %>"><div class="sh-load">Loading…</div></div>
+<div class="sh-toast" id="sh-toast"></div>
+<script src="/cust/cust.js?v=1"></script>
+<% __output = end(__output) %>

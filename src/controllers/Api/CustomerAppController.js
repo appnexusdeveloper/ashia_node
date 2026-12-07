@@ -1,0 +1,294 @@
+'use strict';
+/** Customer app API (/api/v1/customer/*, /api/v1/shipments/*): every query is scoped to the authenticated user's customer record. */
+const { sequelize } = require('../../models');
+const { ApiError, ok } = require('../../utils/apiResponse');
+
+const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
+const one = async (sql, r) => (await q(sql, r))[0];
+const num = (v) => Number(v || 0);
+const page = (req) => { const per = Math.min(100, Math.max(1, parseInt(req.query.per_page || req.query.limit, 10) || 20)); const pg = Math.max(1, parseInt(req.query.page, 10) || 1); return { per, pg, off: (pg - 1) * per }; };
+const meta = (total, { per, pg }) => ({ page: pg, per_page: per, total, last_page: Math.max(1, Math.ceil(total / per)) });
+const idParam = (req) => { const id = parseInt(req.params.id, 10); if (!id) throw new ApiError(404, 'Record not found.'); return id; };
+const SERVICE_NAMES = { domestic_road_freight_ftl: 'Domestic Road Freight (FTL)', domestic_road_freight_ltl: 'Domestic Road Freight (LTL)', parcel_express: 'Parcel & Express', express_courier: 'Express Courier' };
+const serviceName = (svc, fallback) => (svc ? (SERVICE_NAMES[svc.id] || svc.name) : fallback) || null;
+const money = (r) => ({ ...r, amount: r.amount === undefined ? undefined : num(r.amount), paid: r.paid === undefined ? undefined : num(r.paid), value: r.value === undefined ? undefined : num(r.value) });
+
+/** The customer row for this user; created on first use for customer-type accounts. */
+async function customerOf(user) {
+  if (!['individual', 'company'].includes(user.account_type) && !['individual', 'company'].includes(user.role)) throw new ApiError(403, 'This endpoint is for customer accounts only.', {}, 'FORBIDDEN');
+  let c = await one('SELECT * FROM customers WHERE user_id=:u AND deleted_at IS NULL', { u: user.id });
+  if (!c) {
+    const n = new Date();
+    await sequelize.query('INSERT INTO customers (code, name, phone, kyc_status, status, user_id, created_at, updated_at) VALUES (:c,:n,:p,:k,:s,:u,:t,:t)',
+      { replacements: { c: `CA-${String(user.id).padStart(5, '0')}`, n: user.name, p: user.phone || null, k: 'Pending', s: 'Active', u: user.id, t: n } });
+    c = await one('SELECT * FROM customers WHERE user_id=:u', { u: user.id });
+  }
+  return c;
+}
+const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUser));
+
+async function timeline(s) {
+  if (!s) throw new ApiError(404, 'Shipment not found.');
+  const events = await q("SELECT from_status, to_status, note, created_at FROM status_histories WHERE subject_type LIKE '%Shipment' AND subject_id=:i ORDER BY id", { i: s.id });
+  const cu = await one('SELECT number, status FROM customs_declarations WHERE shipment_id=:i AND deleted_at IS NULL ORDER BY id DESC LIMIT 1', { i: s.id });
+  const bk = s.booking_id ? await one('SELECT number, service FROM bookings WHERE id=:i', { i: s.booking_id }) : null;
+  return { number: s.number, booking_number: bk && bk.number, service: (bk && bk.service) || s.service, origin: s.origin, destination: s.destination, status: s.status, eta: s.eta, current_location: s.current_location || null, milestone: s.milestone || null, container_no: s.container_no || null, customs_status: cu ? cu.status : null, delivery_status: s.status === 'Delivered' ? 'Delivered' : (s.delivery_date ? `Scheduled for ${s.delivery_date}` : 'Not scheduled'), delivered_at: s.delivered_at, events };
+}
+
+module.exports = {
+  profile: wrap(async (req, res, c) => {
+    const cp = await one('SELECT alt_phone, alt_phone_verified FROM customer_profiles WHERE customer_id=:c', { c: c.id }).catch(() => null);
+    const ph = await one("SELECT data FROM customer_records WHERE customer_id=:c AND kind='profile_photo' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1", { c: c.id }).catch(() => null);
+    const pr = await one("SELECT data FROM customer_records WHERE customer_id=:c AND kind='profile_personal' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1", { c: c.id }).catch(() => null);
+    let pd = {}; try { pd = (pr && (typeof pr.data === 'string' ? JSON.parse(pr.data) : pr.data)) || {}; } catch (e) { /* ignore */ }
+    let photo = null; try { const d = ph && (typeof ph.data === 'string' ? JSON.parse(ph.data) : ph.data); photo = (d && (d.photo_url || d.url)) || null; } catch (e) { /* ignore */ }
+    ok(res, { id: c.id, code: c.code, name: c.name, phone: c.phone, city: c.city, kyc_status: c.kyc_status, status: c.status, email: req.apiUser.email, locale: req.apiUser.locale, photo_url: photo, id_number: pd.id_number || null, national_id: pd.id_number || null, alt_phone: (cp && cp.alt_phone) || null, alt_phone_verified: !!(cp && cp.alt_phone_verified) });
+  }),
+
+  updateProfile: wrap(async (req, res, c) => {
+    const b = req.body || {}; const errs = {}; const set = {};
+    if (b.name !== undefined) { const v = String(b.name).trim(); if (v.length < 2) errs.name = ['The name must be at least 2 characters.']; else set.name = v; }
+    if (b.city !== undefined) set.city = String(b.city).trim().slice(0, 80) || null;
+    if (b.phone !== undefined) { const v = String(b.phone).replace(/[^\d+]/g, ''); if (!/^\+?\d{8,15}$/.test(v)) errs.phone = ['A valid phone number is required.']; else set.phone = v; }
+    let nid; if (b.national_id !== undefined || b.id_number !== undefined) nid = String(b.national_id !== undefined ? b.national_id : b.id_number).trim().slice(0, 60) || null;
+    const rawAlt = b.alt_phone !== undefined ? b.alt_phone : b.alternate_phone; let alt;
+    if (rawAlt !== undefined) {
+      const raw = rawAlt === null ? '' : String(rawAlt).trim(); const v = raw.replace(/[\s\-().]/g, '');
+      if (v !== '' && !/^\+?\d{8,15}$/.test(v)) errs.alt_phone = ['A valid phone number is required.']; else alt = v || null;
+    }
+    if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
+    if (!Object.keys(set).length && alt === undefined && nid === undefined) throw new ApiError(422, 'The given data was invalid.', { profile: ['Nothing to update.'] });
+    const t = new Date();
+    if (Object.keys(set).length) await sequelize.query(`UPDATE customers SET ${Object.keys(set).map((k) => `${k}=:${k}`).join(', ')}, updated_at=:t WHERE id=:id`, { replacements: { ...set, t, id: c.id } });
+    if (alt !== undefined) {
+      let cp = await one('SELECT alt_phone, alt_phone_verified FROM customer_profiles WHERE customer_id=:c', { c: c.id });
+      if (!cp) await sequelize.query('INSERT INTO customer_profiles (customer_id, created_at, updated_at) VALUES (:c,:t,:t)', { replacements: { c: c.id, t } });
+      const same = cp && alt && alt === cp.alt_phone;
+      await sequelize.query('UPDATE customer_profiles SET alt_phone=:a, alt_phone_verified=:v, updated_at=:t WHERE customer_id=:c', { replacements: { a: alt, v: same ? cp.alt_phone_verified : false, t, c: c.id } });
+    }
+    if (nid !== undefined) {
+      const pr = await one("SELECT id, data FROM customer_records WHERE customer_id=:c AND kind='profile_personal' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1", { c: c.id });
+      let d = {}; try { d = (pr && (typeof pr.data === 'string' ? JSON.parse(pr.data) : pr.data)) || {}; } catch (e) { /* ignore */ }
+      d.id_number = nid;
+      if (pr) await sequelize.query('UPDATE customer_records SET data=:d, updated_at=:t WHERE id=:i', { replacements: { d: JSON.stringify(d), t, i: pr.id } });
+      else await sequelize.query("INSERT INTO customer_records (customer_id, kind, data, created_at, updated_at) VALUES (:c,'profile_personal',:d,:t,:t)", { replacements: { c: c.id, d: JSON.stringify(d), t } });
+    }
+    const cp2 = await one('SELECT alt_phone, alt_phone_verified FROM customer_profiles WHERE customer_id=:c', { c: c.id });
+    ok(res, { ...(await one('SELECT id, code, name, phone, city, kyc_status, status FROM customers WHERE id=:id', { id: c.id })), alt_phone: (cp2 && cp2.alt_phone) || null, alt_phone_verified: !!(cp2 && cp2.alt_phone_verified), ...(nid !== undefined ? { id_number: nid, national_id: nid } : {}) }, 'Profile updated.');
+  }),
+
+  /** PUT/POST/PATCH /customer/verification/submit — each submit replaces the previous one (note is overwritten, empty clears it). */
+  submitVerification: wrap(async (req, res, c) => {
+    const b = req.body || {}; const note = b.note == null ? null : String(b.note).trim().slice(0, 1000) || null;
+    const data = { note, ...(b.document_ids !== undefined ? { document_ids: b.document_ids } : {}) }; const t = new Date();
+    const prev = await one("SELECT id FROM customer_records WHERE customer_id=:c AND kind='verification_submission' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1", { c: c.id });
+    if (prev) await sequelize.query("UPDATE customer_records SET data=:d, status='Pending', created_at=:t, updated_at=:t WHERE id=:i", { replacements: { d: JSON.stringify(data), t, i: prev.id } });
+    else await sequelize.query("INSERT INTO customer_records (customer_id, kind, status, data, created_at, updated_at) VALUES (:c,'verification_submission','Pending',:d,:t,:t)", { replacements: { c: c.id, d: JSON.stringify(data), t } });
+    if (c.kyc_status === 'Rejected') await sequelize.query("UPDATE customers SET kyc_status='Pending', updated_at=:t WHERE id=:i", { replacements: { t, i: c.id } });
+    const r = await one("SELECT id, ref, status, created_at FROM customer_records WHERE customer_id=:c AND kind='verification_submission' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1", { c: c.id });
+    ok(res, { ...r, note, kyc_status: c.kyc_status === 'Rejected' ? 'Pending' : c.kyc_status }, 'Verification submitted.');
+  }),
+
+  getVerification: wrap(async (req, res, c) => {
+    const r = await one("SELECT id, ref, status, data, created_at FROM customer_records WHERE customer_id=:c AND kind='verification_submission' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1", { c: c.id });
+    if (!r) return ok(res, { id: null, status: null, note: null, kyc_status: c.kyc_status, submitted: false });
+    let d = {}; try { d = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {}); } catch (e) { /* ignore */ }
+    ok(res, { id: r.id, ref: r.ref, status: r.status || c.kyc_status || 'Pending', note: d.note || null, kyc_status: c.kyc_status, submitted: true, created_at: r.created_at });
+  }),
+
+  contact: wrap(async (req, res, c) => {
+    const cp = await one('SELECT alt_phone, alt_phone_verified FROM customer_profiles WHERE customer_id=:c', { c: c.id });
+    ok(res, { email: req.apiUser.email, email_verified: !!req.apiUser.email_verified_at, phone: c.phone, alt_phone: (cp && cp.alt_phone) || null, alt_phone_verified: !!(cp && cp.alt_phone_verified) });
+  }),
+
+  dashboard: wrap(async (req, res, c) => {
+    const r = { c: c.id };
+    const [ship] = await q("SELECT COUNT(*) total, SUM(CASE WHEN status='In Transit' THEN 1 ELSE 0 END) in_transit, SUM(CASE WHEN status='Delivered' THEN 1 ELSE 0 END) delivered, SUM(CASE WHEN status='Delayed' THEN 1 ELSE 0 END) delayed FROM shipments WHERE customer_id=:c AND deleted_at IS NULL", r);
+    const [bk] = await q("SELECT COUNT(*) total, SUM(CASE WHEN status='Pending' THEN 1 ELSE 0 END) pending FROM bookings WHERE customer_id=:c AND deleted_at IS NULL", r);
+    const [inv] = await q('SELECT COALESCE(SUM(amount-paid),0) outstanding FROM invoices WHERE customer_id=:c AND deleted_at IS NULL', r);
+    ok(res, { customer: { id: c.id, name: c.name }, shipments: { total: num(ship.total), in_transit: num(ship.in_transit), delivered: num(ship.delivered), delayed: num(ship.delayed) }, bookings: { total: num(bk.total), pending: num(bk.pending) }, outstanding_balance: num(inv.outstanding) });
+  }),
+
+  bookings: wrap(async (req, res, c) => {
+    const p = page(req); const where = ['customer_id=:c', 'deleted_at IS NULL']; const r = { c: c.id };
+    if (req.query.status) { where.push('status=:s'); r.s = String(req.query.status); }
+    const [{ n }] = await q(`SELECT COUNT(*) n FROM bookings WHERE ${where.join(' AND ')}`, r);
+    const rows = await q(`SELECT id, number, service, origin, destination, pickup_date, amount, status, created_at FROM bookings WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
+    const CAT = require('./ServiceCatalogueController').CATALOGUE;
+    const items = rows.map((x) => {
+      const s = CAT.find((y) => y.name === x.service); const id = s ? s.id : ''; const code = s ? s.id : null;
+      const kind = id === 'warehousing' ? 'warehousing' : (id === 'parcel_express' || id === 'express_courier') ? 'parcel' : 'freight';
+      return { ...money(x), service_name: serviceName(s, x.service), service_code: code, booking_kind: kind, icon: kind === 'warehousing' ? 'warehouse' : kind === 'parcel' ? 'package' : 'truck', show_route: kind !== 'warehousing', route_label: kind === 'warehousing' ? [x.destination, x.origin].filter(Boolean).join(', ') : `${x.origin} → ${x.destination}` };
+    });
+    ok(res, { items, meta: meta(num(n), p) });
+  }),
+
+  createBooking: wrap(async (req, res, c) => {
+    const b = req.body || {}; const s = (v) => (v == null ? '' : String(v).trim()); const errs = {};
+    const { CATALOGUE } = require('./ServiceCatalogueController'); const BF = require('./BookingFlowController');
+    const service = CATALOGUE.find((x) => x.id === b.service || x.code === b.service || x.name === b.service);
+    if (!service) errs.service = ['Select a valid service.'];
+    const pickup = b.pickup || {}; const delivery = b.delivery || {};
+    const route = {
+      service: service && service.id,
+      origin: s(b.origin || b.pickup_city || pickup.city),
+      destination: s(b.destination || b.delivery_city || delivery.city),
+      pickup_address: s(b.pickup_address || pickup.address),
+      pickup_contact_name: s(b.pickup_contact_name || pickup.contact_name || pickup.name),
+      pickup_contact_phone: s(b.pickup_contact_phone || pickup.contact_phone || pickup.phone),
+      pickup_country: s(b.pickup_country || pickup.country),
+      delivery_address: s(b.delivery_address || delivery.address),
+      delivery_contact_name: s(b.delivery_contact_name || delivery.contact_name || delivery.name),
+      delivery_contact_phone: s(b.delivery_contact_phone || delivery.contact_phone || delivery.phone),
+      delivery_country: s(b.delivery_country || delivery.country),
+    };
+    for (const [k, label] of [['origin', 'Pickup city'], ['pickup_address', 'Pickup address'], ['pickup_contact_name', 'Pickup contact name'], ['pickup_contact_phone', 'Pickup contact phone'], ['destination', 'Delivery city'], ['delivery_address', 'Delivery address'], ['delivery_contact_name', 'Delivery contact name'], ['delivery_contact_phone', 'Delivery contact phone']]) {
+      if (!route[k]) errs[`route.${k}`] = [`${label} is required.`];
+    }
+    const pick = s(b.pickup_date);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(pick) || Number.isNaN(Date.parse(pick))) errs.pickup_date = ['A valid pickup_date (YYYY-MM-DD) is required.'];
+    else if (pick < new Date().toISOString().slice(0, 10)) errs.pickup_date = ['The pickup date cannot be in the past.'];
+    const weight = Number(b.weight_kg); if (!Number.isFinite(weight) || !(weight > 0)) errs.weight_kg = ['The weight must be a positive number.'];
+    if (!s(b.cargo_description)) errs.cargo_description = ['Cargo description is required.'];
+    const quantityValue = b.quantity === undefined ? b.packages : b.quantity; const quantity = Number(quantityValue);
+    if (!Number.isInteger(quantity) || quantity < 1) errs.quantity = ['The package quantity must be a whole number greater than zero.'];
+    if (!s(b.cargo_category) || !BF.META['cargo-categories'].some((x) => x.id === b.cargo_category)) errs.cargo_category = ['Select a valid cargo category.'];
+    const vehicleClass = s(b.vehicle_class);
+    if (!BF.VEHICLE_CLASSES[vehicleClass]) errs.vehicle_class = ['Select a valid vehicle class.'];
+    if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
+    if (b.addons !== undefined && !Array.isArray(b.addons)) throw new ApiError(422, 'The given data was invalid.', { addons: ['The addons field must be an array.'] });
+    const addons = Array.isArray(b.addons) ? b.addons : [];
+    const price = await BF.price(route.origin, route.destination, vehicleClass, addons);
+    if (!(Number.isFinite(price.total) && price.total > 0)) throw new ApiError(422, 'The configured tariff must produce a total greater than zero.', { route: ['No positive active tariff is configured for this route and vehicle class.'] });
+    try { await require('../../services/CustomerMgmt').assertCanBook(c.id, price.total); }
+    catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; }
+    const x = {
+      route, cargo: { description: s(b.cargo_description), category: s(b.cargo_category), weight_kg: weight, quantity, nature: null, special_handling: [], packages: [] },
+      vehicle: { vehicle_class: vehicleClass, name: BF.VEHICLE_CLASSES[vehicleClass][0] }, schedule: { pickup_date: pick, slot: s(b.slot) || null },
+      handling: { loading: s(b.loading), unloading: s(b.unloading), instructions: s(b.instructions) }, addons,
+    };
+    const created = await sequelize.transaction((tx) => BF.persistBooking(tx, c.id, x, price, service));
+    require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
+    const row = await one('SELECT id, number, service, origin, destination, pickup_date, amount, currency, status FROM bookings WHERE id=:id AND customer_id=:c', { id: created.id, c: c.id });
+    ok(res, money(row), 'Booking submitted for approval.', 201);
+  }),
+
+  booking: wrap(async (req, res, c) => {
+    const row = await one('SELECT * FROM bookings WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
+    if (!row) throw new ApiError(404, 'Booking not found.');
+    const shipment = await one('SELECT id, number, status, eta FROM shipments WHERE booking_id=:i AND deleted_at IS NULL', { i: row.id });
+    const { customer_id, deleted_at, branch_id, offer_code, approved_at, approved_by, updated_at, ...pub } = money(row);   // never expose internal fields
+    const tl = await q("SELECT to_status status, created_at at FROM status_histories WHERE subject_type LIKE '%Booking' AND subject_id=:i ORDER BY id", { i: row.id });
+    const timeline = tl.length ? tl : [{ status: 'Submitted', at: row.created_at }, ...(row.status && row.status !== 'Pending' ? [{ status: row.status, at: row.updated_at }] : [])];
+    const tr = await one('SELECT vehicle_type FROM booking_transport_requirements WHERE booking_id=:i', { i: row.id });
+    if (pub.approval_status === 'Not Submitted' && ((req.apiUser && req.apiUser.account_type) === 'individual')) pub.approval_status = 'not_required';   // no corporate approval applies to individuals
+    const qt = await one('SELECT id, number, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: row.id });
+    if (qt) qt.status = qt.status === 'Approved' ? 'Quoted' : qt.status === 'Pending' ? 'Under Review' : qt.status;   // the quote's own customer-facing status, same as GET /quotes/{id}
+    // payment_status is derived from the booking's invoices (so it is right even before the next recalc); refund states are kept
+    const [tot] = await q('SELECT COALESCE(SUM(i.amount),0) a, COALESCE(SUM(i.paid),0) p, COUNT(i.id) n FROM invoices i LEFT JOIN shipments s ON s.id = i.shipment_id WHERE (i.booking_id=:b OR s.booking_id=:b) AND i.deleted_at IS NULL', { b: row.id });
+    let ps = String(row.payment_status || 'Unpaid');
+    if (!/^refund/i.test(ps) && Number(tot.n) > 0) ps = Number(tot.a) > 0 && Number(tot.p) >= Number(tot.a) ? 'Paid' : Number(tot.p) > 0 ? 'Partially Paid' : 'Unpaid';
+    pub.payment_status = ps.toLowerCase().replace(/s+/g, '_');
+    // payment amounts (whole units, same as `amount`): paid so far, what is still owed, and the individual payments
+    const pays = await q("SELECT p.id, p.number, p.method, p.amount, p.status, p.paid_on, p.created_at, p.updated_at FROM payments p JOIN invoices i ON i.id = p.invoice_id LEFT JOIN shipments s ON s.id = i.shipment_id WHERE (i.booking_id=:b OR s.booking_id=:b) AND p.deleted_at IS NULL ORDER BY p.id", { b: row.id });
+    const owed = Number(tot.n) > 0 ? Number(tot.a) : Number(row.amount || 0);
+    pub.amount_paid = Number(tot.p) || 0;
+    pub.balance_due = Math.max(0, owed - pub.amount_paid);
+    pub.last_paid_at = pays.filter((p) => p.status === 'Success').map((p) => p.paid_on || p.created_at).sort().pop() || null;
+    pub.payments = pays.map((p) => ({ id: p.id, number: p.number, method: p.method, amount: Number(p.amount), currency: row.currency || 'XAF', status: p.status, paid_on: p.paid_on, paid_at: p.status === 'Success' && (p.updated_at || p.created_at) ? new Date(p.updated_at || p.created_at).toISOString() : null, receipt_url: p.status === 'Success' ? `/api/v1/customer/payments/${p.id}/receipt` : null }));
+    // what kind of booking this is, so the app can pick the right icon and rows (a warehousing booking has no route / pickup / vehicle)
+    const svc = require('./ServiceCatalogueController').CATALOGUE.find((x) => x.name === row.service);
+    const kind = { warehousing: 'warehousing', parcel_express: 'parcel', express_courier: 'parcel' }[svc && svc.id] || 'freight';
+    pub.service_code = svc ? svc.id : null; pub.booking_kind = kind; pub.service_name = serviceName(svc, row.service);
+    pub.shipment_id = shipment ? shipment.id : null; pub.can_track = kind !== 'warehousing' && !!shipment;   // warehousing never has a shipment
+    pub.icon = { warehousing: 'warehouse', parcel: 'package', freight: 'truck' }[kind];
+    if (kind === 'warehousing') {
+      const cd = (await one('SELECT extra FROM booking_cargo_details WHERE booking_id=:i', { i: row.id })) || {}; let ex = {}; try { ex = typeof cd.extra === 'object' && cd.extra ? cd.extra : JSON.parse(cd.extra || '{}'); } catch (e) { ex = {}; }
+      const w = ex.warehouse || {}; const st = ex.storage || {};
+      pub.warehouse = { id: w.warehouse_id || null, name: w.name || row.destination, city: w.city || row.origin, address: w.address || row.pickup_address || null, storage_type: w.storage_type || null };
+      pub.storage = { space: st.space || null, space_unit: st.space_unit || null, space_m2: st.space_m2 || null, duration: st.duration || null, duration_months: st.duration_months || null, conditions: st.conditions || [], handling_requests: st.handling_requests || [], start_date: st.start_date || row.pickup_date };
+      pub.start_date = pub.storage.start_date; pub.route_label = [pub.warehouse.name, pub.warehouse.city].filter(Boolean).join(', ');
+      pub.show_route = false; pub.show_vehicle = false; pub.show_cargo_weight = false;
+    } else { pub.show_route = true; pub.show_vehicle = kind !== 'parcel' || !!(tr && tr.vehicle_type); pub.show_cargo_weight = true; pub.route_label = [row.origin, row.destination].filter(Boolean).join(' → '); }
+    // quote-only services: the customer entered a description and service details, not a vehicle / kg / packages (those are server-derived)
+    const QO = { project_heavy: 'heavy', specialized_hazardous: 'specialized', bulk: 'bulk' }[svc && svc.id];
+    if (QO) {
+      const cd = (await one('SELECT description, extra FROM booking_cargo_details WHERE booking_id=:i', { i: row.id })) || {}; let ex = {}; try { ex = typeof cd.extra === 'object' && cd.extra ? cd.extra : JSON.parse(cd.extra || '{}'); } catch (e) { ex = {}; }
+      pub.show_vehicle = false; pub.show_cargo_weight = false; pub.cargo_description = cd.description || null; pub[QO] = ex.service_details || {};
+    }
+    const quoted = Number(pub.amount) > 0; if (qt && !quoted) pub.total = null; else pub.total = quoted ? Number(pub.amount) : (pub.amount === undefined ? null : Number(pub.amount));
+    const qblock = qt ? { id: qt.id, number: qt.number, status: qt.status, amount: Number(qt.amount) || 0, currency: qt.currency || row.currency || 'XAF', valid_until: require('./QuotePaymentController').validAt(qt.valid_until) } : null;
+    pub.quoted_amount = qblock && qblock.amount > 0 ? qblock.amount : null;
+    ok(res, { ...pub, vehicle: QO ? null : kind === 'warehousing' ? null : (tr && tr.vehicle_type) || row.load_type || null, timeline, requires_quote: !!qt && qt.status !== 'Accepted', quote_id: qt ? qt.id : null, quote: qblock, shipment: shipment || null });
+  }),
+
+  /** Tracking for a booking: 200 with status "not_dispatched" until a shipment exists (booking id, so it cannot collide with shipment ids). */
+  bookingShipment: wrap(async (req, res, c) => {
+    const bk = await one('SELECT id, number, status FROM bookings WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
+    if (!bk) throw new ApiError(404, 'Booking not found.');
+    const sh = await one('SELECT id, number, status, eta FROM shipments WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: bk.id });
+    ok(res, { booking_id: bk.id, booking_number: bk.number, status: sh ? sh.status : 'not_dispatched', shipment: sh || null });
+  }),
+
+  shipments: wrap(async (req, res, c) => {
+    const p = page(req); const where = ['customer_id=:c', 'deleted_at IS NULL']; const r = { c: c.id };
+    if (req.query.status) { where.push('status=:s'); r.s = String(req.query.status); }
+    const [{ n }] = await q(`SELECT COUNT(*) n FROM shipments WHERE ${where.join(' AND ')}`, r);
+    const rows = await q(`SELECT id, number, service, origin, destination, eta, value, status, delivered_at FROM shipments WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
+    ok(res, { items: rows.map(money), meta: meta(num(n), p) });
+  }),
+
+  shipment: wrap(async (req, res, c) => {
+    const row = await one('SELECT * FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
+    if (!row) throw new ApiError(404, 'Shipment not found.');
+    ok(res, money(row));
+  }),
+
+  pod: wrap(async (req, res, c) => {
+    const row = await one('SELECT number, status, delivered_at, receiver_name, receiver_phone, pod_path FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
+    if (!row) throw new ApiError(404, 'Shipment not found.');
+    if (row.status !== 'Delivered') throw new ApiError(409, 'Proof of delivery is available once the shipment is delivered.', {}, 'CONFLICT');
+    ok(res, row);
+  }),
+
+  tracking: wrap(async (req, res, c) => ok(res, await timeline(await one('SELECT * FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id })))),
+
+  invoices: wrap(async (req, res, c) => {
+    const p = page(req); const [{ n }] = await q('SELECT COUNT(*) n FROM invoices WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id });
+    const rows = await q(`SELECT id, number, shipment_id, issued_on, due_on, amount, paid FROM invoices WHERE customer_id=:c AND deleted_at IS NULL ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, { c: c.id });
+    ok(res, { items: rows.map((r) => ({ ...money(r), balance: num(r.amount) - num(r.paid) })), meta: meta(num(n), p) });
+  }),
+
+  invoice: wrap(async (req, res, c) => {
+    const row = await one('SELECT * FROM invoices WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
+    if (!row) throw new ApiError(404, 'Invoice not found.');
+    const payments = await q('SELECT id, number, method, amount, paid_on, status FROM payments WHERE invoice_id=:i AND deleted_at IS NULL ORDER BY id', { i: row.id });
+    ok(res, { ...money(row), balance: num(row.amount) - num(row.paid), payments: payments.map(money) });
+  }),
+
+  payments: wrap(async (req, res, c) => {
+    const p = page(req); const [{ n }] = await q('SELECT COUNT(*) n FROM payments WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id });
+    const rows = await q(`SELECT id, number, invoice_id, method, amount, fee, paid_on, status FROM payments WHERE customer_id=:c AND deleted_at IS NULL ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, { c: c.id });
+    ok(res, { items: rows.map((r) => ({ ...money(r), fee: num(r.fee) })), meta: meta(num(n), p) });
+  }),
+
+  statement: wrap(async (req, res, c) => {
+    const [t] = await q('SELECT COALESCE(SUM(amount),0) billed, COALESCE(SUM(paid),0) paid FROM invoices WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id });
+    const open = await q('SELECT id, number, due_on, amount, paid FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount>paid ORDER BY due_on', { c: c.id });
+    ok(res, { total_billed: num(t.billed), total_paid: num(t.paid), outstanding_balance: num(t.billed) - num(t.paid), open_invoices: open.map((r) => ({ ...money(r), balance: num(r.amount) - num(r.paid) })) });
+  }),
+
+  /** Public lookup by shipment number: status timeline only, no customer or money details. */
+  async trackByNumber(req, res) {
+    const ref = String(req.params.trackingNo).trim();
+    let s = await one('SELECT * FROM shipments WHERE number=:n AND deleted_at IS NULL', { n: ref });
+    if (!s) {   // booking reference: resolve to its shipment, or report the booking status when none exists yet
+      const b = await one('SELECT * FROM bookings WHERE number=:n AND deleted_at IS NULL', { n: ref });
+      if (b) s = await one('SELECT * FROM shipments WHERE booking_id=:i AND deleted_at IS NULL', { i: b.id });
+      if (b && !s) return ok(res, { number: null, booking_number: b.number, service: b.service, origin: b.origin, destination: b.destination, status: b.status, eta: null, current_location: null, customs_status: null, delivery_status: 'Not scheduled', delivered_at: null, events: [] });
+    }
+    if (!s) throw new ApiError(404, 'No shipment or booking found for this reference.');
+    ok(res, await timeline(s));
+  },
+};
+module.exports.customerOf = customerOf;
