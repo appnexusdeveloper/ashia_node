@@ -4,7 +4,6 @@
 .env.*
 !.env.example
 /node_modules
-/public/build
 /storage/logs/*
 /storage/uploads/*
 /storage/app/private/*
