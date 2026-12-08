@@ -22,7 +22,7 @@ const M = {
     { id: 2, title: 'Stay safe on the road', body: 'SOS, incident reporting and roadside support are one tap away.' },
     { id: 3, title: 'Get paid clearly', body: 'Track earnings, allowances and reimbursements for every trip.' },
   ],
-  languages: o(['en', 'English'], ['fr', 'Français'], ['ar', 'العربية']),
+  languages: o(['en', 'English'], ['fr', 'Français']),   // Arabic is not offered (see support/Locales.js)
   bloodGroups: ['A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'O+', 'O-'],
   nationalities: o(['CM', 'Cameroonian'], ['GA', 'Gabonese'], ['CF', 'Central African'], ['TD', 'Chadian'], ['CG', 'Congolese'], ['GQ', 'Equatorial Guinean'], ['NG', 'Nigerian']),
   relationships: o(['spouse', 'Spouse'], ['parent', 'Parent'], ['sibling', 'Sibling'], ['child', 'Child'], ['friend', 'Friend'], ['other', 'Other']),

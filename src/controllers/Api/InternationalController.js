@@ -14,7 +14,7 @@ const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUs
 module.exports = {
   countries(req, res) {
     const s = str(req.query.q || req.query.search).toLowerCase();
-    ok(res, R.COUNTRIES
+    ok(res, require('../../support/Locales').orderCountries(R.COUNTRIES)
       .filter((c) => req.query.scope === 'land' ? (c.cities && c.cities.length) : true)   // default: full ISO list (air/sea ship worldwide); ?scope=land limits to land-corridor countries
       .filter((c) => !s || (/^[a-z]{2}$/.test(s) ? c.code.toLowerCase() === s : c.name.toLowerCase().includes(s) || (c.dial_code || '').toLowerCase().includes(s)))
       .map(({ cities, ...c }) => ({ ...c, country_code: c.code, iso2: c.code, flag: c.flag_url, flagUrl: c.flag_url, flagEmoji: c.flag_emoji, countryCode: c.code, dialCode: c.dial_code })));

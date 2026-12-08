@@ -19,8 +19,8 @@ module.exports = (authApi, limit) => {
 
   // 1-2 app content
   pub('get', '/app/onboarding-slides', async (q, s2) => ok(s2, [{ id: 1, title: 'Regular Business', body: 'Access verified and high-quality transport orders.' }, { id: 2, title: 'Better Earnings', body: 'Competitive rates and timely, secure payments.' }, { id: 3, title: 'Manage Your Fleet', body: 'Add vehicles, drivers and track your operations in one app.' }, { id: 4, title: 'Wide Coverage', body: 'Domestic and international transport opportunities.' }]));
-  pub('get', '/app/languages', async (q, s2) => ok(s2, [{ code: 'en', name: 'English' }, { code: 'fr', name: 'Français' }, { code: 'ar', name: 'العربية' }]));
-  pub('get', '/app/translations/:locale', async (q, s2) => { const all = require('../../resources/partner/translations.json'); if (!all[q.params.locale]) throw new ApiError(404, 'Unsupported locale.'); ok(s2, { locale: q.params.locale, strings: { ...all.en, ...all[q.params.locale] } }); });
+  pub('get', '/app/languages', async (q, s2) => ok(s2, require('../support/Locales').LOCALES.map((l) => ({ code: l.code, name: l.native_name, english_name: l.name }))));
+  pub('get', '/app/translations/:locale', async (q, s2) => { const all = require('../../resources/partner/translations.json'); if (!require('../support/Locales').SUPPORTED.includes(q.params.locale) || !all[q.params.locale]) throw new ApiError(404, 'Unsupported locale.'); ok(s2, { locale: q.params.locale, strings: { ...all.en, ...all[q.params.locale] } }); });
   // 2-3 auth extras (register/login/refresh/logout/otp/forgot/reset/countries/legal already exist on /api/v1)
   pub('get', '/master/countries/:id/regions', H.regions); pub('get', '/master/countries/:id/cities', H.cities);
   lim('post', '/auth/social/google', AC.google);

@@ -161,12 +161,13 @@ const C = {
   async appConfig(req, res) {
     return ok(res, {
       app_name: config.app.name, api_version: 'v1', min_app_version: '1.0.0', force_update: false, maintenance: false,
-      default_locale: 'en', supported_locales: ['en', 'fr'], default_currency: 'XAF', currencies: ['XAF', 'USD', 'EUR'],
+      default_locale: 'en', supported_locales: require('../../support/Locales').SUPPORTED, default_currency: 'XAF', currencies: ['XAF', 'USD', 'EUR'],
       account_types: ACCOUNT_TYPES, otp_length: 6, otp_expires_in: 600, access_token_ttl: T.ACCESS_TTL,
     }, 'OK');
   },
   async countries(req, res) {
-    return ok(res, COUNTRY_REFERENCE.COUNTRIES.map(({ code, name, dial_code, currency, flag, flag_url, flag_svg_url, flag_emoji }) => ({
+    return ok(res, require('../../support/Locales').orderCountries(COUNTRY_REFERENCE.COUNTRIES).map(({ code, name, dial_code, currency, flag, flag_url, flag_svg_url, flag_emoji, operating }) => ({
+      operating,
       code, country_code: code, countryCode: code, iso2: code, name, dial_code, dialCode: dial_code, currency,
       flag, flag_url, flagUrl: flag_url, flag_svg_url, flagEmoji: flag_emoji, flag_emoji,
     })), 'OK');
