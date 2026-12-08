@@ -31,7 +31,7 @@
             <label>Base freight<br><input name="base" type="number" min="1" step="1" required value="<%= li('base') || '' %>" style="width:120px"></label>
             <label>Fuel<br><input name="fuel" type="number" min="0" step="1" value="<%= li('fuel') || 0 %>" style="width:100px"></label>
             <label>Handling<br><input name="handling" type="number" min="0" step="1" value="<%= li('handling') || 0 %>" style="width:100px"></label>
-            <label>VAT rate (%)<br><input name="vat_rate" type="number" min="0" max="100" step="0.01" value="<%= QP.VAT %>" style="width:90px"></label>
+            <label>VAT rate (%)<br><input name="vat_rate" type="number" min="0" max="100" step="0.01" value="<%= r.default_vat_rate !== undefined ? r.default_vat_rate : QP.VAT %>" style="width:90px"></label>
             <label>Valid (days)<br><input name="valid_days" type="number" min="1" max="90" value="7" style="width:80px"></label>
             <label>Currency<br><select name="currency"><% for (const c of ['XAF', 'USD', 'EUR']) { %><option <%= (r.booking_currency || r.currency || 'XAF') === c ? 'selected' : '' %>><%= c %></option><% } %></select></label>
             <label>Transit days<br><input name="transit_days" type="number" min="1" style="width:70px"></label>

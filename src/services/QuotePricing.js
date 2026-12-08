@@ -11,7 +11,7 @@ const VAT = 19.25;
 
 /** Quotes a customer is waiting on (Pending / Under Review), plus ones already sent that can be re-priced. */
 async function list() {
-  const rows = await q("SELECT t.id, t.number, t.status, t.service, t.route, t.amount, t.currency, t.valid_until, t.booking_id, t.lines, t.created_at, c.name customer, b.number booking_no, b.service booking_service, b.currency booking_currency FROM quotations t LEFT JOIN customers c ON c.id = t.customer_id LEFT JOIN bookings b ON b.id = t.booking_id WHERE t.deleted_at IS NULL AND t.status IN ('Pending', 'Under Review', 'Approved') ORDER BY CASE WHEN t.status = 'Approved' THEN 1 ELSE 0 END, t.id DESC LIMIT 100");
+  const rows = await q("SELECT t.id, t.number, t.status, t.service, t.route, t.amount, t.currency, t.valid_until, t.booking_id, t.lines, t.created_at, c.name customer, b.number booking_no, b.service booking_service, b.scope booking_scope, b.mode booking_mode, b.currency booking_currency FROM quotations t LEFT JOIN customers c ON c.id = t.customer_id LEFT JOIN bookings b ON b.id = t.booking_id WHERE t.deleted_at IS NULL AND t.status IN ('Pending', 'Under Review', 'Approved') ORDER BY CASE WHEN t.status = 'Approved' THEN 1 ELSE 0 END, t.id DESC LIMIT 100");
   const out = [];
   for (const r of rows) {
     const l = parse(r.lines); let offer = null;
@@ -20,7 +20,8 @@ async function list() {
       if (ev[0] && ev[0].kind === 'negotiate') offer = { amount: Number(ev[0].amount) || 0, message: ev[0].note || '', at: ev[0].created_at };
     }
     const cargo = l.cargo && ['Project & Heavy Lift', 'Specialised & Hazardous', 'Bulk Cargo'].includes(r.booking_service) ? { ...l.cargo, weight_kg: null } : (l.cargo || null);   // quote-only bookings: the kg is server-derived, not entered by the customer
-    out.push({ ...r, amount: Number(r.amount) || 0, cargo, line_items: l.line_items || [], offer });
+    const FS = require('./FreightAdminSync'); const vat = l.vat_rate !== undefined && l.vat_rate !== null ? Number(l.vat_rate) : FS.defaultVatRate({ scope: r.booking_scope, mode: r.booking_mode });
+    out.push({ ...r, amount: Number(r.amount) || 0, cargo, line_items: l.line_items || [], offer, default_vat_rate: vat, customer_status: FS.quoteLabel(r.status === 'Approved' ? 'Approved' : r.status) });
   }
   return out;
 }
@@ -40,7 +41,8 @@ async function price(id, body, user) {
   const base = n('base', true); const fuel = n('fuel'); const handling = n('handling');
   if (!errs.base && !(base > 0)) errs.base = ['Base freight must be greater than zero.'];
   const sub = base + fuel + handling;
-  const rate = body.vat_rate === undefined || body.vat_rate === '' ? VAT : Number(body.vat_rate);
+  const FS = require('./FreightAdminSync'); const bk = r.booking_id ? await one('SELECT id, number, scope, mode FROM bookings WHERE id=:i', { i: r.booking_id }) : null;
+  const rate = body.vat_rate === undefined || body.vat_rate === '' ? FS.defaultVatRate(bk) : Number(body.vat_rate);
   if (!(rate >= 0 && rate <= 100)) errs.vat_rate = ['The VAT rate must be between 0 and 100.'];
   const tax = body.tax === undefined || body.tax === '' ? Math.round(sub * rate / 100) : n('tax');
   const days = body.valid_days === undefined || body.valid_days === '' ? 7 : Number(body.valid_days);
@@ -51,12 +53,14 @@ async function price(id, body, user) {
   const lines = parse(r.lines);
   const alts = []; for (const [k, label] of [['express', 'Express'], ['economy', 'Economy']]) { const a = Number(body[`${k}_amount`]); if (a > 0) alts.push({ id: k, label, amount: Math.round(a), transit_days: Number(body[`${k}_days`]) > 0 ? Number(body[`${k}_days`]) : null, inclusions: [] }); }
   lines.options = alts; if (Number(body.transit_days) > 0) lines.transit_days = Number(body.transit_days);
+  lines.vat_rate = rate;
   lines.line_items = [{ code: 'base', label: 'Base freight', amount: base }, { code: 'fuel', label: 'Fuel surcharge', amount: fuel }, { code: 'handling', label: 'Handling', amount: handling }, { code: 'tax', label: `VAT (${rate}%)`, amount: tax }];
   await sequelize.query("UPDATE quotations SET amount=:a, currency=:c, valid_until=:v, status='Approved', lines=:l, decided_by=:u, updated_at=:t WHERE id=:i", { replacements: { a: total, c: cur, v: valid, l: JSON.stringify(lines), u: (user && user.id) || null, t, i: r.id } });
   await sequelize.query('INSERT INTO quote_events (quotation_id, kind, amount, note, created_at, updated_at) VALUES (:q,:k,:a,:n,:t,:t)', { replacements: { q: r.id, k: 'quote', a: total, n: str(body.note).slice(0, 255) || 'Priced by operations.', t } });
-  await require('./FreightAdminSync').applyQuotePrice({ ...r, amount: total, currency: cur, lines: JSON.stringify(lines) });
+  await FS.applyQuotePrice({ ...r, amount: total, currency: cur, lines: JSON.stringify(lines) });
+  if (r.booking_id) await FS.logEvent(r.booking_id, 'Quote sent', `Quote ${r.number}: ${total} ${cur} (valid until ${valid}).`, { id: user && user.id, name: user && user.name, role: user && user.role, kind: 'quote' }).catch(() => {});
   try { await require('./Notifier').notify(r.customer_id, 'quote', 'Quote ready', `Quote ${r.number} is ready: ${total} ${cur}, valid until ${valid}.`, { quote_id: r.id, booking_id: r.booking_id || null }); } catch (e) { /* notification is best effort */ }
-  return { id: r.id, number: r.number, status: 'Approved', customer_status: 'Quoted', amount: total, currency: cur, valid_until: `${valid}T23:59:59+01:00`, valid_until_date: valid, line_items: lines.line_items };
+  return { id: r.id, number: r.number, status: 'Approved', customer_status: 'Quoted', default_vat_rate: rate, vat_rate: rate, amount: total, currency: cur, valid_until: `${valid}T23:59:59+01:00`, valid_until_date: valid, line_items: lines.line_items };
 }
 /** Staff answer to a customer counter-offer: accept (the offered amount becomes the quote) or reject (the quoted price stands). Reprice goes through price(). */
 async function respondOffer(id, body, user) {

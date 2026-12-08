@@ -75,7 +75,8 @@ const METHODS = [
   { id: 'bank_transfer', name: 'Bank Transfer', sub_label: 'Direct bank deposit', icon: 'bank' },
 ].map((m) => ({ ...m, code: m.id, label: m.name, is_enabled: true }));
 // PAYMENT_MODE=fake (default for now): intents settle immediately as 'Success'. Set PAYMENT_MODE=live once a real gateway is wired in.
-const FAKE_PAYMENTS = () => (process.env.PAYMENT_MODE || 'fake') !== 'live';
+const PM = require('../../support/PaymentMode');
+const FAKE_PAYMENTS = () => PM.mode() !== 'live';
 const METHOD_LABEL = Object.fromEntries(METHODS.map((m) => [m.id, m.name]));
 async function myPayment(req, c) {
   const r = await one('SELECT * FROM payments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idOf(req), c: c.id });
@@ -182,7 +183,12 @@ module.exports = { validAt,
         require('../../services/Notifier').notify(c.id, 'booking', 'Quote accepted', `Quote ${r.number} was accepted. Booking ${bk.number} is approved; pay the invoice to confirm it.`, { booking_id: bk.id, quote_id: r.id }).catch(() => {});
       }
     }
-    if (r.booking_id) await require('../../services/FreightAdminSync').raiseInvoiceIfReady(r.booking_id);   // international air/sea: invoice once the booking is also approved
+    if (r.booking_id) {
+      const FS = require('../../services/FreightAdminSync');
+      await FS.applyQuotePrice({ ...r, status: 'Accepted' }).catch(() => {});   // keep the booking price in step if the customer picked another option
+      await FS.logEvent(r.booking_id, 'Quote accepted', `Quote ${r.number} accepted by the customer: ${num(r.amount)} ${r.currency || 'XAF'}.`, { id: (req.apiUser && req.apiUser.id) || null, name: c.name || 'Customer', role: 'customer', kind: 'quote' }).catch(() => {});
+      await FS.raiseInvoiceIfReady(r.booking_id);   // international air/sea: invoice once the booking is also approved
+    }
     ok(res, quoteView({ ...r, status: 'Accepted' }), 'Quote accepted.');
   }),
 
@@ -241,7 +247,9 @@ module.exports = { validAt,
   }),
 
   // ── payments ───────────────────────────────────────────────────────────────────────
-  methods(req, res) { ok(res, METHODS); },
+  /** The list of methods (array, unchanged) with the gateway mode in headers-free form: use GET /payments/mode for the object, or the `mode` field on every method. */
+  methods(req, res) { const mode = PM.mode(); const data = METHODS.map((m) => ({ ...m, mode, sandbox: mode === 'test', collects: m.id === 'mobile_money' ? ['phone', 'operator'] : [] })); res.set('X-Payment-Mode', mode); ok(res, data); },
+  mode(req, res) { const mode = PM.mode(); ok(res, { mode, sandbox: mode === 'test', operators: PM.OPERATORS, checkout: 'none', note: mode === 'test' ? 'Test mode: no real money moves; payments settle immediately.' : 'Live mode.' }); },
 
   createIntent: wrap(async (req, res, c) => {
     const b = req.body || {}; let inv;
@@ -266,12 +274,24 @@ module.exports = { validAt,
     if (!(amount > 0)) throw E('amount', 'The amount must be a positive number.');
     if (amount > balance) throw E('amount', `The amount cannot exceed the outstanding balance (${balance}).`);
     if (await one("SELECT id FROM payments WHERE invoice_id=:i AND status='Pending' AND deleted_at IS NULL", { i: inv.id })) throw conflict('A payment for this invoice is already awaiting confirmation.');
+    const fake = FAKE_PAYMENTS(); let payer = null;
+    if (b.method === 'mobile_money') {   // no hosted gateway page exists, so the payer number and operator are collected here
+      const fe = {}; const op = str(b.operator).toLowerCase(); const ph = str(b.phone).replace(/[\s-]/g, '');
+      if (b.phone !== undefined || b.operator !== undefined || process.env.PAYMENT_REQUIRE_PAYER === '1') {
+        if (!/^\+?\d{9,15}$/.test(ph)) fe.phone = ['Enter a valid mobile money number (digits, optional leading +).'];
+        if (!PM.OPERATORS.includes(op)) fe.operator = [`The operator must be one of: ${PM.OPERATORS.join(', ')}.`];
+      }
+      if (Object.keys(fe).length) throw new ApiError(422, 'The given data was invalid.', fe);
+      if (ph) payer = { phone: ph, operator: op };
+    }
     const t = new Date();
-    const fake = FAKE_PAYMENTS();
     await sequelize.query("INSERT INTO payments (number, invoice_id, customer_id, method, amount, fee, paid_on, status, created_at, updated_at) VALUES (:n,:i,:c,:m,:a,0,:d,:st,:t,:t)",
       { replacements: { n: code('PAY'), i: inv.id, c: c.id, m: METHOD_LABEL[b.method], a: amount, d: today(), st: fake ? 'Success' : 'Pending', t } });
     if (fake) { const M = require('../../models'); await require('../../services/Billing').recalc(await M.Invoice.findByPk(inv.id)); }   // settles the invoice; full payment confirms the booking
-    ok(res, { ...(await payFull(await one('SELECT * FROM payments WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id }))), test_payment: fake }, fake ? 'Test payment successful.' : 'Payment initiated; awaiting confirmation.', 201);
+    const row = await one('SELECT * FROM payments WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id });
+    const extra = { test_payment: fake, mode: PM.mode(), checkout_url: null, payer };   // no hosted checkout page exists yet: card/mobile money settle in-app (test) or are confirmed by the back office
+    if (b.method === 'bank_transfer') { extra.bank_details = PM.bank(); extra.reference = row.number; }
+    ok(res, { ...(await payFull(row)), ...extra }, fake ? 'Test payment successful.' : 'Payment initiated; awaiting confirmation.', 201);
   }),
 
   /** Terms / declaration acceptance before payment; recorded in the booking history. */

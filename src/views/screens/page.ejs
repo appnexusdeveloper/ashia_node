@@ -10,6 +10,7 @@
     const isExec = (((screen['blocks'][0] || {})['t']) ?? '') === 'executive';
     const __exportParams = module === 'dashboard' ? Object.assign({ 0: module, 1: slug }, request.only(['range', 'from', 'to', 'country', 'branch'])) : [module, slug];
 %>
+<% if (locals.payment_mode === 'test') { %><div class="test-mode-banner" style="background:#FFF4CC;border:1px solid #F5B800;color:#7a5a00;padding:8px 14px;border-radius:8px;margin-bottom:12px;font-weight:700">TEST MODE &mdash; payments are not live: no real money moves and customer payments settle immediately. Set PAYMENT_MODE=live once a real gateway is connected.</div><% } %>
 <div class="crumbs">
     <%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen['title'] %></b>
 </div>

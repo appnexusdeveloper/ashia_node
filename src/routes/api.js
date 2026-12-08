@@ -251,6 +251,7 @@ v1.get('/bookings/:id/change-requests', authApi, QP.changeRequests);
 v1.patch('/bookings/:id/change-requests/:rid', authApi, QP.withdrawChange);
 v1.delete('/bookings/:id/change-requests/:rid', authApi, QP.withdrawChange);
 v1.get('/payments/methods', wrap(QP.methods));
+v1.get('/payments/mode', wrap(QP.mode));
 v1.post('/payments/intents', authApi, wrap(QP.createIntent));
 v1.post('/customer/bookings/:id/declarations', authApi, wrap(QP.declarations));
 v1.get('/customer/bookings/:id/confirmation', authApi, wrap(QP.confirmation));

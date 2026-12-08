@@ -317,6 +317,7 @@ S.list = async (qs = {}) => {
   const order = `${SORT[qs.sort] || 'b.id'} ${String(qs.dir).toLowerCase() === 'asc' ? 'ASC' : 'DESC'}, b.id DESC`; const where = w.join(' AND ');
   const total = Number((await one(`SELECT COUNT(*) n ${BASE} WHERE ${where}`, r)).n);
   const data = await rows(`SELECT ${COLS} ${BASE} WHERE ${where} ORDER BY ${order} LIMIT ${size} OFFSET ${(page - 1) * size}`, r);
+  for (const x of data) x.booking_type_label = x.service_label && (x.service_label === 'Air Freight' || x.service_label === 'Sea Freight') ? x.service_label : x.booking_type;   // same service name as the detail header
   return { rows: data, total, page, size, pages: Math.max(1, Math.ceil(total / size)) };
 };
 S.pendingApproval = async (qs = {}) => S.list({ ...qs, pending_approval: 1 });
@@ -328,6 +329,24 @@ async function paymentSnapshot(t, b) {
   const amount = inv.reduce((s, i) => s + num(i.amount), 0); const paid = inv.reduce((s, i) => s + num(i.paid), 0);
   let status = b.payment_status; if (!['Refund Pending', 'Refunded'].includes(status) && inv.length) status = paid >= amount && amount > 0 ? 'Paid' : paid > 0 ? 'Partially Paid' : 'Unpaid';
   return { invoices: inv, payments: pay, invoiced: r2(amount), paid: r2(paid), status };
+}
+/** Staff view of a booking's documents: staff uploads (booking_documents) plus the files the customer uploaded in the app (freight_documents, ids "f<id>"). */
+const FSTATUS = { approved: 'Verified', verified: 'Verified', accepted: 'Verified', rejected: 'Rejected', pending: 'Pending' };
+async function allDocuments(id, b, t) {
+  const own = await rows('SELECT d.id, d.doc_type, d.original_name, d.mime, d.size, d.context, d.status, d.review_note, d.created_at, u.name uploaded_by FROM booking_documents d LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.booking_id = :id ORDER BY d.id DESC', { id }, t);
+  if (!(b && b.scope === 'international')) return own;
+  const FD = require('../support/FreightConfig').DOCS;
+  const cust = (await rows("SELECT d.id, d.doc_type, d.original_name, d.mime, d.size, d.status, d.reviewer_note, d.created_at FROM freight_documents d WHERE d.owner_type = 'booking' AND d.owner_id = :id AND d.deleted_at IS NULL ORDER BY d.id DESC", { id }, t))
+    .map((d) => ({ id: `f${d.id}`, doc_type: FD[d.doc_type] || d.doc_type, doc_key: d.doc_type, original_name: d.original_name, mime: d.mime, size: d.size, context: 'Customer app', status: FSTATUS[String(d.status).toLowerCase()] || d.status, review_note: d.reviewer_note || null, created_at: d.created_at, uploaded_by: 'Customer', source: 'customer' }));
+  return [...cust, ...own].sort((x, y) => new Date(y.created_at) - new Date(x.created_at));
+}
+/** One real state per required document: missing / uploaded_pending / verified / rejected, with the file to open. */
+function docChecklist(required, docs, bid) {
+  return required.map((r) => {
+    const have = docs.filter((x) => x.doc_type === r.doc_type); const pick = have.find((x) => x.status === 'Verified') || have.find((x) => x.status === 'Pending') || have[0] || null;
+    const state = !pick ? 'missing' : pick.status === 'Verified' ? 'verified' : pick.status === 'Rejected' ? 'rejected' : 'uploaded_pending';
+    return { ...r, state, status: { missing: 'Missing', uploaded_pending: 'Uploaded - pending verification', verified: 'Verified', rejected: 'Rejected' }[state], document_id: pick ? pick.id : null, file_name: pick ? pick.original_name : null, file_url: pick ? `/admin/bookings-api/${bid}/documents/${pick.id}/file?inline=1` : null, review_note: pick ? pick.review_note : null };
+  });
 }
 S.get = async (id, c) => {
   const b = await one(`SELECT b.*, ${S.TYPE_SQL} booking_type_v, ${S.DATE_SQL} booking_date_v, ${S.MODE_SQL} transport_mode_v, ${S.LABEL_SQL} service_label, c.code customer_code, c.name customer_name, c.phone customer_phone, c.city customer_city, c.kyc_status customer_kyc, u.name created_by_name ${BASE} WHERE b.id = :id AND b.deleted_at IS NULL`, { id });
@@ -348,11 +367,14 @@ S.get = async (id, c) => {
   if (trn && (trn.transporter_id || trn.vehicle_id || trn.driver_id)) fleet = await one(`SELECT (SELECT name FROM transporters WHERE id = :t) transporter, (SELECT plate FROM vehicles WHERE id = :v) vehicle, (SELECT name FROM drivers WHERE id = :d) driver`, { t: trn.transporter_id || 0, v: trn.vehicle_id || 0, d: trn.driver_id || 0 });
   const st = b.status; const w = canWrite(user);
   const kind = kindOf(b.service); const curPrice = await one('SELECT total FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true });
+  const docsAll = await allDocuments(id, b); const FSY = require('./FreightAdminSync');
+  if (lq) b.quotation_status_text = FSY.quoteLabel(lq.status);
+  if (FSY.isFreight(b)) { const cs = FSY.customerStatus(b, lq); b.customer_status = cs.label; b.customer_status_key = cs.key; b.customer_status_text = cs.text; }
   const qo = QUOTE_ONLY_SERVICES.includes(b.service);   // project / hazardous / bulk: the kg and package count are server-derived, so staff do not see them
   return {
     booking: qo ? { ...b, weight_kg: null, total_weight: null } : b, service_kind: qo ? 'quote_only' : kind, service_details: serviceDetails(kind, b, a, curPrice), addresses: addr, cargo: a.cargo ? { ...a.cargo, extra: js(a.cargo.extra), ...(qo ? { weight: null, weight_kg: null, quantity: null, total_packages: null } : {}) } : null, transport: trn, fleet,
-    pricing: (await rows('SELECT * FROM booking_pricing WHERE booking_id = :id ORDER BY version DESC', { id })), documents: await rows('SELECT d.id, d.doc_type, d.original_name, d.mime, d.size, d.context, d.status, d.review_note, d.created_at, u.name uploaded_by FROM booking_documents d LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.booking_id = :id ORDER BY d.id DESC', { id }),
-    required_documents: a.required, missing: a.missing, payment: ps,
+    pricing: await (async () => { const pl = await rows('SELECT * FROM booking_pricing WHERE booking_id = :id ORDER BY version DESC', { id }); const q = pl.some((p) => p.quotation_id) ? await one('SELECT lines FROM quotations WHERE id = :q', { q: pl.find((p) => p.quotation_id).quotation_id }) : null; const li = q ? (js(q.lines) || {}).line_items || [] : []; return pl.map((p) => ({ ...p, line_items: p.quotation_id && p.is_current ? li : undefined })); })(), documents: docsAll,
+    required_documents: docChecklist(a.required, docsAll, id), missing: a.missing, payment: ps,
     history: (await rows("SELECT * FROM booking_status_history WHERE booking_id = :id AND kind <> 'edit' ORDER BY id DESC", { id })), shipment,
     modifications: (await rows('SELECT m.*, u.name requested_by_name, d.name decided_by_name FROM booking_modifications m LEFT JOIN users u ON u.id = m.requested_by LEFT JOIN users d ON d.id = m.decided_by WHERE m.booking_id = :id ORDER BY m.id DESC', { id })).map((m) => ({ ...m, old_values: js(m.old_values), new_values: js(m.new_values) })),
     cancellations: await rows('SELECT x.*, u.name requested_by_name FROM booking_cancellations x LEFT JOIN users u ON u.id = x.requested_by WHERE x.booking_id = :id ORDER BY x.id DESC', { id }),
@@ -603,14 +625,23 @@ async function saveDoc(t, id, file, docType, c, context) {
   await run('INSERT INTO booking_documents (booking_id, doc_type, original_name, path, mime, size, context, status, uploaded_by, created_at, updated_at) VALUES (:id,:dt,:n,:p,:m,:sz,:ctx,\'Pending\',:u,:at,:at)', { id, dt: docType, n: orig, p: rel.replace(/\\/g, '/'), m: MIME[ext], sz: file.size, ctx: context || null, u: user ? user.id : null, at: now() }, t);
   return (await one('SELECT id FROM booking_documents WHERE path = :p', { p: rel.replace(/\\/g, '/') }, t)).id;
 }
-S.documents = async (id) => { await mustBook(id); return rows('SELECT d.id, d.doc_type, d.original_name, d.mime, d.size, d.context, d.status, d.review_note, d.created_at, u.name uploaded_by FROM booking_documents d LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.booking_id = :id ORDER BY d.id DESC', { id }); };
+S.documents = async (id) => { const b = await mustBook(id); return allDocuments(id, b); };
 S.addDocument = async (id, docType, file, c, context) => { needWrite(c); return sq.transaction(async (t) => { const b = await mustBook(id, t); if (['Cancelled', 'Closed'].includes(b.status)) throw err(409, `Documents cannot be added to a ${b.status} booking.`); const doc = await saveDoc(t, id, file, docType, c, context || 'Upload'); await hist(t, id, c, { kind: 'document', action: 'Document uploaded', remarks: `${docType}: ${file.originalname}` }); return { id: doc }; }); };
 S.verifyDocument = async (id, docId, b, c) => {
   const user = needWrite(c); if (!isApprover(user)) throw err(403, 'Only a super admin or operations manager can verify documents.'); b = b || {};
   if (!['Verified', 'Rejected'].includes(b.status)) throw err(422, 'Status must be Verified or Rejected.', { status: 'Verified or Rejected' }); if (b.status === 'Rejected' && !String(b.note || '').trim()) throw err(422, 'Enter the reason for rejecting the document.', { note: 'Reason is required.' });
+  if (/^f\d+$/.test(String(docId))) return sq.transaction(async (t) => {   // a file the customer uploaded in the app
+    const d = await one("SELECT * FROM freight_documents WHERE id = :d AND owner_type = 'booking' AND owner_id = :b AND deleted_at IS NULL", { d: String(docId).slice(1), b: id }, t); if (!d) throw err(404, 'Document not found.');
+    await run('UPDATE freight_documents SET status = :s, reviewer_note = :n, reviewed_by = :u, reviewed_at = :at, updated_at = :at WHERE id = :d', { s: b.status === 'Verified' ? 'Approved' : 'Rejected', n: str(b.note) || null, u: user.id, at: now(), d: d.id }, t);
+    const lbl = require('../support/FreightConfig').DOCS[d.doc_type] || d.doc_type; await hist(t, id, c, { kind: 'document', action: `Document ${b.status.toLowerCase()}`, remarks: `${lbl}${b.note ? ': ' + b.note : ''}` }); return { id: docId, status: b.status };
+  });
   return sq.transaction(async (t) => { const d = await one('SELECT * FROM booking_documents WHERE id = :d AND booking_id = :b', { d: docId, b: id }, t); if (!d) throw err(404, 'Document not found.'); await run('UPDATE booking_documents SET status = :s, review_note = :n, reviewed_by = :u, reviewed_at = :at, updated_at = :at WHERE id = :d', { s: b.status, n: str(b.note), u: user.id, at: now(), d: docId }, t); await hist(t, id, c, { kind: 'document', action: `Document ${b.status.toLowerCase()}`, remarks: `${d.doc_type}${b.note ? ': ' + b.note : ''}` }); return { id: docId, status: b.status }; });
 };
 S.documentFile = async (id, docId) => {
+  if (/^f\d+$/.test(String(docId))) {   // customer-app upload
+    const d = await one("SELECT d.* FROM freight_documents d JOIN bookings b ON b.id = d.owner_id WHERE d.id = :d AND d.owner_type = 'booking' AND d.owner_id = :b AND d.deleted_at IS NULL AND b.deleted_at IS NULL", { d: String(docId).slice(1), b: id }); if (!d) throw err(404, 'Document not found.');
+    const abs = require('../controllers/Api/CustomerDocumentController').resolveFile(d.file_path); if (!fs.existsSync(abs)) throw err(404, 'Document file is missing.'); return { file: abs, name: d.original_name, mime: d.mime };
+  }
   const d = await one('SELECT d.* FROM booking_documents d JOIN bookings b ON b.id = d.booking_id WHERE d.id = :d AND d.booking_id = :b AND b.deleted_at IS NULL', { d: docId, b: id }); if (!d) throw err(404, 'Document not found.');
   const file = path.resolve(UPLOAD_ROOT, d.path); if (!file.startsWith(UPLOAD_ROOT + path.sep) || !fs.existsSync(file)) throw err(404, 'Document file is missing.'); return { file, name: d.original_name, mime: d.mime };
 };

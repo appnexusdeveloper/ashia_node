@@ -72,14 +72,34 @@ async function applyQuotePrice(quotation, t) {
   const total = Number(quotation.amount) || 0; if (!(total > 0)) return;
   const cur = quotation.currency || b.currency || 'XAF'; const now = new Date();
   const lines = parse(quotation.lines); const items = Array.isArray(lines.line_items) ? lines.line_items : [];
-  const amt = (c) => Number((items.find((x) => x.code === c) || {}).amount) || 0;
-  const tax = amt('tax'); const freight = total - tax;
+  const amt = (c) => items.filter((x) => x.code === c).reduce((s, x) => s + (Number(x.amount) || 0), 0);
+  // Same line items as the quote: base -> freight, handling -> handling, fuel (+ option / other surcharges) -> additional, agreed discount -> discount, VAT -> tax.
+  const tax = amt('tax'); const known = ['base', 'fuel', 'handling', 'tax', 'offer_adjustment'];
+  const other = items.filter((x) => !known.includes(x.code)).reduce((s, x) => s + (Number(x.amount) || 0), 0); const adj = amt('offer_adjustment');
+  const handling = amt('handling'); const additional = amt('fuel') + other + (adj > 0 ? adj : 0); const discount = adj < 0 ? -adj : 0;
+  const freight = items.length ? amt('base') : total - tax;
+  const sub = freight + handling + additional - discount;
+  const rate = Number.isFinite(Number(lines.vat_rate)) && lines.vat_rate !== undefined && lines.vat_rate !== null ? Number(lines.vat_rate) : (sub > 0 ? Math.round((tax / sub) * 10000) / 100 : 0);
+  const vals = { f: freight, h: handling, ad: additional, d: discount, r: rate, x: tax, tot: total, c: cur, q: quotation.id || null, t: now };
   const cur_ = await one('SELECT id, locked FROM booking_pricing WHERE booking_id=:i AND is_current=:y', { i: b.id, y: true }, t);
   if (cur_ && cur_.locked) return;
-  if (cur_) await run("UPDATE booking_pricing SET freight=:f, tax=:x, total=:tot, currency=:c, source='quote', updated_at=:t WHERE id=:i", { f: freight, x: tax, tot: total, c: cur, t: now, i: cur_.id }, t);
-  else await run("INSERT INTO booking_pricing (booking_id,version,is_current,freight,loading,unloading,handling,insurance,additional,discount,tax_rate,tax,total,currency,source,locked,created_at,updated_at) VALUES (:i,1,:y,:f,0,0,0,0,0,0,0,:x,:tot,:c,'quote',:l,:t,:t)", { i: b.id, y: true, f: freight, x: tax, tot: total, c: cur, l: false, t: now }, t);
-  await run('UPDATE bookings SET amount=:a, currency=:c, updated_at=:t WHERE id=:i', { a: total, c: cur, t: now, i: b.id }, t);
+  if (cur_) await run("UPDATE booking_pricing SET freight=:f, handling=:h, additional=:ad, discount=:d, tax_rate=:r, tax=:x, total=:tot, currency=:c, quotation_id=:q, source='quote', updated_at=:t WHERE id=:id", { ...vals, id: cur_.id }, t);
+  else await run("INSERT INTO booking_pricing (booking_id,version,is_current,freight,loading,unloading,handling,insurance,additional,discount,tax_rate,tax,total,currency,quotation_id,source,locked,created_at,updated_at) VALUES (:i,1,:y,:f,0,0,:h,0,:ad,:d,:r,:x,:tot,:c,:q,'quote',:l,:t,:t)", { ...vals, i: b.id, y: true, l: false }, t);
+  await run('UPDATE bookings SET amount=:a, currency=:c, quotation_id=COALESCE(:q, quotation_id), updated_at=:t WHERE id=:i', { a: total, c: cur, q: quotation.id || null, t: now, i: b.id }, t);
 }
+
+/** Booking history entry written by the system / customer (staff actions go through BookingOps.hist). */
+async function logEvent(bookingId, action, remarks, actor, t) {
+  const b = await one('SELECT status FROM bookings WHERE id=:i', { i: bookingId }, t); if (!b) return;
+  await run("INSERT INTO booking_status_history (booking_id, kind, from_status, to_status, action, remarks, performed_by, user_name, user_role, created_at) VALUES (:b,:k,:s,:s,:a,:r,:u,:un,:ur,:t)",
+    { b: bookingId, k: (actor && actor.kind) || 'event', s: b.status, a: action, r: remarks ? String(remarks).slice(0, 500) : null, u: (actor && actor.id) || null, un: (actor && actor.name) || 'System', ur: (actor && actor.role) || 'system', t: new Date() }, t);
+}
+
+/** VAT pre-filled in Price & send: international air / sea freight is 0% (service catalogue base_tax), everything else 19.25%. */
+const defaultVatRate = (b) => (isFreight(b) || (b && b.scope === 'international') ? 0 : 19.25);
+/** One customer-facing text per quote status (the app shows these; admin screens use the same words). */
+const QUOTE_LABEL = { Pending: 'Under review', 'Under Review': 'Under review', Approved: 'Quoted', Accepted: 'Accepted', Declined: 'Declined', Rejected: 'Rejected', Expired: 'Expired' };
+const quoteLabel = (st) => QUOTE_LABEL[st] || st || null;
 
 /** Quote accepted + booking approved => invoice. Paying the invoice confirms the booking. */
 async function raiseInvoiceIfReady(bookingId, t) {
@@ -100,7 +120,7 @@ const STEPS = {
   submitted: ['Submitted', 'Booking submitted. Our team will review it shortly.'],
   quote_under_review: ['Quote under review', 'Quote under review. We are preparing your price.'],
   quoted: ['Quoted', 'Your quote is ready. Review and accept it to continue.'],
-  quote_accepted: ['Quote accepted', 'Quote accepted. Waiting for final approval.'],
+  quote_accepted: ['Quote accepted', 'Quote accepted. Awaiting booking approval, then payment.'],
   approved: ['Approved', 'Booking approved. Pay the invoice to confirm it.'],
   paid: ['Paid', 'Payment received. Your booking is being confirmed.'],
   confirmed: ['Confirmed', 'Booking confirmed.'],
@@ -121,4 +141,4 @@ function customerStatus(b, quote) {
   return { key, label: STEPS[key][0], text: STEPS[key][1] };
 }
 
-module.exports = { ensureRecords, applyQuotePrice, raiseInvoiceIfReady, customerStatus, STEPS, isFreight };
+module.exports = { ensureRecords, applyQuotePrice, raiseInvoiceIfReady, customerStatus, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };

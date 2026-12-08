@@ -174,7 +174,7 @@ class ScreenController {
       const Reviews = require('../services/DriverReviews');
       return res.render('screens/driver-reviews', { module, mod: m, slug: screen, screen: s, dash, rows: await Reviews.list({ kind: req.query.kind, status: req.query.status }), kinds: Object.keys(Reviews.KINDS), q: req.query, payouts: await Reviews.payouts(), partnerRows: await require('../services/PartnerReviews').list({ status: req.query.pstatus }), drivers: Object.fromEntries((await require('../models').Driver.findAll({ attributes: ['id', 'name'] })).map((d) => [d.id, d.name])) });
     }
-    return res.render('screens/page', { module, mod: m, slug: screen, screen: s, dash });
+    return res.render('screens/page', { module, mod: m, slug: screen, screen: s, dash, payment_mode: module === 'payments' ? require('../support/PaymentMode').mode() : null });
   }
 
   /** Individual customer profile from real records (?customer=<id>, default: most recent customer). */

@@ -83,16 +83,20 @@ test('meta + reference data seeded from verified sources', async () => {
 });
 
 test('country management: add, duplicate ISO, edit, deactivate/activate, detail', async () => {
-  const body = { name: 'Testland', iso2: 'zz', iso3: 'zzz', currency: 'Test Dollar', currency_code: 'tzd', trade_region: 'Europe', status: 'Active' };
-  let r = await admin.api('POST', '/countries', body); assert.equal(r.s, 201); assert.equal(r.d.iso2, 'ZZ'); S.zz = r.d.id;
-  r = await admin.api('POST', '/countries', { ...body, name: 'Testland 2' }); assert.equal(r.s, 422); assert.ok(r.j.errors.iso2);
+  // Countries cannot be deleted, so every run uses its own ISO codes / name (a fixed 'ZZ' made the test fail on a rerun against the same database).
+  const L = 'abcdefghijklmnopqrstuvwxyz'; const pick = (n) => Array.from({ length: n }, () => L[Math.floor(Math.random() * 26)]).join('');
+  let iso2; let iso3; for (let i = 0; i < 50; i++) { iso2 = 'x' + pick(1); iso3 = 'x' + pick(2); if (!(await q('SELECT id FROM countries WHERE UPPER(iso2) = :a OR UPPER(iso3) = :b', { a: iso2.toUpperCase(), b: iso3.toUpperCase() })).length) break; }
+  const uname = `Testland${stamp}`;
+  const body = { name: uname, iso2, iso3, currency: 'Test Dollar', currency_code: 'tzd', trade_region: 'Europe', status: 'Active' };
+  let r = await admin.api('POST', '/countries', body); assert.equal(r.s, 201); assert.equal(r.d.iso2, iso2.toUpperCase()); S.zz = r.d.id;
+  r = await admin.api('POST', '/countries', { ...body, name: `${uname} 2` }); assert.equal(r.s, 422); assert.ok(r.j.errors.iso2);
   r = await admin.api('POST', '/countries', { name: 'X' }); assert.equal(r.s, 422); assert.ok(r.j.errors.iso3);
   r = await admin.api('PUT', `/countries/${S.zz}`, { customs_authority: 'Testland Customs' }); assert.equal(r.s, 200); assert.equal(r.d.customs_authority, 'Testland Customs');
   r = await admin.api('PATCH', `/countries/${S.zz}/status`, { status: 'Inactive' }); assert.equal(r.s, 200); assert.equal(r.d.status, 'Inactive');
   r = await admin.api('PATCH', `/countries/${S.zz}/status`, { status: 'Bogus' }); assert.equal(r.s, 422);
   await admin.api('PATCH', `/countries/${S.zz}/status`, { status: 'Active' });
   r = await admin.api('GET', `/countries/${S.cm}`); assert.equal(r.s, 200); assert.ok(r.d.detail.ports);
-  r = await admin.api('GET', '/countries?search=testland'); assert.equal(r.d.total, 1);
+  r = await admin.api('GET', `/countries?search=${uname.toLowerCase()}`); assert.equal(r.d.total, 1);
   assert.equal((await admin.api('DELETE', `/countries/${S.zz}`)).s, 404, 'countries cannot be deleted');
   r = await admin.api('POST', '/customs-requirements', { country_id: S.de, declaration_type: 'Import', document_type: 'Commercial Invoice', mandatory: true }); assert.equal(r.s, 201);
   r = await admin.api('POST', '/customs-requirements', { country_id: S.de, declaration_type: 'Import', document_type: 'Commercial Invoice' }); assert.equal(r.s, 422);

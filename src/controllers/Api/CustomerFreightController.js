@@ -85,7 +85,7 @@ async function bookingView(b) {
   const cs = b.scope === 'international' ? FS.customerStatus(b, quote) : null;
   return {
     customer_status: cs && cs.label, customer_status_key: cs && cs.key, customer_status_text: cs && cs.text,
-    quotation_id: quote ? quote.id : null, quotation_number: quote ? quote.number : null, quotation_status: quote ? quote.status : null,
+    quotation_id: quote ? quote.id : null, quotation_number: quote ? quote.number : null, quotation_status: quote ? quote.status : null, quotation_status_text: quote ? FS.quoteLabel(quote.status) : null,
     quoted_amount: quote && Number(quote.amount) > 0 ? Number(quote.amount) : null, payment_status: b.payment_status || 'Unpaid', approval_status: b.approval_status || 'Not Submitted',
     id: b.id, number: b.number, service: b.service, scope: b.scope, mode: b.mode, trade_type: b.trade_type, origin: b.origin, destination: b.destination, pickup_date: b.pickup_date,
     cargo_description: b.cargo_description, weight_kg: b.weight_kg, status: b.status, amount: Number(b.amount || 0), info_request: b.info_request, details: d, documents: docs,
@@ -156,8 +156,15 @@ module.exports = {
     if (req.query.from) { w.push('created_at >= :f'); r.f = str(req.query.from); }
     if (req.query.to) { w.push('created_at <= :to'); r.to = `${str(req.query.to)} 23:59:59`; }
     const [{ n }] = await q(`SELECT COUNT(*) n FROM bookings WHERE ${w.join(' AND ')}`, r);
-    const rows = await q(`SELECT id, number, service, scope, mode, trade_type, origin, destination, pickup_date, status, amount, created_at FROM bookings WHERE ${w.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
-    ok(res, { items: rows.map((x) => ({ ...x, amount: Number(x.amount || 0) })), meta: meta(Number(n), p) });
+    const rows = await q(`SELECT id, number, service, scope, mode, trade_type, origin, destination, pickup_date, status, payment_status, amount, created_at FROM bookings WHERE ${w.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
+    const FS = require('../../services/FreightAdminSync');
+    const items = [];
+    for (const x of rows) {
+      let cs = null;
+      if (x.scope === 'international') cs = FS.customerStatus(x, await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: x.id }));
+      items.push({ ...x, amount: Number(x.amount || 0), customer_status: cs && cs.label, customer_status_key: cs && cs.key, customer_status_text: cs && cs.text });
+    }
+    ok(res, { items, meta: meta(Number(n), p) });
   }),
 
   uploadBookingDoc: wrap(async (req, res, c) => {
@@ -166,6 +173,7 @@ module.exports = {
     const type = str(req.body.doc_type); if (!F.DOCS[type]) throw E({ doc_type: [`doc_type must be one of: ${Object.keys(F.DOCS).join(', ')}.`] });
     const files = DC.takeFiles(req, ['pdf', 'jpg', 'png']); if (files.some((f) => f.size > 10 * 1024 * 1024)) throw E({ file: ['Max file size is 10 MB.'] });
     await insertDocs(c, 'booking', b.id, type, files);
+    await require('../../services/FreightAdminSync').logEvent(b.id, 'Document uploaded', `${F.DOCS[type]}: ${files.map((f) => f.name).join(', ')}`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'document' }).catch(() => {});
     if (b.status === 'Info Requested') await run("UPDATE bookings SET status='Pending', info_request=NULL, updated_at=:t WHERE id=:i", { t: new Date(), i: b.id });
     ok(res, await bookingView(await one('SELECT * FROM bookings WHERE id=:i', { i: b.id })), 'Document uploaded.', 201);
   }),
