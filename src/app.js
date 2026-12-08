@@ -62,6 +62,7 @@ app.use(loadUser);
 app.use(require('./middleware/apiLog'));
 app.use(csrf);
 
+app.use(require('./routes/wallets'));   // Finance -> Wallets (admin) before the generic /admin/{module}/{screen}
 app.use(require('./routes/web'));
 
 app.use(notFound);

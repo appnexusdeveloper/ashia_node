@@ -82,9 +82,9 @@ async function bookingView(b) {
   const quotes = await q('SELECT id, number, amount, currency, status, valid_until, lines, terms FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
   const FS = require('../../services/FreightAdminSync');
   const quote = await one('SELECT id, number, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
-  const cs = b.scope === 'international' ? FS.customerStatus(b, quote) : null;
+  const cs = FS.stageFields(b, quote);
   return {
-    customer_status: cs && cs.label, customer_status_key: cs && cs.key, customer_status_text: cs && cs.text,
+    customer_status: cs.customer_status, customer_status_key: cs.customer_status_key, customer_status_text: cs.customer_status_text, payment_required: cs.payment_required,
     quotation_id: quote ? quote.id : null, quotation_number: quote ? quote.number : null, quotation_status: quote ? quote.status : null, quotation_status_text: quote ? FS.quoteLabel(quote.status) : null,
     quoted_amount: quote && Number(quote.amount) > 0 ? Number(quote.amount) : null, payment_status: b.payment_status || 'Unpaid', approval_status: b.approval_status || 'Not Submitted',
     id: b.id, number: b.number, service: b.service, scope: b.scope, mode: b.mode, trade_type: b.trade_type, origin: b.origin, destination: b.destination, pickup_date: b.pickup_date,
@@ -137,6 +137,7 @@ module.exports = {
     });
     const created = await one('SELECT * FROM bookings WHERE number=:n', { n: number });
     await require('../../services/FreightAdminSync').ensureRecords(created.id);   // admin detail records + linked quote ("Quote under review")
+    await require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
     ok(res, await bookingView(created), 'Booking submitted for review.', 201);
   }),
   getBooking: wrap(async (req, res, c) => ok(res, await bookingView(await mine(req, c)))),
@@ -160,9 +161,8 @@ module.exports = {
     const FS = require('../../services/FreightAdminSync');
     const items = [];
     for (const x of rows) {
-      let cs = null;
-      if (x.scope === 'international') cs = FS.customerStatus(x, await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: x.id }));
-      items.push({ ...x, amount: Number(x.amount || 0), customer_status: cs && cs.label, customer_status_key: cs && cs.key, customer_status_text: cs && cs.text });
+      const cs = FS.stageFields(x, await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: x.id }));
+      items.push({ ...x, amount: Number(x.amount || 0), ...cs });
     }
     ok(res, { items, meta: meta(Number(n), p) });
   }),

@@ -27,12 +27,13 @@ async function customerOf(user) {
 }
 const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUser));
 
+const iconFor = (kind, svcId, x) => (kind === 'warehousing' ? 'warehouse' : kind === 'parcel' ? 'package' : (svcId === 'air_freight' || /air/i.test(String((x && x.mode) || '')) || /^air/i.test(String((x && x.service) || ''))) ? 'plane' : (svcId === 'sea_freight' || /sea/i.test(String((x && x.mode) || '')) || /^sea/i.test(String((x && x.service) || ''))) ? 'ship' : 'truck');
 async function timeline(s) {
   if (!s) throw new ApiError(404, 'Shipment not found.');
   const events = await q("SELECT from_status, to_status, note, created_at FROM status_histories WHERE subject_type LIKE '%Shipment' AND subject_id=:i ORDER BY id", { i: s.id });
   const cu = await one('SELECT number, status FROM customs_declarations WHERE shipment_id=:i AND deleted_at IS NULL ORDER BY id DESC LIMIT 1', { i: s.id });
   const bk = s.booking_id ? await one('SELECT number, service FROM bookings WHERE id=:i', { i: s.booking_id }) : null;
-  return { number: s.number, booking_number: bk && bk.number, service: (bk && bk.service) || s.service, origin: s.origin, destination: s.destination, status: s.status, eta: s.eta, current_location: s.current_location || null, milestone: s.milestone || null, container_no: s.container_no || null, customs_status: cu ? cu.status : null, delivery_status: s.status === 'Delivered' ? 'Delivered' : (s.delivery_date ? `Scheduled for ${s.delivery_date}` : 'Not scheduled'), delivered_at: s.delivered_at, events };
+  return { number: s.number, booking_number: bk && bk.number, service: (bk && bk.service) || s.service, origin: s.origin, destination: s.destination, status: s.status, eta: s.eta, current_location: s.current_location || null, milestone: s.milestone || null, container_no: s.container_no || null, customs_status: cu ? cu.status : null, delivery_status: s.status === 'Delivered' ? 'Delivered' : (s.delivery_date ? `Scheduled for ${s.delivery_date}` : 'Not scheduled'), delivered_at: require('../../utils/time').utcIso(s.delivered_at) || s.delivered_at, events: events.map((e) => ({ ...e, created_at: require('../../utils/time').utcIso(e.created_at) || e.created_at })) };
 }
 
 module.exports = {
@@ -113,12 +114,13 @@ module.exports = {
     const p = page(req); const where = ['customer_id=:c', 'deleted_at IS NULL']; const r = { c: c.id };
     if (req.query.status) { where.push('status=:s'); r.s = String(req.query.status); }
     const [{ n }] = await q(`SELECT COUNT(*) n FROM bookings WHERE ${where.join(' AND ')}`, r);
-    const rows = await q(`SELECT id, number, service, origin, destination, pickup_date, amount, status, created_at FROM bookings WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
+    const rows = await q(`SELECT id, number, service, scope, mode, origin, destination, pickup_date, amount, status, payment_status, created_at FROM bookings WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
     const CAT = require('./ServiceCatalogueController').CATALOGUE;
+    const FS = require('../../services/FreightAdminSync'); const qrows = rows.length ? await q(`SELECT booking_id, id, status FROM quotations WHERE deleted_at IS NULL AND booking_id IN (${rows.map((x) => Number(x.id)).join(',')}) ORDER BY id`, {}) : []; const lastQ = {}; for (const z of qrows) lastQ[z.booking_id] = z;
     const items = rows.map((x) => {
       const s = CAT.find((y) => y.name === x.service); const id = s ? s.id : ''; const code = s ? s.id : null;
       const kind = id === 'warehousing' ? 'warehousing' : (id === 'parcel_express' || id === 'express_courier') ? 'parcel' : 'freight';
-      return { ...money(x), service_name: serviceName(s, x.service), service_code: code, booking_kind: kind, icon: kind === 'warehousing' ? 'warehouse' : kind === 'parcel' ? 'package' : 'truck', show_route: kind !== 'warehousing', route_label: kind === 'warehousing' ? [x.destination, x.origin].filter(Boolean).join(', ') : `${x.origin} → ${x.destination}` };
+      const { scope, mode, ...rest } = x; return { ...money(rest), ...FS.stageFields(x, lastQ[x.id] || null), service_name: serviceName(s, x.service), service_code: code, booking_kind: kind, icon: iconFor(kind, id, x), show_route: kind !== 'warehousing', route_label: kind === 'warehousing' ? [x.destination, x.origin].filter(Boolean).join(', ') : `${x.origin} → ${x.destination}` };
     });
     ok(res, { items, meta: meta(num(n), p) });
   }),
@@ -168,6 +170,7 @@ module.exports = {
       handling: { loading: s(b.loading), unloading: s(b.unloading), instructions: s(b.instructions) }, addons,
     };
     const created = await sequelize.transaction((tx) => BF.persistBooking(tx, c.id, x, price, service));
+    require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
     require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
     const row = await one('SELECT id, number, service, origin, destination, pickup_date, amount, currency, status FROM bookings WHERE id=:id AND customer_id=:c', { id: created.id, c: c.id });
     ok(res, money(row), 'Booking submitted for approval.', 201);
@@ -179,7 +182,10 @@ module.exports = {
     const shipment = await one('SELECT id, number, status, eta FROM shipments WHERE booking_id=:i AND deleted_at IS NULL', { i: row.id });
     const { customer_id, deleted_at, branch_id, offer_code, approved_at, approved_by, updated_at, ...pub } = money(row);   // never expose internal fields
     const tl = await q("SELECT to_status status, created_at at FROM status_histories WHERE subject_type LIKE '%Booking' AND subject_id=:i ORDER BY id", { i: row.id });
-    const timeline = tl.length ? tl : [{ status: 'Submitted', at: row.created_at }, ...(row.status && row.status !== 'Pending' ? [{ status: row.status, at: row.updated_at }] : [])];
+    const FSY = require('../../services/FreightAdminSync'); const lastQuote = await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: row.id });
+    let timeline = await FSY.customerTimeline(row);
+    if (tl.length) timeline = [...timeline.filter((x) => x.status === 'Submitted'), ...tl.map((x) => ({ status: x.status, at: require('../../utils/time').utcIso(x.at) })), ...timeline.filter((x) => x.status !== 'Submitted')].filter((x, i, a) => a.findIndex((y) => y.status === x.status && y.at === x.at) === i).sort(require('../../utils/time').byTime('at'));
+    else if (row.status && row.status !== 'Pending' && !timeline.some((x) => x.status === row.status)) timeline.push({ status: row.status, at: require('../../utils/time').utcIso(row.updated_at) });
     const tr = await one('SELECT vehicle_type FROM booking_transport_requirements WHERE booking_id=:i', { i: row.id });
     if (pub.approval_status === 'Not Submitted' && ((req.apiUser && req.apiUser.account_type) === 'individual')) pub.approval_status = 'not_required';   // no corporate approval applies to individuals
     const qt = await one('SELECT id, number, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: row.id });
@@ -188,7 +194,7 @@ module.exports = {
     const [tot] = await q('SELECT COALESCE(SUM(i.amount),0) a, COALESCE(SUM(i.paid),0) p, COUNT(i.id) n FROM invoices i LEFT JOIN shipments s ON s.id = i.shipment_id WHERE (i.booking_id=:b OR s.booking_id=:b) AND i.deleted_at IS NULL', { b: row.id });
     let ps = String(row.payment_status || 'Unpaid');
     if (!/^refund/i.test(ps) && Number(tot.n) > 0) ps = Number(tot.a) > 0 && Number(tot.p) >= Number(tot.a) ? 'Paid' : Number(tot.p) > 0 ? 'Partially Paid' : 'Unpaid';
-    pub.payment_status = ps.toLowerCase().replace(/s+/g, '_');
+    pub.payment_status = ps.toLowerCase().replace(/\s+/g, '_');
     // payment amounts (whole units, same as `amount`): paid so far, what is still owed, and the individual payments
     const pays = await q("SELECT p.id, p.number, p.method, p.amount, p.status, p.paid_on, p.created_at, p.updated_at FROM payments p JOIN invoices i ON i.id = p.invoice_id LEFT JOIN shipments s ON s.id = i.shipment_id WHERE (i.booking_id=:b OR s.booking_id=:b) AND p.deleted_at IS NULL ORDER BY p.id", { b: row.id });
     const owed = Number(tot.n) > 0 ? Number(tot.a) : Number(row.amount || 0);
@@ -201,7 +207,7 @@ module.exports = {
     const kind = { warehousing: 'warehousing', parcel_express: 'parcel', express_courier: 'parcel' }[svc && svc.id] || 'freight';
     pub.service_code = svc ? svc.id : null; pub.booking_kind = kind; pub.service_name = serviceName(svc, row.service);
     pub.shipment_id = shipment ? shipment.id : null; pub.can_track = kind !== 'warehousing' && !!shipment;   // warehousing never has a shipment
-    pub.icon = { warehousing: 'warehouse', parcel: 'package', freight: 'truck' }[kind];
+    pub.icon = iconFor(kind, svc && svc.id, row);
     if (kind === 'warehousing') {
       const cd = (await one('SELECT extra FROM booking_cargo_details WHERE booking_id=:i', { i: row.id })) || {}; let ex = {}; try { ex = typeof cd.extra === 'object' && cd.extra ? cd.extra : JSON.parse(cd.extra || '{}'); } catch (e) { ex = {}; }
       const w = ex.warehouse || {}; const st = ex.storage || {};
@@ -219,6 +225,7 @@ module.exports = {
     const quoted = Number(pub.amount) > 0; if (qt && !quoted) pub.total = null; else pub.total = quoted ? Number(pub.amount) : (pub.amount === undefined ? null : Number(pub.amount));
     const qblock = qt ? { id: qt.id, number: qt.number, status: qt.status, amount: Number(qt.amount) || 0, currency: qt.currency || row.currency || 'XAF', valid_until: require('./QuotePaymentController').validAt(qt.valid_until) } : null;
     pub.quoted_amount = qblock && qblock.amount > 0 ? qblock.amount : null;
+    Object.assign(pub, FSY.stageFields({ ...row, payment_status: ps }, lastQuote)); if (pub.balance_due <= 0 && ps === 'paid') pub.payment_required = false;
     ok(res, { ...pub, vehicle: QO ? null : kind === 'warehousing' ? null : (tr && tr.vehicle_type) || row.load_type || null, timeline, requires_quote: !!qt && qt.status !== 'Accepted', quote_id: qt ? qt.id : null, quote: qblock, shipment: shipment || null });
   }),
 

@@ -362,8 +362,9 @@ If you did not create an account you can ignore this message.` }).catch(() => {}
   wallet: wrap(async (req, res, c) => {
     const a = await one('SELECT credit_limit, payment_terms, status FROM credit_accounts WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id });
     const [{ owed }] = await q('SELECT COALESCE(SUM(amount-paid),0) owed FROM invoices WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id });
-    if (!a) return ok(res, { has_credit_account: false, currency: 'XAF', credit_limit: 0, used: num(owed), available: 0 });
-    ok(res, { has_credit_account: true, currency: 'XAF', credit_limit: num(a.credit_limit), used: num(owed), available: Math.max(0, num(a.credit_limit) - num(owed)), payment_terms: a.payment_terms, status: a.status });
+    const Wl = require('../../services/Wallets'); const wv = Wl.view(await Wl.get('customer', c.id));   // stored-value wallet (balance / ledger) alongside the credit account
+    if (!a) return ok(res, { ...wv, has_credit_account: false, currency: 'XAF', credit_limit: 0, used: num(owed), available: 0 });
+    ok(res, { ...wv, has_credit_account: true, currency: 'XAF', credit_limit: num(a.credit_limit), used: num(owed), available: Math.max(0, num(a.credit_limit) - num(owed)), payment_terms: a.payment_terms, status: a.status });
   }),
 };
 

@@ -45,7 +45,8 @@ class Payouts {
   }
 
   static async save(ds, id, f, outer = null) {
-    return k.transaction(async (t) => {
+    let walletCredit = null;   // a payout marked Paid is credited to the partner's wallet once the transaction has committed
+    const saved = await k.transaction(async (t) => {
       const p = id ? await k.findOrFail(models.TransporterPayout, id, k.lock(t)) : models.TransporterPayout.build({});
       const user = k.authUser();
       const old = id ? k.nn(p.status, 'Pending') : 'Pending';
@@ -85,6 +86,7 @@ class Payouts {
         decided_by: status !== old ? user.id : p.decided_by,
       });
       await p.save({ transaction: t });
+      if (status === 'Paid' && old !== 'Paid') walletCredit = { partner: p.transporter_id, amount: Number(gross) - Number(comm), number: p.number, user };
 
       if (!id) {
         await models.Dispatch.update({ payout_id: p.id }, { where: { id: trips }, transaction: t });
@@ -93,6 +95,8 @@ class Payouts {
       }
       return p;
     }, outer);
+    if (walletCredit && !outer && walletCredit.amount > 0) await require('./Wallets').move('partner', walletCredit.partner, 'credit', walletCredit.amount, { source: 'payout', reference: walletCredit.number, actor: { id: walletCredit.user && walletCredit.user.id, name: walletCredit.user && walletCredit.user.name, role: walletCredit.user && walletCredit.user.role }, note: `Payout ${walletCredit.number} paid` }).catch((e) => console.error('[wallet] payout credit failed', e.message));
+    return saved;
   }
 
   static async delete(ds, id, outer = null) {

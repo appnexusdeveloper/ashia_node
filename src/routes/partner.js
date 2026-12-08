@@ -17,6 +17,8 @@ module.exports = (authApi, limit) => {
   const sec = (m, p, h) => r[m](p, authApi, wrap(h));
   const lim = (m, p, ...h) => r[m](p, limit, ...h.map(wrap));
 
+  const WC = require('../controllers/Api/WalletController');
+  sec('get', '/partner/wallet', WC.partner.show); sec('get', '/partner/wallet/transactions', WC.partner.transactions); sec('post', '/partner/wallet/test-topup', WC.partner.topup);
   // 1-2 app content
   pub('get', '/app/onboarding-slides', async (q, s2) => ok(s2, [{ id: 1, title: 'Regular Business', body: 'Access verified and high-quality transport orders.' }, { id: 2, title: 'Better Earnings', body: 'Competitive rates and timely, secure payments.' }, { id: 3, title: 'Manage Your Fleet', body: 'Add vehicles, drivers and track your operations in one app.' }, { id: 4, title: 'Wide Coverage', body: 'Domestic and international transport opportunities.' }]));
   pub('get', '/app/languages', async (q, s2) => ok(s2, require('../support/Locales').LOCALES.map((l) => ({ code: l.code, name: l.native_name, english_name: l.name }))));

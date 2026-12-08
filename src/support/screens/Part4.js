@@ -87,6 +87,7 @@ class Part4 {
             'refunds-disputes' : P.lst('Refund & Dispute Management', 'refunds', [
                 'Open Cases|48|+6|alert-circle|pink', 'Refunded (30d)|$12,480|+4%|undo|yellow', 'Disputes Won|71%|+3%|trophy|green', 'Avg. Resolution|3.2 d|−0.4|timer|blue',
             ], {'tabs' : ['All', 'Refund', 'Dispute', 'Chargeback'], 'actions' : ['New Refund|plus|primary']}),
+            'wallets' : P.s('Wallets – Customers & Partners', [], 'Balances, ledger, add or deduct money (test money while not live)', []),
             'wallet-admin' : P.lst('Customer Wallet Administration', 'wallets', [
                 'Active Wallets|4,820|+210|wallet|blue', 'Total Balance|$412k|+8%|coins|green', 'Top-ups (30d)|$186k|+12%|plus-circle|yellow', 'Frozen|9|+1|snowflake|pink',
             ], {'actions' : ['Adjust Balance|sliders-horizontal|primary']}),

@@ -388,7 +388,8 @@ async function assignTx(t, id, kind, refId, c, initial) {
   if (['Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'Delivery Attempted'].includes(st)) await syncDispatch(t, { ...s, ...f });
   if (s.status === 'Failed') await run("UPDATE shipment_failures SET resolution_status = 'Reassigned' WHERE shipment_id = :id AND resolution_status = 'Open'", { id }, t);
 }
-S.assign = (id, kind, refId, c) => { if (!refId) return Promise.reject(err(422, `${kind} is required.`, { [kind.toLowerCase() + '_id']: `Select a ${kind.toLowerCase()}.` })); return sq.transaction(async (t) => { await assignTx(t, id, kind, refId, c); return { id, kind, ref_id: refId }; }); };
+S.assign = async (id, kind, refId, c) => { const sh = await one('SELECT booking_id FROM shipments WHERE id = :id', { id }); if (sh && sh.booking_id) await require('./Wallets').assertPaid(sh.booking_id); return S.assign0(id, kind, refId, c); };
+S.assign0 = (id, kind, refId, c) => { if (!refId) return Promise.reject(err(422, `${kind} is required.`, { [kind.toLowerCase() + '_id']: `Select a ${kind.toLowerCase()}.` })); return sq.transaction(async (t) => { await assignTx(t, id, kind, refId, c); return { id, kind, ref_id: refId }; }); };
 
 // ───────────── tracking
 S.tracking = async (id) => {

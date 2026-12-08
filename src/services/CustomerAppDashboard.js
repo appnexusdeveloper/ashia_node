@@ -7,6 +7,8 @@ const one = async (sql, r) => (await q(sql, r))[0] || {};
 const num = (v) => Number(v) || 0;
 const PARCEL = "b.service = 'Parcel Express' AND b.deleted_at IS NULL";
 
+/** A service code (domestic_road_freight_ftl) is shown by its name (Road Freight FTL). */
+const svcName = (v) => { try { const s = require('../controllers/Api/ServiceCatalogueController').CATALOGUE.find((x) => x.id === v || x.code === v); return s ? s.name : v; } catch (e) { return v; } };
 async function data() {
   const parcel = await one(`SELECT COUNT(*) total, SUM(CASE WHEN b.status = 'Pending' THEN 1 ELSE 0 END) pending, SUM(CASE WHEN b.status NOT IN ('Cancelled','Rejected') THEN b.amount ELSE 0 END) revenue FROM bookings b WHERE ${PARCEL}`);
   const parcels = await q(`SELECT b.id, b.number, b.origin, b.destination, b.weight_kg, b.amount, b.currency, b.status, b.payment_status FROM bookings b WHERE ${PARCEL} ORDER BY b.id DESC LIMIT 5`);
@@ -26,7 +28,7 @@ async function data() {
     parcels: { total: num(parcel.total), pending: num(parcel.pending), revenue: num(parcel.revenue), recent: parcels.map((r) => ({ ...r, amount: num(r.amount), weight_kg: num(r.weight_kg) })) },
     quotes: { waiting: num(quoteCount.waiting), quoted: num(quoteCount.quoted), accepted: num(quoteCount.accepted), recent: quotes.map((r) => ({ ...r, amount: num(r.amount) })) },
     payments: { paid: num(pay.paid), partial: num(pay.partial), unpaid: num(pay.unpaid), collected: num(money.collected), due: num(due.due), recent: payments.map((r) => ({ ...r, amount: num(r.amount) })) },
-    approvals: { count: num(pend.n), recent: pending.map((r) => ({ ...r, amount: num(r.amount) })) },
+    approvals: { count: num(pend.n), recent: pending.map((r) => ({ ...r, service: svcName(r.service), amount: num(r.amount) })) },
   };
 }
 module.exports = { data };

@@ -1,0 +1,19 @@
+<% layout('layouts/admin') %>
+<% section('title', 'Wallets') %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)">Wallets</b></div>
+<% if (locals.payment_mode === 'test') { %><div class="test-mode-banner" style="background:#FFF4CC;border:1px solid #F5B800;color:#7a5a00;padding:8px 14px;border-radius:8px;margin-bottom:12px;font-weight:700">TEST MODE &mdash; wallet balances are TEST MONEY. Nothing here is real money.</div><% } %>
+<div class="page-head"><div><h1>Wallets</h1><p>Customer and transporter wallets: balances, ledger, add or deduct money.</p></div></div>
+<div class="card"><div class="card-b">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"><input id="w-q" placeholder="Search name or code" style="padding:8px;min-width:240px"><select id="w-t"><option value="">All</option><option value="customer">Customers</option><option value="partner">Partners</option></select><button class="btn primary" id="w-go" type="button">Search</button></div>
+  <table class="tbl" style="width:100%"><thead><tr><th>Owner</th><th>Type</th><th>Balance</th><th>Last transaction</th><th></th></tr></thead><tbody id="w-rows"><tr><td colspan="5">Loading…</td></tr></tbody></table>
+</div></div>
+<div class="card" id="w-detail" style="margin-top:14px" hidden><div class="card-h"><h3 id="w-title"></h3></div><div class="card-b">
+  <div id="w-bal" style="font-size:20px;font-weight:700;margin-bottom:10px"></div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"><input id="w-amt" type="number" min="1" placeholder="Amount (XAF)" style="padding:8px"><input id="w-reason" placeholder="Reason (required)" style="padding:8px;min-width:220px"><input id="w-ref" placeholder="Reference (required in live)" style="padding:8px"><button class="btn primary" id="w-add" type="button">Add money</button><button class="btn" id="w-sub" type="button">Deduct</button></div>
+  <div id="w-msg" class="muted" style="margin-bottom:8px"></div>
+  <table class="tbl" style="width:100%"><thead><tr><th>When (UTC)</th><th>Type</th><th>Amount</th><th>Balance after</th><th>Reference</th><th>Actor</th><th>Note</th></tr></thead><tbody id="w-tx"></tbody></table>
+</div></div>
+<div id="w-root" data-token="<%= csrf_token() %>" hidden></div>
+<script src="/wallets/wallets.js?v=1"></script>
+<% __output = end(__output) %>

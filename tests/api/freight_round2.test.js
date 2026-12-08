@@ -91,9 +91,9 @@ test('Price & send keeps the breakdown, links the quotation, defaults VAT to 0% 
 test('quote accepted: history, customer status text and stage', async () => {
   const r = await api('POST', `/quotes/${quote.id}/accept`, { tok: A, body: {} }); assert.equal(r.status, 200, JSON.stringify(r.body));
   const cb = (await api('GET', `/customer/freight/bookings/${bk.id}`, { tok: A })).body.data;
-  assert.equal(cb.customer_status, 'Quote accepted'); assert.equal(cb.customer_status_key, 'quote_accepted'); assert.match(cb.customer_status_text, /Awaiting booking approval/);
-  const list = (await api('GET', '/customer/freight/bookings', { tok: A })).body.data.items.find((x) => x.id === bk.id); assert.equal(list.customer_status, 'Quote accepted');
-  const d = (await staff('GET', `/${bk.id}`)).d; assert.equal(d.booking.customer_status, 'Quote accepted');
+  assert.equal(cb.customer_status, 'Awaiting payment'); assert.equal(cb.customer_status_key, 'awaiting_payment'); assert.match(cb.customer_status_text, /Pay now/);
+  const list = (await api('GET', '/customer/freight/bookings', { tok: A })).body.data.items.find((x) => x.id === bk.id); assert.equal(list.customer_status, 'Awaiting payment');
+  const d = (await staff('GET', `/${bk.id}`)).d; assert.equal(d.booking.customer_status, 'Awaiting payment');
   const acts = d.history.map((h) => h.action); for (const a of ['Document uploaded', 'Quote sent', 'Quote accepted']) assert.ok(acts.includes(a), `${a} in ${acts}`);
   const qa = d.history.find((h) => h.action === 'Quote accepted'); assert.equal(qa.user_role, 'customer'); assert.ok(qa.created_at && qa.user_name);
   assert.equal(d.history.find((h) => h.action === 'Quote sent').user_role, 'super_admin');

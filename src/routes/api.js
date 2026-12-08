@@ -41,6 +41,12 @@ router.use(express.json({ limit: '1mb' }));
 router.use(express.urlencoded({ extended: true, limit: '1mb' }));   // form-urlencoded
 router.use(require('../middleware/bodyParsers').multipart());        // form-data (Postman default)
 router.use((req, res, next) => { if (!req.body || typeof req.body !== 'object') req.body = {}; next(); });
+// Text must be UTF-8: a client that sends Latin-1 produces the replacement character (U+FFFD) in names such as "Yaounde". Refuse it instead of saving corrupted text.
+const BAD = String.fromCharCode(0xFFFD);
+const hasBadText = (v, d = 0) => (typeof v === 'string' ? v.includes(BAD) : d < 6 && v && typeof v === 'object' ? Object.values(v).some((x) => hasBadText(x, d + 1)) : false);
+router.use((req, res, next) => (['POST', 'PUT', 'PATCH'].includes(req.method) && hasBadText(req.body)
+  ? require('../utils/apiResponse').fail(req, res, 422, 'The text contains invalid characters. Send the request as UTF-8.')
+  : next()));
 
 const authApi = wrap(async (req, res, next) => {
   const m = /^Bearer\s+(.+)$/i.exec(req.get('Authorization') || '');
@@ -48,6 +54,11 @@ const authApi = wrap(async (req, res, next) => {
   const user = claims && await models.User.findByPk(claims.sub);
   if (!user || !user.is_active) throw new ApiError(401, 'Unauthenticated.');
   req.apiUser = user; next();
+});
+
+const optionalAuth = wrap(async (req, res, next) => {   // sets req.apiUser when a valid token is sent; anonymous calls continue
+  const m = /^Bearer\s+(.+)$/i.exec(req.get('Authorization') || ''); const claims = m && T.verifyAccess(m[1]);
+  const user = claims && await models.User.findByPk(claims.sub); if (user && user.is_active) req.apiUser = user; next();
 });
 
 const v1 = express.Router();
@@ -250,7 +261,9 @@ v1.post('/bookings/:id/reschedule', authApi, wrap(QP.rescheduleBooking));
 v1.get('/bookings/:id/change-requests', authApi, QP.changeRequests);
 v1.patch('/bookings/:id/change-requests/:rid', authApi, QP.withdrawChange);
 v1.delete('/bookings/:id/change-requests/:rid', authApi, QP.withdrawChange);
-v1.get('/payments/methods', wrap(QP.methods));
+v1.get('/payments/methods', optionalAuth, wrap(QP.methods));
+const WC = require('../controllers/Api/WalletController');
+v1.get('/customer/wallet/transactions', authApi, wrap(WC.customer.transactions)); v1.post('/customer/wallet/test-topup', authApi, wrap(WC.customer.topup));
 v1.get('/payments/mode', wrap(QP.mode));
 v1.post('/payments/intents', authApi, wrap(QP.createIntent));
 v1.post('/customer/bookings/:id/declarations', authApi, wrap(QP.declarations));

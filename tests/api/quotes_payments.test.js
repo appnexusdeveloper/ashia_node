@@ -91,7 +91,7 @@ test('booking cancel / modify / reschedule create admin change requests', async 
 });
 
 test('payments: methods, intent validation, duplicate guard, retry and receipt rules', async () => {
-  assert.equal((await api('GET', '/payments/methods')).body.data.length, 3);
+  assert.equal((await api('GET', '/payments/methods')).body.data.filter((m) => m.id !== 'wallet').length, 3);
   const t = new Date();
   await run('INSERT INTO invoices (number, customer_id, issued_on, due_on, amount, paid, created_at, updated_at) VALUES (:n,:c,:i,:d,1000,200,:t,:t)', { n: `INV-QP${stamp}`, c: custA.id, i: days(-2), d: days(10), t });
   const [inv] = await sql('SELECT id FROM invoices WHERE number=:n', { n: `INV-QP${stamp}` });

@@ -64,6 +64,7 @@ r.post('/:id/close', h((req) => Bk.close(req.params.id, B(req), c(req))));
 r.post('/:id/shipment', h((req) => Bk.createShipment(req.params.id, B(req), c(req)), 201));
 r.get('/:id/shipments', h((req) => Bk.shipments(req.params.id)));
 r.get('/:id/history', h((req) => Bk.history(req.params.id)));
+r.post('/:id/on-credit', h((req) => Bk.markOnCredit(req.params.id, B(req), c(req))));
 r.get('/:id/documents', h((req) => Bk.documents(req.params.id)));
 r.post('/:id/documents', up, h((req) => Bk.addDocument(req.params.id, B(req).doc_type, req.file, c(req), B(req).context), 201));
 r.post('/:id/documents/:docId/verify', h((req) => Bk.verifyDocument(req.params.id, req.params.docId, B(req), c(req))));

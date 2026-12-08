@@ -85,6 +85,7 @@ class Workflow {
 
   /** Approve a booking and create (once) its shipment. Safe to call repeatedly. */
   static async approveBooking(b, u = null, status = 'Approved', outer = null) {
+    if (!outer && status === 'Approved') { const g = await require('./Wallets').gate(b.id); g.blocked && Workflow.fail(g.reason); }   // payment gate (ENFORCE_PAYMENT_GATE=1)
     return k.transaction(async (t) => {
       b = await k.findOrFail(models.Booking, b.id, k.lock(t));
       b.status === 'Rejected' && Workflow.fail('A rejected booking cannot be approved.');
@@ -142,6 +143,7 @@ class Workflow {
   }
 
   static async dispatch(s, tr, v, dr, u = null, outer = null) {
+    if (!outer && s && s.booking_id) { const g = await require('./Wallets').gate(s.booking_id); g.blocked && Workflow.fail(g.reason); }   // payment gate
     return k.transaction(async (t) => {
       s = await k.findOrFail(models.Shipment, s.id, k.lock(t));
       s.status === 'Pending' || Workflow.fail(`Shipment ${s.number} is ${s.status} and cannot be dispatched.`);

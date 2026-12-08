@@ -535,6 +535,7 @@ module.exports = {
     else { try { await require('../../services/CustomerMgmt').assertCanBook(c.id, p.total); } catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; } }
     const svc = CATALOGUE.find((s) => s.id === x.route.service);
     const created = await sequelize.transaction((tx) => persistBooking(tx, c.id, x, p, svc));
+    require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
     require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
     let quote = null;
     if (manual) { quote = await require('./QuotePaymentController').createBookingQuote(c, created, x, svc); require('../../services/Notifier').notify(c.id, 'quote', 'Quote requested', `Your quote request ${quote.number} for booking ${created.number} is under review.`, { booking_id: created.id, quote_id: quote.id }).catch(() => {}); }

@@ -30,6 +30,8 @@ const dialect = () => sequelize().getDialect();
 
 // ───────────── helpers
 
+// One reporting currency for every money figure on the dashboard (invoices carry no currency; all are XAF).
+const CUR = (process.env.DASHBOARD_CURRENCY || 'XAF') + ' ';
 const n = (v) => (v === null || v === undefined || v === '' ? 0 : Number(v));
 const today = () => dayjs.utc().startOf('day');
 const fmtTs = (d) => d.format('YYYY-MM-DD HH:mm:ss.SSS');
@@ -152,6 +154,7 @@ class Q {
 // ───────────── class
 
 class ExecutiveDashboard {
+  static OPERATING = [['TD', 'Chad'], ['CM', 'Cameroon'], ['CF', 'Central African Republic'], ['GA', 'Gabon'], ['CG', 'Congo'], ['NE', 'Niger'], ['NG', 'Nigeria']];
   static PRESETS = { today: 'Today', '7d': 'Last 7 Days', '30d': 'Last 30 Days', '90d': 'Last 90 Days', mtd: 'This Month', lastmonth: 'Last Month', ytd: 'This Year', all: 'All Time', custom: 'Custom Range' };
   static SERVICES = { 'Road Freight': '#1765C0', International: '#7C5CFC', 'Air Freight': '#F5B800', 'Sea Freight': '#E5484D', Warehousing: '#22A559' };
   static ACTIVE_VEHICLE = ['Available', 'On Trip'];
@@ -335,7 +338,7 @@ class ExecutiveDashboard {
       kpis: {
         'Total Shipments': [number_format(ships), this.delta(ships, prev ? prev.ships : null)],
         'Total Bookings': [number_format(books), this.delta(books, prev ? prev.books : null)],
-        'Total Revenue': [revenue === null ? 'Restricted' : Fmt.money(revenue), this.delta(revenue, prev ? prev.rev : null)],
+        'Total Revenue': [revenue === null ? 'Restricted' : Fmt.money(revenue, CUR), this.delta(revenue, prev ? prev.rev : null)],
         'Active Vehicles': [number_format(vehicles), ''],
         'Active Drivers': [number_format(drivers), ''],
         'Active Transporters': [number_format(transporters), ''],
@@ -408,8 +411,8 @@ class ExecutiveDashboard {
   }
 
   async revenueByService() {
-    const q = this.invoices().join('INNER JOIN shipments ON shipments.id = invoices.shipment_id').whereNull('shipments.deleted_at');
-    const by = await q.pluck('shipments.service AS s, SUM(invoices.amount) AS a', 's', 'a', { group: 'shipments.service' });
+    const q = this.invoices().join('LEFT JOIN shipments ON shipments.id = invoices.shipment_id').join('LEFT JOIN bookings ON bookings.id = invoices.booking_id').whereRaw('shipments.deleted_at IS NULL', []);   // invoices raised on a booking (no shipment yet) count too
+    const by = await q.pluck('COALESCE(shipments.service, bookings.service) AS s, SUM(invoices.amount) AS a', 's', 'a', { group: 'COALESCE(shipments.service, bookings.service)' });
     const vals = Object.values(by).map(n);
     const total = vals.reduce((s, v) => s + v, 0);
     const max = Math.max(1.0, vals.length ? Math.max(...vals) : 0);
@@ -417,8 +420,10 @@ class ExecutiveDashboard {
     const out = [];
     for (const [name, color] of Object.entries(ExecutiveDashboard.SERVICES)) {
       const a = n(by[name]);
-      out.push([name === 'International' ? 'International Freight' : name, Fmt.money(a), total ? round(a / total * 100) + '%' : '0%', Math.trunc(round(a / max * 100)), icons[name], color]);
+      out.push([name === 'International' ? 'International Freight' : name, Fmt.money(a, CUR), total ? round(a / total * 100) + '%' : '0%', Math.trunc(round(a / max * 100)), icons[name], color]);
     }
+    const other = total - Object.keys(ExecutiveDashboard.SERVICES).reduce((s, k) => s + n(by[k]), 0);   // services outside the standard list: the rows always add up to the total
+    if (other > 0.005) out.push(['Other', Fmt.money(other, CUR), total ? round(other / total * 100) + '%' : '0%', Math.trunc(round(other / max * 100)), 'package', '#94A3B8']);
     return out;
   }
 
@@ -525,6 +530,7 @@ class ExecutiveDashboard {
       c.bookings += r.bookings;
       if (this.canSeeRevenue) c.revenue += r.revenue;
     }
+    if (!this.country) for (const [code, name] of ExecutiveDashboard.OPERATING) if (![...by.keys()].some((k) => String(k).toLowerCase() === name.toLowerCase() || String(k).toUpperCase() === code)) by.set(name, { country: name, branches: 0, shipments: 0, bookings: 0, revenue: this.canSeeRevenue ? 0.0 : null });   // Chad-first: every operating country is listed, zero rows included
     const rows = [...by.values()];
     rows.sort((a, b) => ((b.revenue || 0) - (a.revenue || 0)) || (b.shipments - a.shipments));
     return rows;
@@ -594,7 +600,7 @@ class ExecutiveDashboard {
     return [
       ['On-Time Delivery', ot && n(ot.n) > 0 ? number_format(n(ot.ok) / n(ot.n) * 100, 1) + '%' : '—', 'target', '#1765C0', '#e1edfd'],
       ['Vehicle Utilization', activeVehicles > 0 ? number_format(onTrip / activeVehicles * 100, 1) + '%' : '—', 'truck', '#1765C0', '#e1edfd'],
-      ['Gross Profit', profit === null ? '—' : Fmt.money(profit), 'trending-up', '#22A559', '#dff5e7'],
+      ['Gross Profit', profit === null ? '—' : Fmt.money(profit, CUR), 'trending-up', '#22A559', '#dff5e7'],
       ['Customer Satisfaction', csat, 'star', '#F59E0B', '#fff1d9'],
     ];
   }

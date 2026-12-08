@@ -6,7 +6,7 @@
   const fmt = (v) => Number(v || 0).toLocaleString('en-US');
   const day = (v) => (v ? String(v).slice(0, 10) : '—');
   const pill = (s) => ({ Verified: 'green', Active: 'green', Delivered: 'green', Success: 'green', Paid: 'green', Approved: 'green', Rejected: 'red', Delayed: 'red', Cancelled: 'red', Suspended: 'red', Failed: 'red' }[s] || 'amber');
-  const tabs = [['overview', 'Overview'], ['bookings', 'Bookings'], ['shipments', 'Shipments'], ['payments', 'Payments'], ['documents', 'Documents'], ['activity', 'Activity']];
+  const tabs = [['overview', 'Overview'], ['bookings', 'Bookings'], ['shipments', 'Shipments'], ['payments', 'Payments'], ['wallet', 'Wallet'], ['documents', 'Documents'], ['activity', 'Activity']];
 %>
 <div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
 <div class="page-head"><div><h1><%= screen.title %></h1><p>Full customer account view</p></div><a class="btn" href="/admin/customers/kyc-verification">← KYC &amp; Verification</a></div>
@@ -67,6 +67,10 @@
 <% if (!data.payments.length) { %><tr><td colspan="5" style="text-align:center;padding:24px;color:#6b7a90">No payments yet.</td></tr><% } %>
 <% for (const r of data.payments) { %><tr><td><b><%= r.number %></b></td><td><%= r.method %></td><td><%= fmt(r.amount) %></td><td><%= day(r.paid_on) %></td><td><span class="pill <%= pill(r.status) %>"><%= r.status %></span></td></tr><% } %></tbody></table></div>
 
+<% } else if (tab === 'wallet') { %>
+<div id="cust-wallet"></div>
+<script src="/wallets/panel.js?v=1"></script>
+<script>AshiaWalletPanel.mount(document.getElementById('cust-wallet'), { type: 'customer', id: <%= Number(c.id) %>, token: <%- JSON.stringify(csrf_token()) %> });</script>
 <% } else if (tab === 'documents') { %>
 <div class="card" style="overflow:auto"><table class="tbl" style="width:100%"><thead><tr><th>Document</th><th>File</th><th>Uploaded</th><th>Expires</th><th>Status</th><th></th></tr></thead><tbody>
 <% if (!data.documents.length) { %><tr><td colspan="6" style="text-align:center;padding:24px;color:#6b7a90">No KYC documents uploaded.</td></tr><% } %>

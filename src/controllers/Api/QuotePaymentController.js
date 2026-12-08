@@ -77,7 +77,7 @@ const METHODS = [
 // PAYMENT_MODE=fake (default for now): intents settle immediately as 'Success'. Set PAYMENT_MODE=live once a real gateway is wired in.
 const PM = require('../../support/PaymentMode');
 const FAKE_PAYMENTS = () => PM.mode() !== 'live';
-const METHOD_LABEL = Object.fromEntries(METHODS.map((m) => [m.id, m.name]));
+const METHOD_LABEL = { ...Object.fromEntries(METHODS.map((m) => [m.id, m.name])), wallet: 'Wallet' };
 async function myPayment(req, c) {
   const r = await one('SELECT * FROM payments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idOf(req), c: c.id });
   if (!r) throw new ApiError(404, 'Payment not found.');
@@ -168,7 +168,7 @@ module.exports = { validAt,
     if (r.booking_id) {
       const booking = await require('../../models').Booking.findByPk(r.booking_id);
       const legacy = await one('SELECT scope FROM bookings WHERE id = :id', { id: r.booking_id });
-      if (booking && legacy && legacy.scope && booking.status === 'Approved') await require('../../services/Workflow').approveBooking(booking, req.apiUser);
+      if (booking && legacy && legacy.scope && booking.status === 'Approved' && !(await require('../../services/Wallets').gate(booking.id)).blocked) await require('../../services/Workflow').approveBooking(booking, req.apiUser);
     }
     // New booking flow (manual pricing): the accepted quote sets the booking price, approves it and raises its invoice. Paying that invoice confirms the booking.
     if (r.booking_id && num(r.amount) > 0) {
@@ -248,7 +248,12 @@ module.exports = { validAt,
 
   // ── payments ───────────────────────────────────────────────────────────────────────
   /** The list of methods (array, unchanged) with the gateway mode in headers-free form: use GET /payments/mode for the object, or the `mode` field on every method. */
-  methods(req, res) { const mode = PM.mode(); const data = METHODS.map((m) => ({ ...m, mode, sandbox: mode === 'test', collects: m.id === 'mobile_money' ? ['phone', 'operator'] : [] })); res.set('X-Payment-Mode', mode); ok(res, data); },
+  async methods(req, res) {
+    const mode = PM.mode(); const data = METHODS.map((m) => ({ ...m, mode, sandbox: mode === 'test', collects: m.id === 'mobile_money' ? ['phone', 'operator'] : [] }));
+    let wallet = { id: 'wallet', code: 'wallet', name: 'Wallet', label: 'Wallet', sub_label: 'Sign in to see your balance', icon: 'wallet', is_enabled: false, reason: 'Sign in to use your wallet.', balance: null, mode, sandbox: mode === 'test', collects: [] };
+    if (req.apiUser) { try { const cu = await customerOf(req.apiUser); const w = await require('../../services/Wallets').get('customer', cu.id); const bal = num(w.balance); wallet = { ...wallet, balance: bal, currency: w.currency || 'XAF', test_money: mode === 'test', sub_label: `Balance ${bal} ${w.currency || 'XAF'}${mode === 'test' ? ' (test money)' : ''}`, is_enabled: bal > 0, reason: bal > 0 ? null : 'Your wallet balance is too low.' }; } catch (e) { wallet = { ...wallet, reason: 'Wallet is available to customer accounts only.', sub_label: 'Customers only' }; } }
+    res.set('X-Payment-Mode', mode); ok(res, [...data, wallet]);
+  },
   mode(req, res) { const mode = PM.mode(); ok(res, { mode, sandbox: mode === 'test', operators: PM.OPERATORS, checkout: 'none', note: mode === 'test' ? 'Test mode: no real money moves; payments settle immediately.' : 'Live mode.' }); },
 
   createIntent: wrap(async (req, res, c) => {
@@ -259,7 +264,8 @@ module.exports = { validAt,
       if (!bk) throw new ApiError(404, 'Booking not found.');
       inv = await one('SELECT * FROM invoices WHERE booking_id=:b AND customer_id=:c AND deleted_at IS NULL ORDER BY id DESC', { b: bk.id, c: c.id });
       if (!inv) {   // raise the invoice on demand (e.g. booking approved from the admin portal)
-        if (!['Approved', 'Confirmed', 'Shipment Created'].includes(bk.status)) throw conflict(`Booking is ${bk.status}; it can be paid once approved.`);
+        const acc = require('../../services/Wallets').enforced() && await one("SELECT id FROM quotations WHERE booking_id=:b AND status='Accepted' AND deleted_at IS NULL", { b: bk.id });
+        if (!acc && !['Approved', 'Confirmed', 'Shipment Created'].includes(bk.status)) throw conflict(`Booking is ${bk.status}; it can be paid once approved.`);
         if (!(num(bk.amount) > 0)) throw conflict('This booking has no price yet.');
         const t = new Date();
         await sequelize.query('INSERT INTO invoices (number, customer_id, booking_id, issued_on, due_on, amount, paid, created_at, updated_at) VALUES (:n,:c,:b,:d,:due,:a,0,:t,:t)', { replacements: { n: code('INV'), c: c.id, b: bk.id, d: today(), due: plusDays(7), a: bk.amount, t } });
@@ -267,13 +273,23 @@ module.exports = { validAt,
       }
     }
     if (!inv) throw new ApiError(404, 'Invoice not found.');
-    if (!METHOD_LABEL[b.method]) throw E('method', `The method must be one of: ${METHODS.map((m) => m.id).join(', ')}.`);
+    if (!METHOD_LABEL[b.method]) throw E('method', `The method must be one of: ${[...METHODS.map((m) => m.id), 'wallet'].join(', ')}.`);
     const balance = num(inv.amount) - num(inv.paid);
     if (balance <= 0) throw conflict('This invoice is already fully paid.');
     const amount = b.amount === undefined ? balance : Number(b.amount);
     if (!(amount > 0)) throw E('amount', 'The amount must be a positive number.');
     if (amount > balance) throw E('amount', `The amount cannot exceed the outstanding balance (${balance}).`);
     if (await one("SELECT id FROM payments WHERE invoice_id=:i AND status='Pending' AND deleted_at IS NULL", { i: inv.id })) throw conflict('A payment for this invoice is already awaiting confirmation.');
+    if (b.method === 'wallet') {
+      const Wl = require('../../services/Wallets'); const number = code('PAY'); const w = await Wl.get('customer', c.id);
+      if (num(w.balance) < amount) throw new ApiError(422, `Your wallet balance (${num(w.balance)} ${w.currency || 'XAF'}) is too low for this payment.`, { amount: [`Insufficient wallet balance (${num(w.balance)}).`] });
+      try { await Wl.move('customer', c.id, 'debit', amount, { bookingId: inv.booking_id || null, source: 'payment', reference: number, actor: { id: req.apiUser.id, name: c.name, role: 'customer' }, note: `Payment of invoice ${inv.number}` }); } catch (e) { throw new ApiError(e.status || 409, e.message, e.errors || {}); }
+      await sequelize.query("INSERT INTO payments (number, invoice_id, customer_id, method, amount, fee, paid_on, status, created_at, updated_at) VALUES (:n,:i,:c,'Wallet',:a,0,:d,'Success',:t,:t)", { replacements: { n: number, i: inv.id, c: c.id, a: amount, d: today(), t: new Date() } });
+      const M = require('../../models'); await require('../../services/Billing').recalc(await M.Invoice.findByPk(inv.id));
+      if (inv.booking_id) await require('../../services/FreightAdminSync').logEvent(inv.booking_id, 'Wallet payment', `Paid ${amount} ${w.currency || 'XAF'} from wallet (${number}).`, { id: req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'payment' }).catch(() => {});
+      const row = await one('SELECT * FROM payments WHERE number=:n', { n: number }); const after = await Wl.get('customer', c.id);
+      return ok(res, { ...(await payFull(row)), status: 'succeeded', payment_status: 'Success', mode: PM.mode(), test_payment: PM.mode() === 'test', test_money: PM.mode() === 'test', checkout_url: null, wallet_balance: num(after.balance), receipt_url: `/api/v1/customer/payments/${row.id}/receipt` }, PM.mode() === 'test' ? 'Paid from wallet (test money).' : 'Paid from wallet.', 201);
+    }
     const fake = FAKE_PAYMENTS(); let payer = null;
     if (b.method === 'mobile_money') {   // no hosted gateway page exists, so the payer number and operator are collected here
       const fe = {}; const op = str(b.operator).toLowerCase(); const ph = str(b.phone).replace(/[\s-]/g, '');

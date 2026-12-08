@@ -45,6 +45,12 @@ class Client {
 }
 let admin; let viewer; let ops; const S = {};
 async function mkUser(name, role) { const email = `${role}${stamp}${name}@example.com`; const u = await User.create({ name: `${name} ${role}`, email, role, is_active: true, password: await User.hashPassword('Pass@12345'), email_verified_at: new Date() }); return { u, email }; }
+
+// Unique, valid identifiers per run (vessel IMO, AWB with its mod-7 check digit, ISO 6346 container number) so the file can be rerun on the same database.
+const uniq7 = () => String(1000000 + Math.floor(Math.random() * 8999999));
+const AWB = () => { const n = uniq7(); return `176-${n}${Number(n) % 7}`; };
+const CONTAINER = () => { const base = `TEMU${String(100000 + Math.floor(Math.random() * 899999))}`; const V = '0123456789A?BCDEFGHIJK?LMNOPQRSTU?VWXYZ'; let sum = 0; for (let i = 0; i < 10; i++) sum += V.indexOf(base[i]) * 2 ** i; return base + (sum % 11) % 10; };
+const VESSEL_NO = () => `IMO${uniq7()}`;
 const id = (list, iso) => list.find((c) => c.l.includes(`(${iso})`)).id;
 
 test.before(async () => {
@@ -98,13 +104,14 @@ test('country management: add, duplicate ISO, edit, deactivate/activate, detail'
   r = await admin.api('GET', `/countries/${S.cm}`); assert.equal(r.s, 200); assert.ok(r.d.detail.ports);
   r = await admin.api('GET', `/countries?search=${uname.toLowerCase()}`); assert.equal(r.d.total, 1);
   assert.equal((await admin.api('DELETE', `/countries/${S.zz}`)).s, 404, 'countries cannot be deleted');
-  r = await admin.api('POST', '/customs-requirements', { country_id: S.de, declaration_type: 'Import', document_type: 'Commercial Invoice', mandatory: true }); assert.equal(r.s, 201);
+  r = await admin.api('POST', '/customs-requirements', { country_id: S.de, declaration_type: 'Import', document_type: 'Commercial Invoice', mandatory: true }); assert.ok([201, 422].includes(r.s), 'created, or already there from an earlier run');
   r = await admin.api('POST', '/customs-requirements', { country_id: S.de, declaration_type: 'Import', document_type: 'Commercial Invoice' }); assert.equal(r.s, 422);
   await admin.api('POST', '/customs-requirements', { country_id: S.de, declaration_type: 'Import', document_type: 'Packing List', mandatory: true });
 });
 
 test('sea ports, airports, shipping line, vessel, air carrier registration', async () => {
-  let r = await admin.api('POST', '/ports', { name: 'Hamburg', port_code: 'DEHAM', country_id: S.de, status: 'Operational' }); assert.equal(r.s, 201); S.hamPort = r.d.id;
+  let r = await admin.api('POST', '/ports', { name: 'Hamburg', port_code: 'DEHAM', country_id: S.de, status: 'Operational' }); assert.ok([201, 422].includes(r.s), JSON.stringify(r.j));
+  S.hamPort = r.s === 201 ? r.d.id : (await admin.api('GET', '/ports?search=DEHAM&per_page=100')).d.items.find((x) => String(x.port_code).toUpperCase() === 'DEHAM').id;
   r = await admin.api('POST', '/ports', { name: 'Dup', port_code: 'deham', country_id: S.de }); assert.equal(r.s, 422);
   r = await admin.api('POST', '/ports', { name: 'Bad', port_code: 'X1', country_id: S.de }); assert.equal(r.s, 422);
   S.dlaPort = (await admin.api('GET', '/ports?search=CMDLA')).d.items[0].id;
@@ -114,9 +121,10 @@ test('sea ports, airports, shipping line, vessel, air carrier registration', asy
   S.dla = (await admin.api('GET', '/airports?search=DLA&per_page=100')).d.items.find((x) => x.iata_code === 'DLA').id;
   r = await admin.api('POST', '/shipping-lines', { name: `Test Line ${stamp}`, country_id: S.de, status: 'Active' }); assert.equal(r.s, 201); S.line = r.d.id;
   r = await admin.api('POST', '/shipping-lines', { name: `Test Line ${stamp}`, country_id: S.de }); assert.equal(r.s, 422);
-  r = await admin.api('POST', '/vessels', { name: 'MV Test', vessel_no: 'IMO9999991', line_id: S.line }); assert.equal(r.s, 201); S.vessel = r.d.id;
-  r = await admin.api('POST', '/air-carriers', { name: 'Test Air Cargo', airline_code: 'tx', country_id: S.de, status: 'Active', service_types: ['General', 'Express'] }); assert.equal(r.s, 201); S.carrier = r.d.id; assert.deepEqual(r.d.service_types, ['General', 'Express']);
-  r = await admin.api('POST', '/air-carriers', { name: 'Other', airline_code: 'TX', country_id: S.de }); assert.equal(r.s, 422);
+  r = await admin.api('POST', '/vessels', { name: 'MV Test', vessel_no: VESSEL_NO(), line_id: S.line }); assert.equal(r.s, 201); S.vessel = r.d.id;
+  for (let i = 0; i < 40; i++) { const code = 'xy'.charAt(i % 2) + 'abcdefghijklmnopqrstuvwxyz'[Math.floor(Math.random() * 26)]; r = await admin.api('POST', '/air-carriers', { name: `Test Air Cargo ${stamp}${i}`, airline_code: code, country_id: S.de, status: 'Active', service_types: ['General', 'Express'] }); if (r.s !== 422) { S.iata = code; break; } }   // a fixed IATA code made reruns fail
+  assert.equal(r.s, 201, JSON.stringify(r.j)); S.carrier = r.d.id; assert.deepEqual(r.d.service_types, ['General', 'Express']);
+  r = await admin.api('POST', '/air-carriers', { name: 'Other', airline_code: String(S.iata).toUpperCase(), country_id: S.de }); assert.equal(r.s, 422);
 });
 
 test('international routes: validation and corridor details', async () => {
@@ -234,7 +242,7 @@ test('customs: duplicate guard, requirements, document verification gate, cleara
 });
 
 test('air cargo booking workflow (manual verified records, no fabricated tracking)', async () => {
-  const b = { shipment_id: S.ship2, carrier_id: S.carrier, origin_airport_id: S.dla, destination_airport_id: S.fra, weight_kg: 120, chargeable_kg: 150, packages: 4, awb_no: '176-12345675', freight_charges: 900, handling_charges: 80 };
+  const b = { shipment_id: S.ship2, carrier_id: S.carrier, origin_airport_id: S.dla, destination_airport_id: S.fra, weight_kg: 120, chargeable_kg: 150, packages: 4, awb_no: AWB(), freight_charges: 900, handling_charges: 80 };
   let r = await admin.api('POST', '/air-bookings', { ...b, destination_airport_id: S.dla }); assert.equal(r.s, 422);
   r = await admin.api('POST', '/air-bookings', { ...b, awb_no: '12' }); assert.equal(r.s, 422);
   r = await admin.api('POST', '/air-bookings', { ...b, weight_kg: 0 }); assert.equal(r.s, 422);
@@ -256,10 +264,10 @@ test('sea freight booking workflow', async () => {
   let r = await admin.api('POST', '/sea-bookings', { ...b, container_no: 'BAD' }); assert.equal(r.s, 422);
   r = await admin.api('POST', '/sea-bookings', { ...b, eta: hoursFromNow(1) }); assert.equal(r.s, 422);
   r = await admin.api('POST', '/sea-bookings', { ...b, destination_port_id: S.dlaPort }); assert.equal(r.s, 422);
-  r = await admin.api('POST', '/sea-bookings', { ...b, container_no: 'msku1234567' }); assert.equal(r.s, 201, JSON.stringify(r.j)); S.sea = r.d.id; assert.equal(r.d.container_no, 'MSKU1234567');
+  const cno = CONTAINER(); r = await admin.api('POST', '/sea-bookings', { ...b, container_no: cno.toLowerCase() }); assert.equal(r.s, 201, JSON.stringify(r.j)); S.sea = r.d.id; assert.equal(r.d.container_no, cno);
   for (const [s, ok] of [['Loaded', 422], ['Container Allocated', 200], ['Loaded', 200], ['Departed', 422]]) { r = await admin.api('PATCH', `/sea-bookings/${S.sea}/status`, { status: s }); assert.equal(r.s, ok, s); }
   r = await admin.api('PATCH', `/sea-bookings/${S.sea}/status`, { status: 'Departed', bl_no: 'BL-1' }); assert.equal(r.s, 200, JSON.stringify(r.j)); assert.ok(r.d.actual_departure);
-  r = await admin.api('POST', `/sea-bookings/${S.sea}/containers`, { container_no: 'TEMU7654321' }); assert.equal(r.s, 409, 'qty 1 already allocated');
+  r = await admin.api('POST', `/sea-bookings/${S.sea}/containers`, { container_no: CONTAINER() }); assert.equal(r.s, 409, 'qty 1 already allocated');
   for (const s of ['Arrived', 'Unloaded', 'Released']) { r = await admin.api('PATCH', `/sea-bookings/${S.sea}/status`, { status: s, demurrage_amount: 50 }); assert.equal(r.s, 200, s); }
   r = await admin.api('GET', `/sea-bookings/${S.sea}`); assert.ok(r.d.detail.events.length >= 6); assert.equal(r.d.detail.containers.length, 1);
   r = await admin.api('GET', `/shipments/${S.ship2}/timeline`); assert.ok(r.d.some((e) => e.module === 'sea') && r.d.some((e) => e.module === 'air'));

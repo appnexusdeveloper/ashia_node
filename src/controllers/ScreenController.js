@@ -163,7 +163,7 @@ class ScreenController {
       return res.render('screens/ops-orders', { module, mod: m, slug: screen, screen: s, dash, ops, q: req.query });
     }
     if (module === 'customers' && screen === 'customer-profile') {
-      const tab = ['overview', 'bookings', 'shipments', 'payments', 'documents', 'activity'].includes(req.query.tab) ? req.query.tab : 'overview';
+      const tab = ['overview', 'bookings', 'shipments', 'payments', 'wallet', 'documents', 'activity'].includes(req.query.tab) ? req.query.tab : 'overview';
       return res.render('screens/customer-profile', { module, mod: m, slug: screen, screen: s, dash, data: await require('../services/CustomerProfile').load(Number(req.query.customer) || 0), tab });
     }
     if (module === 'customers' && screen === 'kyc-verification') {

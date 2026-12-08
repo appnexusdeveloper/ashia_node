@@ -104,7 +104,7 @@ const quoteLabel = (st) => QUOTE_LABEL[st] || st || null;
 /** Quote accepted + booking approved => invoice. Paying the invoice confirms the booking. */
 async function raiseInvoiceIfReady(bookingId, t) {
   const b = await one('SELECT * FROM bookings WHERE id=:i AND deleted_at IS NULL', { i: bookingId }, t);
-  if (!isFreight(b) || b.status !== 'Approved') return null;
+  if (!isFreight(b) || ['Rejected', 'Cancelled'].includes(b.status) || (b.status !== 'Approved' && !require('./Wallets').enforced())) return null;   // payment gate on: the invoice exists as soon as the quote is accepted
   const q = await one("SELECT * FROM quotations WHERE booking_id=:i AND status='Accepted' AND deleted_at IS NULL ORDER BY id DESC", { i: b.id }, t);
   if (!q || !(Number(q.amount) > 0)) return null;
   const ex = await one('SELECT id, number FROM invoices WHERE booking_id=:i AND deleted_at IS NULL', { i: b.id }, t); if (ex) return ex;
@@ -115,12 +115,12 @@ async function raiseInvoiceIfReady(bookingId, t) {
   return { number };
 }
 
-/** Customer-facing status of an international freight booking: Submitted > Under Review > Quoted > Approved > Paid > Confirmed. */
+/** Customer-facing stage of ANY booking (one function for the customer API and the admin panel): Submitted > Under Review > Quoted > Awaiting payment > Paid > Confirmed. */
 const STEPS = {
   submitted: ['Submitted', 'Booking submitted. Our team will review it shortly.'],
   quote_under_review: ['Quote under review', 'Quote under review. We are preparing your price.'],
   quoted: ['Quoted', 'Your quote is ready. Review and accept it to continue.'],
-  quote_accepted: ['Quote accepted', 'Quote accepted. Awaiting booking approval, then payment.'],
+  awaiting_payment: ['Awaiting payment', 'Quote accepted. Pay now to move your booking forward.'],
   approved: ['Approved', 'Booking approved. Pay the invoice to confirm it.'],
   paid: ['Paid', 'Payment received. Your booking is being confirmed.'],
   confirmed: ['Confirmed', 'Booking confirmed.'],
@@ -129,16 +129,37 @@ const STEPS = {
   cancelled: ['Cancelled', 'Booking cancelled.'],
 };
 function customerStatus(b, quote) {
-  const st = b.status; const key = (() => {
+  const st = b.status === 'Submitted' ? 'Pending' : b.status;   // admin "Submitted" and the customer-side "Pending" are the same moment
+  const unpaid = b.payment_status !== 'Paid' && b.payment_status !== 'Refunded';
+  const key = (() => {
     if (st === 'Rejected') return 'rejected'; if (st === 'Cancelled') return 'cancelled'; if (st === 'Additional Information Required' || st === 'Info Requested') return 'info_requested';
-    if (st === 'Confirmed') return 'confirmed'; if (b.payment_status === 'Paid') return 'paid';
-    if (st === 'Approved') return quote && quote.status === 'Accepted' ? 'approved' : 'quoted';
-    if (quote && quote.status === 'Accepted') return 'quote_accepted';
+    if (st === 'Confirmed' || st === 'Shipment Created') return 'confirmed'; if (b.payment_status === 'Paid') return 'paid';
+    if (quote && quote.status === 'Accepted') return unpaid && st === 'Approved' ? 'approved' : 'awaiting_payment';
+    if (st === 'Approved') return quote && quote.status === 'Approved' ? 'quoted' : (Number(b.amount) > 0 ? 'awaiting_payment' : 'approved');
     if (quote && quote.status === 'Approved') return 'quoted';
-    if (quote) return st === 'Pending' ? 'submitted' : 'quote_under_review';
-    return 'submitted';
+    if (st === 'Pending') return 'submitted';
+    if (quote) return 'quote_under_review';
+    return st === 'Under Review' ? 'quote_under_review' : 'submitted';
   })();
   return { key, label: STEPS[key][0], text: STEPS[key][1] };
 }
+/** Fields every customer booking endpoint adds. `quote` = latest quotation row (or null). */
+function stageFields(b, quote) {
+  const cs = customerStatus(b, quote);
+  return { customer_status: cs.label, customer_status_key: cs.key, customer_status_text: cs.text, quotation_status_text: quote ? quoteLabel(quote.status) : null, payment_required: cs.key === 'awaiting_payment' || cs.key === 'approved' || cs.key === 'quoted' };
+}
+/** Customer-safe timeline (UTC, sorted): submitted, documents, quote ready / accepted, status changes. No staff names or internal remarks. */
+const SAFE = { 'Booking submitted': 'Submitted', 'Document uploaded': 'Document uploaded', 'Quote sent': 'Quote ready', 'Quote accepted': 'Quote accepted', 'Payment received': 'Payment received', 'Wallet payment': 'Payment received' };
+async function customerTimeline(b, t) {
+  const { utcIso, byTime } = require('../utils/time');
+  const rows = await sequelize.query("SELECT action, kind, from_status, to_status, remarks, created_at FROM booking_status_history WHERE booking_id=:i AND kind <> 'edit' ORDER BY id", { replacements: { i: b.id }, type: 'SELECT', transaction: t }).catch(() => []);
+  const out = [];
+  for (const r of rows) {
+    if (SAFE[r.action]) out.push({ status: SAFE[r.action], at: utcIso(r.created_at) });
+    else if (r.kind === 'status' && r.to_status && r.to_status !== r.from_status) out.push({ status: r.to_status, at: utcIso(r.created_at) });
+  }
+  if (!out.some((x) => x.status === 'Submitted')) out.unshift({ status: 'Submitted', at: utcIso(b.created_at) });
+  return out.filter((x) => x.at).sort(byTime('at'));
+}
 
-module.exports = { ensureRecords, applyQuotePrice, raiseInvoiceIfReady, customerStatus, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };
+module.exports = { ensureRecords, applyQuotePrice, raiseInvoiceIfReady, customerStatus, stageFields, customerTimeline, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };

@@ -110,7 +110,7 @@
                     <thead><tr><th>Branch</th><th>Shipments</th><th>Revenue (USD)</th><th>Growth</th></tr></thead>
                     <tbody>
                     <% if (D['branches'].length) { for (const r of D['branches']) { %>
-                        <tr><td><%= r['name'] %></td><td><%= php.number_format(r['shipments']) %></td><td><%= r['revenue'] === null ? '—' : Fmt.money(r['revenue']) %></td>
+                        <tr><td><%= r['name'] %></td><td><%= php.number_format(r['shipments']) %></td><td><%= r['revenue'] === null ? '—' : Fmt.money(r['revenue'], (process.env.DASHBOARD_CURRENCY || 'XAF') + ' ') %></td>
                             <td><span class="dl <%= r['growth'][1] %>" style="font-weight:700"><%= r['growth'][0] %></span></td></tr>
                     <% } } else { %>
                         <tr><td colspan="4" style="text-align:center;padding:34px;color:var(--muted)">No branches for the selected filters.</td></tr>
@@ -144,7 +144,7 @@
                     <thead><tr><th>Country</th><th>Branches</th><th>Bookings</th><th>Shipments</th><th>Revenue (USD)</th></tr></thead>
                     <tbody>
                     <% if (D['countries'].length) { for (const r of D['countries']) { %>
-                        <tr><td><%= r['country'] %></td><td><%= r['branches'] %></td><td><%= php.number_format(r['bookings']) %></td><td><%= php.number_format(r['shipments']) %></td><td><%= r['revenue'] === null ? '—' : Fmt.money(r['revenue']) %></td></tr>
+                        <tr><td><%= r['country'] %></td><td><%= r['branches'] %></td><td><%= php.number_format(r['bookings']) %></td><td><%= php.number_format(r['shipments']) %></td><td><%= r['revenue'] === null ? '—' : Fmt.money(r['revenue'], (process.env.DASHBOARD_CURRENCY || 'XAF') + ' ') %></td></tr>
                     <% } } else { %>
                         <tr><td colspan="5" style="text-align:center;padding:34px;color:var(--muted)">No countries for the selected filters.</td></tr>
                     <% } %>

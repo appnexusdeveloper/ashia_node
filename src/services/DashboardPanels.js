@@ -86,7 +86,7 @@ class DashboardPanels {
     const rows = (await this.c.branchRows()).filter((r) => (r.revenue || 0) > 0);
     const max = Math.max(1, ...rows.map((r) => r.revenue));
     return rows.length
-      ? plus({ items: rows.map((r) => ({ label: r.name, value: Fmt.money(r.revenue), pct: Math.trunc(round(r.revenue / max * 100)), color: null })) }, b)
+      ? plus({ items: rows.map((r) => ({ label: r.name, value: Fmt.money(r.revenue, 'XAF '), pct: Math.trunc(round(r.revenue / max * 100)), color: null })) }, b)
       : plus(plus({ items: [] }, b), { empty: true });
   }
 
@@ -258,7 +258,7 @@ class DashboardPanels {
       }
     }
     rows.sort((a, z) => cmp(z[4], a[4]));   // strcmp on the formatted date, as in PHP
-    return this.table(b, ['Type', ['Reference', 'link'], 'Details', ['Amount', 'money'], 'Requested', ['Status', 'status']], rows.slice(0, 6), 'Nothing is waiting for approval.');
+    return this.table(b, ['Type', ['Reference', 'link'], 'Details', 'Amount', 'Requested', ['Status', 'status']], rows.slice(0, 6).map((r) => [r[0], r[1], r[2], Fmt.money(r[3], 'XAF '), r[4], r[5]]), 'Nothing is waiting for approval.');   // one reporting currency (XAF)
   }
 
   // ───────────── KPI values for the Business Alerts screen

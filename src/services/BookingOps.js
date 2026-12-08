@@ -369,7 +369,7 @@ S.get = async (id, c) => {
   const kind = kindOf(b.service); const curPrice = await one('SELECT total FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true });
   const docsAll = await allDocuments(id, b); const FSY = require('./FreightAdminSync');
   if (lq) b.quotation_status_text = FSY.quoteLabel(lq.status);
-  if (FSY.isFreight(b)) { const cs = FSY.customerStatus(b, lq); b.customer_status = cs.label; b.customer_status_key = cs.key; b.customer_status_text = cs.text; }
+  { const cs = FSY.customerStatus(b, lq); b.customer_status = cs.label; b.customer_status_key = cs.key; b.customer_status_text = cs.text; }
   const qo = QUOTE_ONLY_SERVICES.includes(b.service);   // project / hazardous / bulk: the kg and package count are server-derived, so staff do not see them
   return {
     booking: qo ? { ...b, weight_kg: null, total_weight: null } : b, service_kind: qo ? 'quote_only' : kind, service_details: serviceDetails(kind, b, a, curPrice), addresses: addr, cargo: a.cargo ? { ...a.cargo, extra: js(a.cargo.extra), ...(qo ? { weight: null, weight_kg: null, quantity: null, total_packages: null } : {}) } : null, transport: trn, fleet,
@@ -386,7 +386,7 @@ S.get = async (id, c) => {
       modify: w && ['Approved', 'Confirmed', 'Shipment Created'].includes(st), cancel: w && !['Cancelled', 'Closed', 'Rejected', 'Modification Requested', 'Modification Pending Approval', 'Cancellation Requested', 'Cancellation Pending Approval'].includes(st),
       remark: w, upload: w && !['Cancelled', 'Closed'].includes(st), verifyDocs: w && isApprover(user), close: w && ['Rejected', 'Shipment Created'].includes(st), decideChange: isApprover(user),
     },
-    approval_level: level, level2_required: level >= 2,
+    approval_level: level, level2_required: level >= 2, ...(await (async () => { const g = await require('./Wallets').gate(id); return { payment_required: g.required, balance_due: g.balance_due, on_credit: g.on_credit, payment_gate_reason: g.blocked ? g.reason : null, payment_gate_enforced: require('./Wallets').enforced() }; })()),
   };
 };
 
@@ -534,6 +534,7 @@ S.sendForApproval = async (id, b, c) => {
 const authorise = (user, b) => { const lv = Number(b.approval_level || 1); if (!isApprover(user, lv)) throw err(403, lv >= 2 ? 'This booking needs level-2 approval by a super admin.' : 'You are not authorised to approve or reject bookings.'); };
 S.approve = async (id, b, c) => {
   b = b || {}; const user = ctxOf(c).user; if (!user || !Access.can(user, 'bookings')) throw err(403, 'You are not permitted to approve bookings.');
+  await require('./Wallets').assertPaid(id);   // payment gate (ENFORCE_PAYMENT_GATE=1): unpaid bookings cannot be approved unless on credit
   const out = await sq.transaction(async (t) => {
     const cur = await mustBook(id, t); authorise(user, cur); if (cur.status !== 'Pending Approval') throw err(409, `Only bookings pending approval can be approved (this one is ${cur.status}).`);
     const a = await assess(id, t); if (a.missing.length) throw err(422, 'The booking does not pass pre-approval validation.', { missing: a.missing });
@@ -589,6 +590,7 @@ S.confirm = async (id, b, c) => {
 };
 S.createShipment = async (id, b, c) => {
   const user = needWrite(c); if (!isApprover(user)) throw err(403, 'Only a super admin or operations manager can create shipments from bookings.');
+  await require('./Wallets').assertPaid(id);
   const Ship = require('./ShipmentOps'); const cur = await mustBook(id); const existing = await one('SELECT id, number, status FROM shipments WHERE booking_id = :id AND deleted_at IS NULL', { id });
   if (existing) { // never a second shipment: just reconcile the booking state
     if (cur.status === 'Confirmed') await sq.transaction(async (t) => move(t, await mustBook(id, t), 'Shipment Created', c, { action: 'Linked to existing shipment', remarks: existing.number })); return { id, shipment: existing, already: true };
@@ -644,6 +646,12 @@ S.documentFile = async (id, docId) => {
   }
   const d = await one('SELECT d.* FROM booking_documents d JOIN bookings b ON b.id = d.booking_id WHERE d.id = :d AND d.booking_id = :b AND b.deleted_at IS NULL', { d: docId, b: id }); if (!d) throw err(404, 'Document not found.');
   const file = path.resolve(UPLOAD_ROOT, d.path); if (!file.startsWith(UPLOAD_ROOT + path.sep) || !fs.existsSync(file)) throw err(404, 'Document file is missing.'); return { file, name: d.original_name, mime: d.mime };
+};
+/** Finance releases an unpaid booking ("On credit"): logged in the booking history. */
+S.markOnCredit = async (id, b, c) => {
+  const user = needWrite(c); if (!(user.role === 'super_admin' || user.role === 'finance_manager' || user.role === 'finance_billing')) throw err(403, 'Only super admin or finance can put a booking on credit.');
+  const reason = String((b || {}).reason || '').trim(); if (!reason) throw err(422, 'Enter the reason for releasing this booking on credit.', { reason: 'Reason is required.' });
+  return sq.transaction(async (t) => { const cur = await mustBook(id, t); await run('UPDATE bookings SET on_credit = :y, on_credit_by = :u, on_credit_at = :at, updated_at = :at WHERE id = :id', { y: true, u: user.id, at: now(), id }, t); await hist(t, id, c, { kind: 'payment', action: 'Marked on credit', remarks: reason }); return { id, number: cur.number, on_credit: true }; });
 };
 S.history = async (id) => { await mustBook(id); return rows('SELECT * FROM booking_status_history WHERE booking_id = :id ORDER BY id DESC', { id }); };
 
@@ -762,7 +770,12 @@ S.settleRefund = async (id, b, c) => {
   const user = needWrite(c); b = b || {}; if (!isApprover(user) && user.role !== 'finance_manager') throw err(403, 'Only finance or an approver can settle refunds.'); if (!String(b.reference || '').trim()) throw err(422, 'Enter the refund transaction reference.', { reference: 'Reference is required.' });
   return sq.transaction(async (t) => { const x = await one("SELECT * FROM booking_cancellations WHERE booking_id = :id AND status = 'Approved' AND refund_status = 'Review Required' ORDER BY id DESC", { id }, t); if (!x) throw err(404, 'No refund awaiting settlement for this booking.');
     await run("UPDATE booking_cancellations SET refund_status='Refunded', refund_reference=:r, updated_at=:at WHERE id=:id", { r: String(b.reference).slice(0, 80), at: now(), id: x.id }, t); await run("UPDATE bookings SET payment_status='Refunded', updated_at=:at WHERE id=:id", { at: now(), id }, t);
-    await hist(t, id, c, { kind: 'status', action: 'Refund settled', remarks: `${x.refund_amount} (ref ${b.reference})` }); return { id, refund_status: 'Refunded' }; });
+    await hist(t, id, c, { kind: 'status', action: 'Refund settled', remarks: `${x.refund_amount} (ref ${b.reference})` }); return { id, refund_status: 'Refunded', _refund: num(x.refund_amount), _customer: (await mustBook(id, t)).customer_id }; }).then(async (r) => {
+    const wal = (b.to_wallet === true || b.to_wallet === 'true') || (await rows("SELECT p.id FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.booking_id = :id AND p.method = 'Wallet' AND p.status = 'Success'", { id })).length > 0;
+    const out = { id: r.id, refund_status: r.refund_status };
+    if (wal && r._refund > 0) { const w = await require('./Wallets').move('customer', r._customer, 'credit', r._refund, { bookingId: id, source: 'refund', reference: String(b.reference).slice(0, 80), actor: { id: user.id, name: user.name, role: user.role }, note: 'Refund of cancelled booking' }); out.wallet_credited = r._refund; out.wallet_balance = w.wallet.balance; }
+    return out;
+  });
 };
 S.cancellations = async (id) => { await mustBook(id); return rows('SELECT x.*, u.name requested_by_name FROM booking_cancellations x LEFT JOIN users u ON u.id = x.requested_by WHERE x.booking_id = :id ORDER BY x.id DESC', { id }); };
 

@@ -147,7 +147,7 @@ Hub.reference = async () => {
 };
 Hub.geo = (country, state) => {
   const sil = require('@sil/data'); let states = []; let cities = [];
-  try { const code = (sil.countries.find((c) => c.name === country) || {}).alpha2; if (code) { states = (sil.getStatesByCountry(code) || []).map((s) => s.name || s).sort(); cities = (sil.getCitiesByCountry(code) || []).filter((c) => !state || (c.state || c.admin1 || state) === state || !c.state).map((c) => c.name || c).sort(); } } catch (_) { /* optional */ }
+  try { const code = (sil.countries.find((c) => c.name === country) || {}).alpha2; if (code) { states = (sil.getStatesByCountry(code) || []).map((s) => s.name || s).sort(); cities = (sil.getCitiesByCountry(code) || []).filter((c) => !state || (c.state || c.admin1) === state || (!c.state && String(c.name || c).toLocaleLowerCase() === state.toLocaleLowerCase())).map((c) => c.name || c).sort(); } } catch (_) { /* optional */ }
   return { states, cities: [...new Set(cities)].slice(0, 500) };
 };
 Hub.referenceRate = async (origin, destination) => {
@@ -284,6 +284,7 @@ async function eligibleCount(t) { return one("SELECT COUNT(*) AS c FROM transpor
 async function doPublish(id, user, a, t) {
   const l = await getLoadRow(id, t);
   ['Draft', 'Pending Review', 'Unpublished', 'Expired'].includes(l.status) || fail(`A ${l.status} load cannot be published.`, 409);
+  if (l.booking_id) { const g = await require('./Wallets').gate(l.booking_id, t); g.blocked && fail(g.reason, 409); }   // payment gate: no offers to transporters for an unpaid booking
   const full = await Hub.loadDetail(id, a, t, true);
   const d = flattenForValidation(full);
   validateLoad(d, { publish: true });
