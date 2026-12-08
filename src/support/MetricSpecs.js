@@ -29,6 +29,19 @@ const count = (t, where, r) => agg(t, 'COUNT(*)', where, r);
 const sum = (t, col, where, r) => agg(t, `COALESCE(SUM(${col}), 0)`, where, r);
 const avg = async (t, col, where, r) => { const [x] = await rows(t, where, r, `AVG(${col}) AS v, COUNT(${col}) AS n`); return x && Number(x.n) > 0 ? Number(x.v) : null; };
 
+/** Active web sessions in the last 2h. Handles Laravel (`last_activity`) and connect-pg-simple (`expire`) table shapes; never throws. */
+async function activeSessions() {
+  const qi = () => db().sequelize.getQueryInterface();
+  for (const t of [require('../config').session.table, 'node_sessions', 'sessions']) {
+    try {
+      const cols = await qi().describeTable(t);
+      if (cols.last_activity) return await agg(t, 'COUNT(*)', 'last_activity >= :t', { t: Math.floor(Date.now() / 1000) - 7200 });
+      if (cols.expire) return await agg(t, 'COUNT(*)', 'expire > :n', { n: new Date() });
+    } catch (e) { /* table missing - try next */ }
+  }
+  return 0;
+}
+
 const N = (v) => php.number_format(v);
 const D1 = (v) => (v === null ? '—' : php.number_format(v, 1));
 const P = (num, den) => (den > 0 ? php.number_format((num / den) * 100, 1) + '%' : '—');
@@ -304,9 +317,9 @@ const SPECS = {
   'users/system-users': {
     'Admin Users': async () => N(await count('users', "role = 'super_admin'")),
     Suspended: async () => N(await count('users', 'is_active = :f', { f: false })),
-    'Active Sessions': async () => N(await agg('sessions', 'COUNT(*)', 'last_activity >= :t', { t: Math.floor(Date.now() / 1000) - 7200 })),
+    'Active Sessions': async () => N(await activeSessions()),
   },
-  'users/login-sessions': { 'Active Sessions': async () => N(await agg('sessions', 'COUNT(*)', 'last_activity >= :t', { t: Math.floor(Date.now() / 1000) - 7200 })) },
+  'users/login-sessions': { 'Active Sessions': async () => N(await activeSessions()) },
   'users/security-audit': { 'Events (24h)': async () => N(await count('action_log', 'created_at >= :d', { d: ago(1) })) },
   'reports/analytics-dashboard': {
     Shipments: async () => N(await count('shipments', 'created_at >= :d', { d: ago(30) })),
