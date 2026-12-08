@@ -84,3 +84,12 @@ Register (draft -> submit, Pending) -> directory -> onboarding approval (Active,
 
 ## Dependencies
 Performance/commission figures derive from dispatches + shipments; no records are fabricated.
+
+## Files
+**Created:** public/fp/fp.js (client for all nine screens), public/fp/chart.umd.js (Chart.js, copied from node_modules), src/listeners/CalculateCommissionOnDelivery.js, tests/api/fleet_partners.test.js, docs/TRANSPORTERS_MODULE.md.
+**Modified:** src/views/screens/fleet-partners.ejs (removed undefined `user`, loads Chart.js + fp.js), src/routes/fleetPartners.js (CSV/PDF export route), src/events/listeners-map.js (commission listener on ShipmentDelivered), package.json / package-lock.json (pdfkit).
+**Inspected (pre-existing, unchanged):** src/routes/fleetPartners.js (rest), src/services/FleetPartners.js, src/controllers/ScreenController.js, src/support/screens/Part2.js, src/routes/web.js, migration 2026_12_11_000041_create_fleet_partner_module.js, src/middleware/csrf.js + bodyParsers.js, src/services/Workflow.js + Fleet.js, models Shipment/Dispatch/Customer.
+
+## Test evidence
+- `npm test`: 131/131 pass (isolated SQLite), including 9 tests in tests/api/fleet_partners.test.js.
+- Chrome run (Playwright, scratch script, not in repo): 24/24 UI steps across all nine screens.
