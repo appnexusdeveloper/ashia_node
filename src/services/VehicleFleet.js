@@ -236,7 +236,7 @@ V.where = (qs, user) => {
 };
 
 V.list = async (qs, user) => {
-  await V.sweep(); const { page, size } = pg(qs); const { w, r } = V.where(qs, user);
+  await V.sweep(); await require('./PartnerAppAdmin').healVehicles(); const { page, size } = pg(qs); const { w, r } = V.where(qs, user);
   const order = (SORTS[qs.sort] || 'v.id') + (String(qs.dir).toLowerCase() === 'asc' ? ' ASC' : ' DESC');
   const total = await cntOf(`SELECT COUNT(*) n FROM vehicles v WHERE ${w.join(' AND ')}`, r);
   const rows = await q(`SELECT v.id, v.code, v.plate, v.vehicle_name, v.type, v.category, v.manufacturer, v.model, v.year, v.status, v.verification_status, v.ownership_type, v.owner_name, v.transporter_id, t.name transporter_name,

@@ -128,7 +128,7 @@ module.exports = {
     const c = await cust(req); const id = parseInt(req.params.id, 10) || 0; const lat = Number((req.body || {}).lat); const lon = Number((req.body || {}).lon ?? (req.body || {}).lng ?? (req.body || {}).longitude);
     if (!(lat >= -90 && lat <= 90) || !(lon >= -180 && lon <= 180)) throw new ApiError(422, 'The given data was invalid.', { lat: ['Valid lat and lon are required.'] });
     if (!(await q('SELECT id FROM customer_addresses WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: id, c: c.id }))[0]) throw new ApiError(404, 'Address not found.');
-    await sequelize.query('UPDATE customer_addresses SET lat=:a, lon=:o, updated_at=:t WHERE id=:i', { replacements: { a: lat, o: lon, t: new Date(), i: id } }); ok(res, { id, lat, lon, lng: lon, geo_point: { lat, lng: lon } }, 'Location saved.');
+    await sequelize.query('UPDATE customer_addresses SET lat=:a, lon=:o, geo_source=\'device\', updated_at=:t WHERE id=:i', { replacements: { a: lat, o: lon, t: new Date(), i: id } }); ok(res, { id, lat, lon, lng: lon, geo_point: { lat, lng: lon } }, 'Location saved.');
   },
 
   async credit(req, res) { return AC.wallet(req, res); },

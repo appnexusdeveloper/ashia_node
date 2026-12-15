@@ -10,8 +10,8 @@ const body = (req) => req.body || {};
 const wrap = (fn, status = 200) => async (req, res) => {
   try { const data = await fn(req, res); if (!res.headersSent) res.status(status).json({ success: true, data }); } catch (e) {
     const s = e.status || e.statusCode || 500;
-    if (s >= 500) console.error('[marketplace-api]', e);
-    if (!res.headersSent) res.status(s).json({ success: false, message: s >= 500 ? 'Something went wrong. Please try again.' : (e.message || 'Request failed.'), errors: e.errors || undefined });
+    let rid = null; if (s >= 500) { rid = 'mk_' + require('crypto').randomBytes(4).toString('hex'); console.error('[marketplace-api]', rid, req.method, req.originalUrl, e); try { const fs = require('fs'); const p = require('path').join(__dirname, '..', '..', 'storage', 'logs', 'marketplace-api.log'); fs.appendFileSync(p, `${new Date().toISOString()} ${rid} ${req.method} ${req.originalUrl} body=${JSON.stringify(req.body || {})}${'\n'}${e && e.stack}${e && e.sql ? '\nSQL: ' + e.sql : ''}${e && e.parent && e.parent.message ? '\nDB: ' + e.parent.message : ''}${'\n\n'}`); } catch (_) { /* logging must never mask the response */ } }
+    if (!res.headersSent) res.status(s).json({ success: false, message: s >= 500 ? 'Something went wrong. Please try again.' : (e.message || 'Request failed.'), request_id: rid || undefined, errors: e.errors || undefined });
   }
 };
 r.use(auth, portalAccess, (req, res, next) => (Access.can(req.user, 'marketplace') ? next() : res.status(403).json({ success: false, message: 'You do not have access to the Load Marketplace.' })));
@@ -75,6 +75,7 @@ r.post('/counteroffers/:id/respond', wrap((req) => H.respondOffer(U(req), req.pa
 r.get('/awards', wrap((req) => H.listAwards(U(req), req.query)));
 r.get('/awards/:id', wrap((req) => H.awardDetail(U(req), req.params.id)));
 r.post('/awards/:id/approve', wrap((req) => H.approveAward(U(req), req.params.id, body(req))));
+r.post('/awards/:id/link', wrap((req) => H.relink(U(req), req.params.id)));
 r.post('/awards/:id/reject', wrap((req) => H.rejectAward(U(req), req.params.id, body(req).reason)));
 r.post('/awards/:id/cancel', wrap((req) => H.cancelAward(U(req), req.params.id, body(req).reason)));
 r.post('/awards/:id/reassign', wrap((req) => H.reassign(U(req), req.params.id, body(req)), 201));

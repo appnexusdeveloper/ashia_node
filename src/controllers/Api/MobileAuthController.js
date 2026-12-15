@@ -5,6 +5,7 @@ const config = require('../../config');
 const T = require('../../services/ApiTokens');
 const { ApiError, ok } = require('../../utils/apiResponse');
 const COUNTRY_REFERENCE = require('../../support/MobileReference');
+const StaticOtp = require('../../support/StaticOtp');
 
 const { sequelize } = models;
 const now = () => new Date();
@@ -12,7 +13,7 @@ const plus = (sec) => new Date(Date.now() + sec * 1000);
 const str = (v) => (typeof v === 'string' ? v.trim() : (v == null ? '' : String(v).trim()));
 const isEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
 const normPhone = (v) => { const s = str(v); return s.startsWith('+') ? '+' + s.replace(/\D/g, '') : s.replace(/\D/g, ''); };
-const validPhone = (v) => /^\+?\d{8,15}$/.test(v);
+const validPhone = (v) => require('../../support/Phones').valid(v);
 const ACCOUNT_TYPES = ['individual', 'company', 'transporter', 'driver', 'fleet_owner', 'agent'];
 const otpKey = (login) => (login.includes('@') ? login.toLowerCase() : normPhone(login).replace(/^\+/, ''));   // phones keyed by digits only, so +91.. and 91.. match
 
@@ -22,7 +23,7 @@ function validate(rules) {
   if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
 }
 
-const publicUser = (u) => ({ id: u.id, name: u.name, phone: u.phone || null, email: u.email || null, role: u.role, partner_id: u.partner_id == null ? null : u.partner_id, partner_status: u.partner_status || null, locale: u.locale || 'en' });
+const publicUser = (u) => ({ country_code: require('../../support/CurrencyRule').userCountry(u), id: u.id, name: u.name, phone: u.phone || null, email: u.email || null, role: u.role, partner_id: u.partner_id == null ? null : u.partner_id, partner_status: u.partner_status || null, locale: u.locale || 'en', phone_verified: !!u.phone_verified_at });
 
 async function findByLogin(login) {
   const l = str(login);
@@ -44,7 +45,7 @@ async function issueTokens(user, req) {
 
 async function createOtp(login, purpose) {
   const send = login; login = otpKey(login);   // one key per phone/email so create and check always agree
-  const code = T.newOtp();
+  const code = StaticOtp.enabled() ? StaticOtp.CODE : T.newOtp();
   await sequelize.query('UPDATE api_otps SET consumed_at=:n WHERE login=:l AND purpose=:p AND consumed_at IS NULL', { replacements: { n: now(), l: login, p: purpose } });
   await sequelize.query('INSERT INTO api_otps (login, purpose, code_hash, attempts, expires_at, created_at, updated_at) VALUES (:l,:p,:h,0,:e,:n,:n)',
     { replacements: { l: login, p: purpose, h: T.sha(code), e: plus(600), n: now() } });
@@ -56,24 +57,30 @@ async function createOtp(login, purpose) {
 async function checkOtp(login, purpose, code) {
   login = otpKey(login);
   const [row] = await sequelize.query('SELECT * FROM api_otps WHERE login=:l AND purpose=:p AND consumed_at IS NULL ORDER BY id DESC LIMIT 1', { replacements: { l: login, p: purpose }, type: 'SELECT' });
-  if (process.env.STATIC_OTP !== 'off' && str(code) === '123456') return;   // fixed test OTP
+  if (StaticOtp.enabled() && str(code) === StaticOtp.CODE) return;   // dev/test flag OTP_STATIC (never in production)
   const bad = () => new ApiError(422, 'The code is invalid or has expired.', { otp: ['The code is invalid or has expired.'] });
   if (!row || new Date(row.expires_at) < now() || row.attempts >= 5) throw bad();
   if (row.code_hash !== T.sha(str(code))) { await sequelize.query('UPDATE api_otps SET attempts=attempts+1 WHERE id=:i', { replacements: { i: row.id } }); throw bad(); }
   await sequelize.query('UPDATE api_otps SET consumed_at=:n WHERE id=:i', { replacements: { n: now(), i: row.id } });
 }
-const devOtp = (code) => (config.app.env === 'production' ? {} : { debug_otp: code });
+// debug_otp is returned ONLY when APP_ENV=development (or local/test); never in staging or production.
+const devOtpOn = () => process.env.ALLOW_DEBUG_OTP !== '0' && ['development', 'local', 'test'].includes(String(config.app.env).toLowerCase()) && process.env.NODE_ENV !== 'production' && !process.env.RENDER && !process.env.RENDER_EXTERNAL_URL;
+const devOtp = (code) => (devOtpOn() ? { debug_otp: code } : {});
 
 const C = {
   async register(req, res) {
     const b = req.body || {};
     const name = str(b.name); const email = str(b.email).toLowerCase(); const phone = normPhone(b.phone); const password = String(b.password || '');
-    const type = str(b.account_type) || 'individual';
+    const country = str(b.country).toUpperCase();
+    const partnerRoute = /\/partner\/register(?:\?|$)/.test(req.originalUrl || req.path);
+    const type = str(b.account_type) || (partnerRoute ? 'transporter' : 'individual');
+    if (partnerRoute && !['transporter', 'fleet_owner', 'company'].includes(type)) throw new ApiError(422, 'The given data was invalid.', { account_type: ['A partner account must be a transporter, fleet owner or company.'] });
     validate({
       name: name.length < 2 ? 'The name field is required.' : null,
       phone: !validPhone(phone) ? 'A valid phone number is required.' : null,
       email: email && !isEmail(email) ? 'The email must be a valid email address.' : null,
       password: password.length < 8 ? 'The password must be at least 8 characters.' : null,
+      country: country && !/^[A-Z]{2}$/.test(country) ? 'The country must be a 2-letter ISO code (e.g. CM).' : null,
       account_type: !ACCOUNT_TYPES.includes(type) ? `The account type must be one of: ${ACCOUNT_TYPES.join(', ')}.` : null,
     });
     const dup = {};
@@ -81,10 +88,14 @@ const C = {
     if (email && await models.User.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), email) })) dup.email = ['The email has already been taken.'];
     if (Object.keys(dup).length) throw new ApiError(422, 'The given data was invalid.', dup);
     const user = await models.User.create({
-      name, phone, email: email || `${phone.replace('+', '')}@phone.ashia.local`, password, role: type, is_active: true,
+      name, phone, email: email || `${phone.replace('+', '')}@phone.ashia.local`, password, role: ['transporter', 'fleet_owner'].includes(type) || (partnerRoute && type === 'company') ? 'transporter' : type, is_active: true, country: country || null,
       partner_status: 'pending', account_type: type, locale: str(req.get('Accept-Language')).slice(0, 2).toLowerCase() === 'fr' ? 'fr' : 'en',
     });
-    if (['individual', 'company'].includes(type)) try { await require('../../services/CustomerMgmt').createRequest({ customer_type: type === 'company' ? 'Corporate' : 'Individual', name, email: email || null, phone, reg_no: str(b.registration_number) || (type === 'company' ? `PENDING-${user.id}` : null), contact_person: type === 'company' ? name : null, country: str(b.country) || null, user_id: user.id, source: 'Customer App' }); } catch (e) { /* the registration itself must not fail because the request log did */ }
+    if (!partnerRoute && ['individual', 'company'].includes(type)) try { await require('../../services/CustomerMgmt').createRequest({ customer_type: type === 'company' ? 'Corporate' : 'Individual', name, email: email || null, phone, reg_no: str(b.registration_number) || (type === 'company' ? `PENDING-${user.id}` : null), contact_person: type === 'company' ? name : null, country: str(b.country) || null, user_id: user.id, source: 'Customer App' }); } catch (e) { /* the registration itself must not fail because the request log did */ }
+    if (partnerRoute) {   // the company name typed at sign-up becomes the company's name (not the owner's)
+      const cn = str(b.company_name || b.business_name || b.company); const PA = require('./PartnerAppController'); const rq = { apiUser: user, companyName: cn || undefined };
+      await PA.partnerOf(rq); if (cn) await PA.saveCompanyName(rq, cn.slice(0, 255));
+    }
     const code = await createOtp(phone, 'verify');
     return ok(res, { ...(await issueTokens(user, req)), otp_sent: true, ...devOtp(code) }, 'Registered. A verification code was sent.', 201);
   },
@@ -114,6 +125,12 @@ const C = {
     const rt = str((req.body || {}).refresh_token);
     if (rt) await sequelize.query('UPDATE api_refresh_tokens SET revoked_at=:n WHERE token_hash=:h AND revoked_at IS NULL', { replacements: { n: now(), h: T.sha(rt) } });
     else await sequelize.query('UPDATE api_refresh_tokens SET revoked_at=:n WHERE user_id=:u AND revoked_at IS NULL', { replacements: { n: now(), u: req.apiUser.id } });
+    // Stop pushes to this device: by FCM token (token / fcm_token / device_token) or device id (X-Device-Id / device_id). Nothing identified = every device of the account, so a logged-out user never keeps receiving pushes.
+    try {
+      const b = req.body || {}; const tk = str(b.fcm_token || b.device_token || b.token); const dv = str(req.get('X-Device-Id') || b.device_id);
+      const [cu] = await sequelize.query('SELECT id FROM customers WHERE user_id=:u', { replacements: { u: req.apiUser.id }, type: 'SELECT' });
+      if (cu) { const Push = require('../../services/Push'); if (tk || dv) await Push.deactivate(cu.id, { token: tk, deviceId: dv }); else await sequelize.query("UPDATE device_tokens SET status='inactive', last_error='logged out', updated_at=:n WHERE customer_id=:c", { replacements: { n: now(), c: cu.id } }); }
+    } catch (e) { /* never blocks logout */ }
     return ok(res, {}, 'Logged out.');
   },
 
@@ -134,8 +151,8 @@ const C = {
     const user = await findByLogin(login);
     if (!user) throw new ApiError(422, 'The code is invalid or has expired.', { otp: ['The code is invalid or has expired.'] });
     await checkOtp(otpKey(login), 'verify', code);
-    if (!user.email_verified_at) await user.update({ email_verified_at: now() });
-    return ok(res, await issueTokens(user, req), 'Verified.');
+    const stamp = {}; if (!user.email_verified_at) stamp.email_verified_at = now(); if (!user.phone_verified_at) stamp.phone_verified_at = now(); if (Object.keys(stamp).length) await user.update(stamp);
+    return ok(res, { ...(await issueTokens(user, req)), phone_verified: !!(user.phone_verified_at || stamp.phone_verified_at), email_verified: !!(user.email_verified_at || stamp.email_verified_at) }, 'Verified.');
   },
 
   async forgotPassword(req, res) {
@@ -161,16 +178,34 @@ const C = {
   async appConfig(req, res) {
     return ok(res, {
       app_name: config.app.name, api_version: 'v1', min_app_version: '1.0.0', force_update: false, maintenance: false,
-      default_locale: 'en', supported_locales: require('../../support/Locales').SUPPORTED, default_currency: 'XAF', currencies: ['XAF', 'USD', 'EUR'],
+      default_locale: 'en', supported_locales: require('../../support/Locales').SUPPORTED, default_currency: 'XAF', currencies: ['XAF', 'XOF', 'NGN', 'INR', 'USD', 'EUR', 'CNY'],
       account_types: ACCOUNT_TYPES, otp_length: 6, otp_expires_in: 600, access_token_ttl: T.ACCESS_TTL,
     }, 'OK');
   },
   async countries(req, res) {
-    return ok(res, require('../../support/Locales').orderCountries(COUNTRY_REFERENCE.COUNTRIES).map(({ code, name, dial_code, currency, flag, flag_url, flag_svg_url, flag_emoji, operating }) => ({
-      operating,
-      code, country_code: code, countryCode: code, iso2: code, name, dial_code, dialCode: dial_code, currency,
-      flag, flag_url, flagUrl: flag_url, flag_svg_url, flagEmoji: flag_emoji, flag_emoji,
-    })), 'OK');
+    await require('../../services/OperatingCountries').refresh(true);
+    const qy = req.query || {}; const fe = {};
+    const opRaw = qy.operating === undefined || qy.operating === '' ? null : String(qy.operating).toLowerCase();
+    if (opRaw !== null && !['1', '0', 'true', 'false'].includes(opRaw)) fe.operating = ['operating must be 1 or 0.'];
+    const intOf = (k) => { if (qy[k] === undefined || qy[k] === '') return null; const n = Number(qy[k]); if (!Number.isInteger(n) || n < 1) { fe[k] = [k + ' must be a positive integer.']; return null; } return n; };
+    const page = intOf('page'); const perPage = intOf('per_page');
+    if (Object.keys(fe).length) throw new ApiError(422, 'The given data was invalid.', fe);
+    const needle = String(qy.q || '').trim().toLowerCase(); const digits = needle.replace(/\D/g, '');
+    let list = require('../../support/Locales').orderCountries(COUNTRY_REFERENCE.COUNTRIES)
+      .filter((c) => c.dial_code && c.currency && c.flag_url)
+      .map((c, i) => ({ ...c, sort_order: i + 1 }));
+    if (opRaw === '1' || opRaw === 'true') list = list.filter((c) => c.operating);
+    else if (opRaw === '0' || opRaw === 'false') list = list.filter((c) => !c.operating);
+    if (needle) list = list.filter((c) => c.name.toLowerCase().includes(needle) || c.code.toLowerCase() === needle || c.currency.toLowerCase() === needle || (digits && c.dial_code.replace(/\D/g, '').startsWith(digits)));
+    const total = list.length;
+    if (page || perPage) { const pp = Math.min(perPage || 50, 300); const p = page || 1; list = list.slice((p - 1) * pp, p * pp); }
+    const data = list.map(({ code, name, dial_code, currency, flag, flag_url, flag_svg_url, flag_emoji, operating, sort_order }) => ({
+      code, name, dial_code, currency, flag_url, flag_emoji, operating: !!operating, sort_order,
+      // aliases kept for existing apps
+      country_code: code, countryCode: code, iso2: code, dialCode: dial_code, flag, flagUrl: flag_url, flag_svg_url, flagEmoji: flag_emoji,
+    }));
+    res.set('X-Total-Count', String(total));
+    return ok(res, data, 'OK');
   },
 };
 C.helpers = { createOtp, checkOtp, issueTokens, devOtp, validate, findByLogin, normPhone, validPhone, otpKey, publicUser, str, isEmail };

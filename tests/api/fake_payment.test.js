@@ -34,7 +34,7 @@ test('approved booking without invoice: declaration, then fake payment settles i
   assert.equal((await api('POST', `/customer/bookings/${bk.id}/declarations`, { token: A, body: { accepted: false } })).status, 422);
   const d = await api('POST', `/customer/bookings/${bk.id}/declarations`, { token: A, body: { accepted: true } }); assert.equal(d.status, 201, JSON.stringify(d.body));
   const p = await api('POST', '/payments/intents', { token: A, body: { booking_id: String(bk.id), method: 'mobile_money' } });
-  assert.equal(p.status, 201, JSON.stringify(p.body)); assert.equal(p.body.data.status, 'Success'); assert.equal(p.body.data.test_payment, true);
+  assert.equal(p.status, 201, JSON.stringify(p.body)); assert.equal(p.body.data.status, 'Paid'); assert.equal(p.body.data.test_payment, true);
   const [inv] = await sql('SELECT amount, paid FROM invoices WHERE booking_id=:b', { b: bk.id }); assert.equal(Number(inv.paid), Number(inv.amount));
   assert.equal(p.body.data.currency, 'XAF'); assert.equal(p.body.data.booking_id, bk.id);
   const g = await api('GET', `/payments/${p.body.data.id}`, { token: A }); assert.equal(g.body.data.currency, 'XAF'); assert.equal(g.body.data.booking_id, bk.id);
@@ -117,7 +117,7 @@ test('parcel pricing: weight band x distance zone x service level (not the truck
   const put = await api('PUT', P, { token: A, body: { ...body, pickup_address: 'A', delivery_address: 'B', receiver_name: 'M', receiver_phone: '+23566000111', category: 'documents', service_level: 'express', declaration: true } });
   assert.equal(put.status, 200, JSON.stringify(put.body)); assert.equal(put.body.data.pricing.total, 7500);
   assert.equal((await api('PUT', P, { token: A, body: { ...body, pickup_address: 'A', delivery_address: 'B', receiver_name: 'M', receiver_phone: '+23566000111', category: 'documents', service_level: 'same_day', declaration: true } })).status, 422);
-  const sub = await api('POST', `/customer/bookings/drafts/${dr.body.data.id}/submit`, { token: A }); assert.equal(sub.status, 201, JSON.stringify(sub.body)); assert.equal(Number(sub.body.data.amount), 7500);
+  const sub = await api('POST', `/customer/bookings/drafts/${dr.body.data.id}/submit`, { token: A }); assert.equal(sub.status, 201, JSON.stringify(sub.body)); assert.equal(Number(sub.body.data.amount), 7500); assert.ok(sub.body.data.invoice); assert.equal(Number(sub.body.data.invoice.amount), 7500);
 });
 
 test('parcel_express drafts filled through the generic cargo/vehicle steps are still priced as parcels', async () => {
@@ -129,7 +129,7 @@ test('parcel_express drafts filled through the generic cargo/vehicle steps are s
   await api('PUT', `${D}/schedule`, { token: A, body: { pickup_date: new Date(Date.now() + 2 * 864e5).toISOString().slice(0, 10), slot: '08:00-10:00' } });
   await api('PUT', `${D}/handling`, { token: A, body: { loading: 'manual', unloading: 'manual' } });
   const rv = (await api('GET', `${D}/review`, { token: A })).body.data; assert.equal(rv.pricing.pricing_model, 'parcel'); assert.equal(rv.pricing.total, 5000);
-  const sub = await api('POST', `${D}/submit`, { token: A }); assert.equal(sub.status, 201, JSON.stringify(sub.body)); assert.equal(Number(sub.body.data.amount), 5000);
+  const sub = await api('POST', `${D}/submit`, { token: A }); assert.equal(sub.status, 201, JSON.stringify(sub.body)); assert.equal(Number(sub.body.data.amount), 5000); assert.ok(sub.body.data.invoice); assert.equal(Number(sub.body.data.invoice.amount), 5000);
 });
 
 test('warehousing: warehouses list, own sections, price, submit', async () => {
@@ -148,7 +148,7 @@ test('warehousing: warehouses list, own sections, price, submit', async () => {
   const rv = (await api('GET', `${D}/review`, { token: A })).body.data; assert.equal(rv.pricing.total, 100 * 1800 * 1 + 25000); assert.equal(rv.ready_to_submit, true);
   assert.equal((await api('PUT', `${D}/storage`, { token: A, body: { space: 9999, duration: 'short_term' } })).status, 422, 'over capacity');
   const sub = await api('POST', `${D}/submit`, { token: A }); assert.equal(sub.status, 201, JSON.stringify(sub.body));
-  assert.equal(Number(sub.body.data.amount), 205000); assert.equal(sub.body.data.requires_quote, false); assert.equal(sub.body.data.status, 'Pending');
+  assert.equal(Number(sub.body.data.amount), 205000); assert.equal(sub.body.data.requires_quote, false); assert.equal(sub.body.data.status, 'Submitted'); assert.ok(sub.body.data.invoice); assert.equal(Number(sub.body.data.invoice.amount), 205000); assert.equal(sub.body.data.payment_status, 'unpaid');
   const det = await api('GET', `/customer/bookings/${sub.body.data.id}`, { token: A }); assert.equal(det.status, 200, JSON.stringify(det.body)); assert.equal(Number(det.body.data.amount), 205000);
   const dd = det.body.data; assert.equal(dd.booking_kind, 'warehousing'); assert.equal(dd.icon, 'warehouse'); assert.equal(dd.service_code, 'warehousing'); assert.equal(dd.show_route, false); assert.equal(dd.vehicle, null);
   assert.equal(dd.warehouse.name, 'WH-T1'); assert.equal(dd.warehouse.storage_type, 'Bonded'); assert.equal(dd.storage.space, 100); assert.equal(dd.storage.duration_months, 1); assert.ok(dd.start_date); assert.equal(dd.route_label, 'WH-T1, Moundou');

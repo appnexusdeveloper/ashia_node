@@ -7,6 +7,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { sequelize: sq } = require('../models');
+const dbBool = (v) => (sq.getDialect() === 'postgres' ? !!v : (v ? 1 : 0));   // Postgres boolean columns reject 0/1
 const { R, REF_TABLES, DOC_TYPES, MODES } = require('../support/IntlConfig');
 const Access = require('../support/Access');
 
@@ -62,12 +63,12 @@ S.shipmentEvent = shipmentEvent;
 const isoDT = (v) => { if (v == null || v === '') return null; const d = new Date(String(v).length === 16 ? `${v}:00` : v); if (Number.isNaN(d.getTime())) return undefined; return /T|Z/.test(String(v)) || String(v).length > 10 ? String(v).replace('T', ' ').replace(/\.\d+Z?$|Z$/, '').padEnd(19, ':00').slice(0, 19) : `${v} 00:00:00`; };
 function coerce(f, v, errors) {
   if (v === undefined) return undefined;
-  if (v === null || v === '') return f.t === 'bool' ? 0 : null;
+  if (v === null || v === '') return f.t === 'bool' ? dbBool(0) : null;
   const bad = (m) => { errors[f.k] = m; return undefined; };
   switch (f.t) {
     case 'number': { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : bad(`${f.l} must be a non-negative number.`); }
     case 'int': { const n = Number(v); return Number.isInteger(n) && n >= 0 ? n : bad(`${f.l} must be a whole number.`); }
-    case 'bool': return (v === true || v === 1 || v === '1' || v === 'true' || v === 'on') ? 1 : 0;
+    case 'bool': return dbBool(v === true || v === 1 || v === '1' || v === 'true' || v === 'on');
     case 'date': return /^\d{4}-\d{2}-\d{2}$/.test(String(v).slice(0, 10)) && !Number.isNaN(new Date(String(v).slice(0, 10)).getTime()) ? String(v).slice(0, 10) : bad(`${f.l} is not a valid date.`);
     case 'datetime': { const x = isoDT(v); return x === undefined ? bad(`${f.l} is not a valid date/time.`) : x; }
     case 'select': return !f.o || f.o.includes(v) ? String(v) : bad(`${f.l}: "${v}" is not a supported value.`);
@@ -216,6 +217,7 @@ S.docFile = async (id) => { const d = await one('SELECT * FROM international_doc
 
 // ───────────────────────────── countries
 HOOKS.countries = {
+  async after() { await require('./OperatingCountries').refresh(true); },
   before(row, { errors }) {
     if (row.iso2) { row.iso2 = String(row.iso2).toUpperCase(); if (!/^[A-Z]{2}$/.test(row.iso2)) errors.iso2 = 'ISO Alpha-2 must be 2 letters.'; }
     if (row.iso3) { row.iso3 = String(row.iso3).toUpperCase(); if (!/^[A-Z]{3}$/.test(row.iso3)) errors.iso3 = 'ISO Alpha-3 must be 3 letters.'; }
@@ -247,6 +249,7 @@ S.ensureReference = async () => {
         { st: 'Active', r: 'CTRY-' + String(++i).padStart(5, '0'), n: c.name, a: c.alpha2, b: c.alpha3, d: c.phoneCode || null, c: c.currency || null, l: (c.languages || []).join(', '), g: c.continent === 'Africa' ? (['CM','TD','CF','CG','GA','GQ'].includes(c.alpha2) ? 'Central Africa (CEMAC)' : 'Africa (other)') : (REGION[c.continent] || null), t });
     }
   }
+  if (!Number(n)) await run("UPDATE countries SET operating_registration = :on WHERE iso2 IN ('TD','CM','CF','GA','CG','NE','NG','IN')", { on: true }).catch(() => {});   // first seed only: later changes belong to the admin toggle
   const META = require('../support/MobileReference').META || {};
   const cid = async (iso) => { const c = await one('SELECT id FROM countries WHERE iso2 = :c', { c: iso }); return c && c.id; };
   const [{ a }] = await q('SELECT COUNT(*) a FROM airports'); const [{ p }] = await q('SELECT COUNT(*) p FROM sea_ports');
@@ -277,7 +280,7 @@ HOOKS.routes = {
   async after(row, { isNew, virt, u, t }) {
     if (virt.transit_countries) { await run("DELETE FROM international_route_transit_points WHERE route_id = :i AND kind = 'Transit Country'", { i: row.id }, t); let n = 0; for (const c of virt.transit_countries) await run("INSERT INTO international_route_transit_points (route_id,kind,country_id,seq,created_at,updated_at) VALUES (:r,'Transit Country',:c,:s,:t,:t)", { r: row.id, c, s: n++, t: ts() }, t); }
     if (virt.border_points) { await run("DELETE FROM international_route_transit_points WHERE route_id = :i AND kind = 'Border Checkpoint'", { i: row.id }, t); let n = 0; for (const b of virt.border_points) await run("INSERT INTO international_route_transit_points (route_id,kind,name,seq,created_at,updated_at) VALUES (:r,'Border Checkpoint',:c,:s,:t,:t)", { r: row.id, c: b, s: n++, t: ts() }, t); }
-    if (virt.permits) { await run('DELETE FROM international_route_permits WHERE route_id = :i', { i: row.id }, t); for (const p of virt.permits) await run('INSERT INTO international_route_permits (route_id,name,required,created_at,updated_at) VALUES (:r,:n,1,:t,:t)', { r: row.id, n: p, t: ts() }, t); }
+    if (virt.permits) { await run('DELETE FROM international_route_permits WHERE route_id = :i', { i: row.id }, t); for (const p of virt.permits) await run('INSERT INTO international_route_permits (route_id,name,required,created_at,updated_at) VALUES (:r,:n,:rq,:t,:t)', { r: row.id, n: p, rq: dbBool(1), t: ts() }, t); }
     await run('INSERT INTO international_route_history (route_id,action,summary,user_id,user_name,created_at,updated_at) VALUES (:r,:a,:s,:u,:un,:t,:t)', { r: row.id, a: isNew ? 'Created' : 'Updated', s: `${row.name} (${row.mode})`, u: u ? u.id : null, un: u ? u.name : null, t: ts() }, t);
   },
   async detail(row) {

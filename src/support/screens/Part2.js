@@ -77,6 +77,7 @@ class Part2 extends Presets {
             'driver-list' : Part2.lst('Driver Directory', 'drivers', [
                 'Total Drivers|3,892|+7.5%|users|blue', 'Verified|3,640|+5%|badge-check|green', 'Licences Expiring|74|+9|calendar-clock|yellow', 'Suspended|21|−4|user-x|pink',
             ], {'n' : 12, 'tabs' : ['All', 'On Trip', 'Available', 'On Leave', 'Suspended'], 'actions' : ['Import|upload', 'Add Driver|plus|primary']}),
+            'driver-verification' : Part2.s('Partner Driver Verification', [], 'Drivers added by transporters: type, missing documents, Approve or Reject with a reason'),
             'driver-reviews' : Part2.s('Driver Submissions & Reviews', [], 'Approve or reject documents, inspections, requests, payments and incidents submitted from the Driver App'),
             'driver-profile' : Part2.s('Driver Profile & Employment Details', [
                 B.profile({'avatar' : 'JM', 'title' : 'Jean Mbarga', 'sub' : 'DRV-30482 · Sahel Transport Group · Class CE', 'badges' : [['On Trip', 'blue'], ['Verified', 'green']], 'meta' : [['Phone', '+237 677 120 455'], ['Experience', '9 years'], ['Rating', '4.8 ★'], ['Trips', '612']], 'actions' : ['Call|phone', 'Message|message-square', 'Edit|edit|primary']}),

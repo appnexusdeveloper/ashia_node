@@ -2,6 +2,7 @@
 /** Customer app API (/api/v1/customer/*, /api/v1/shipments/*): every query is scoped to the authenticated user's customer record. */
 const { sequelize } = require('../../models');
 const { ApiError, ok } = require('../../utils/apiResponse');
+const FSY = require('../../services/FreightAdminSync');
 
 const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
 const one = async (sql, r) => (await q(sql, r))[0];
@@ -28,12 +29,40 @@ async function customerOf(user) {
 const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUser));
 
 const iconFor = (kind, svcId, x) => (kind === 'warehousing' ? 'warehouse' : kind === 'parcel' ? 'package' : (svcId === 'air_freight' || /air/i.test(String((x && x.mode) || '')) || /^air/i.test(String((x && x.service) || ''))) ? 'plane' : (svcId === 'sea_freight' || /sea/i.test(String((x && x.mode) || '')) || /^sea/i.test(String((x && x.service) || ''))) ? 'ship' : 'truck');
-async function timeline(s) {
+async function timelineBase(s) {
   if (!s) throw new ApiError(404, 'Shipment not found.');
   const events = await q("SELECT from_status, to_status, note, created_at FROM status_histories WHERE subject_type LIKE '%Shipment' AND subject_id=:i ORDER BY id", { i: s.id });
   const cu = await one('SELECT number, status FROM customs_declarations WHERE shipment_id=:i AND deleted_at IS NULL ORDER BY id DESC LIMIT 1', { i: s.id });
   const bk = s.booking_id ? await one('SELECT number, service FROM bookings WHERE id=:i', { i: s.booking_id }) : null;
   return { number: s.number, booking_number: bk && bk.number, service: (bk && bk.service) || s.service, origin: s.origin, destination: s.destination, status: s.status, eta: s.eta, current_location: s.current_location || null, milestone: s.milestone || null, container_no: s.container_no || null, customs_status: cu ? cu.status : null, delivery_status: s.status === 'Delivered' ? 'Delivered' : (s.delivery_date ? `Scheduled for ${s.delivery_date}` : 'Not scheduled'), delivered_at: require('../../utils/time').utcIso(s.delivered_at) || s.delivered_at, events: events.map((e) => ({ ...e, created_at: require('../../utils/time').utcIso(e.created_at) || e.created_at })) };
+}
+
+const FRESH_DEFAULT = 120;   // default for the admin setting (Shipments > tracking settings): a driver location newer than this is "live", older is "stale"
+/** Tracking view + the driver's last known position with its freshness ("live" within 120 s of the device timestamp, else "stale"; null when no location was ever sent). */
+async function timeline(s) {
+  const out = await timelineBase(s);
+  let last = null; const FRESH_SECONDS = await require('../../services/ShipmentOps').liveSeconds().catch(() => FRESH_DEFAULT);
+  try {
+    const dsp = await one('SELECT id, driver_id, status FROM dispatches WHERE shipment_id=:i ORDER BY id DESC LIMIT 1', { i: s.id });   // pings tagged to this dispatch, else (while it is active) the assigned driver's latest ping: the same fix the transporter fleet map shows
+    const live = dsp && !['Completed', 'Cancelled'].includes(dsp.status) && dsp.driver_id;
+    const r = dsp && await one("SELECT data, created_at FROM driver_records WHERE kind='location' AND (dispatch_id=:d" + (live ? ' OR driver_id=:dr' : '') + ') ORDER BY id DESC LIMIT 1', { d: dsp.id, dr: dsp.driver_id || 0 });
+    if (r) {
+      let d = {}; try { d = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {}); } catch (e) { d = {}; }
+      const raw = d.recorded_at || d.timestamp || d.device_time || d.captured_at; const dev = raw ? new Date(raw) : null;
+      const at = dev && !Number.isNaN(dev.getTime()) && dev.getTime() <= Date.now() + 60000 ? dev : new Date(r.created_at);
+      last = { lat: Number(d.lat), lng: Number(d.lng), accuracy: d.accuracy != null ? Number(d.accuracy) : null, speed: d.speed != null ? Number(d.speed) : null, updated_at: at.toISOString(), age_seconds: Math.max(0, Math.round((Date.now() - at.getTime()) / 1000)) };
+    }
+  } catch (e) { last = null; }
+  const GP = require('../../services/GeoPoints');
+  const pts = await GP.bookingPoints(s.booking_id).catch(() => ({ pickup_point: null, delivery_point: null }));
+  // a booking without a stored point (older / international): estimate it from the city or port name and keep it, so the map and the distance always have an end point
+  for (const [key, side, type, place] of [['delivery_point', 'delivery', 'Delivery', s.destination], ['pickup_point', 'pickup', 'Pickup', s.origin]]) {
+    if (pts[key] || !s.booking_id) continue; const cp = GP.cityPoint(place) || GP.portPoint(place); if (!cp) continue;
+    const pt = { lat: cp[0], lng: cp[1], source: 'city' }; pts[key] = GP.view(pt.lat, pt.lng, pt.source); await GP.saveBookingPoint(s.booking_id, type, pt).catch(() => {});
+  }
+  // computed from the LATEST driver position on every call, never stored: straight line x 1.3 (an estimate, not a routing-engine distance)
+  const route_eta = last && last.lat != null ? GP.eta(last, pts.delivery_point, last.speed) : null;
+  return { ...out, ...pts, route_eta, distance_km: route_eta ? route_eta.distance_km : null, driver_location: last, tracking_freshness: last ? (last.age_seconds <= FRESH_SECONDS ? 'live' : 'stale') : null, location_updated_at: last ? last.updated_at : null, freshness_seconds: FRESH_SECONDS };
 }
 
 module.exports = {
@@ -43,7 +72,7 @@ module.exports = {
     const pr = await one("SELECT data FROM customer_records WHERE customer_id=:c AND kind='profile_personal' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1", { c: c.id }).catch(() => null);
     let pd = {}; try { pd = (pr && (typeof pr.data === 'string' ? JSON.parse(pr.data) : pr.data)) || {}; } catch (e) { /* ignore */ }
     let photo = null; try { const d = ph && (typeof ph.data === 'string' ? JSON.parse(ph.data) : ph.data); photo = (d && (d.photo_url || d.url)) || null; } catch (e) { /* ignore */ }
-    ok(res, { id: c.id, code: c.code, name: c.name, phone: c.phone, city: c.city, kyc_status: c.kyc_status, status: c.status, email: req.apiUser.email, locale: req.apiUser.locale, photo_url: photo, id_number: pd.id_number || null, national_id: pd.id_number || null, alt_phone: (cp && cp.alt_phone) || null, alt_phone_verified: !!(cp && cp.alt_phone_verified) });
+    ok(res, { id: c.id, code: c.code, name: c.name, phone: c.phone, city: c.city, country_code: require('../../support/CurrencyRule').userCountry(req.apiUser), kyc_status: c.kyc_status, status: c.status, email: req.apiUser.email, locale: req.apiUser.locale, photo_url: photo, id_number: pd.id_number || null, national_id: pd.id_number || null, alt_phone: (cp && cp.alt_phone) || null, alt_phone_verified: !!(cp && cp.alt_phone_verified) });
   }),
 
   updateProfile: wrap(async (req, res, c) => {
@@ -160,7 +189,8 @@ module.exports = {
     if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
     if (b.addons !== undefined && !Array.isArray(b.addons)) throw new ApiError(422, 'The given data was invalid.', { addons: ['The addons field must be an array.'] });
     const addons = Array.isArray(b.addons) ? b.addons : [];
-    const price = await BF.price(route.origin, route.destination, vehicleClass, addons);
+    const decided = require('../../support/CurrencyRule').decide({ scope: b.scope, currency: b.currency, origin: route.origin, destination: route.destination, originCountry: route.pickup_country, destinationCountry: route.delivery_country });
+    const price = await BF.localize(await BF.price(route.origin, route.destination, vehicleClass, addons), decided.currency);
     if (!(Number.isFinite(price.total) && price.total > 0)) throw new ApiError(422, 'The configured tariff must produce a total greater than zero.', { route: ['No positive active tariff is configured for this route and vehicle class.'] });
     try { await require('../../services/CustomerMgmt').assertCanBook(c.id, price.total); }
     catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; }
@@ -169,11 +199,18 @@ module.exports = {
       vehicle: { vehicle_class: vehicleClass, name: BF.VEHICLE_CLASSES[vehicleClass][0] }, schedule: { pickup_date: pick, slot: s(b.slot) || null },
       handling: { loading: s(b.loading), unloading: s(b.unloading), instructions: s(b.instructions) }, addons,
     };
-    const created = await sequelize.transaction((tx) => BF.persistBooking(tx, c.id, x, price, service));
+    const submitted = await sequelize.transaction(async (tx) => {
+      const created = await BF.persistBooking(tx, c.id, x, price, service);
+      const invoice = await require('../../services/FreightAdminSync').raiseInvoiceForPriced(created.id, tx);
+      return { created, invoice };
+    });
+    const { created, invoice } = submitted;
+    if (invoice && invoice.created) await require('../../services/Notifier').notify(c.id, 'booking', 'Invoice ready', `Booking ${created.number}: invoice ${invoice.number} is ready for ${invoice.amount} ${invoice.currency}.`, { booking_id: created.id, invoice_id: invoice.id, invoice_number: invoice.number, screen: 'payment' });
     require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
     require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
     const row = await one('SELECT id, number, service, origin, destination, pickup_date, amount, currency, status FROM bookings WHERE id=:id AND customer_id=:c', { id: created.id, c: c.id });
-    ok(res, money(row), 'Booking submitted for approval.', 201);
+    const { created: _invoiceCreated, ...invoiceResponse } = invoice || {};
+    ok(res, { ...money(row), ...(invoice ? { payment_status: 'unpaid', invoice: invoiceResponse } : {}) }, 'Booking submitted for approval.', 201);
   }),
 
   booking: wrap(async (req, res, c) => {
@@ -185,7 +222,7 @@ module.exports = {
     const FSY = require('../../services/FreightAdminSync'); const lastQuote = await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: row.id });
     let timeline = await FSY.customerTimeline(row);
     if (tl.length) timeline = [...timeline.filter((x) => x.status === 'Submitted'), ...tl.map((x) => ({ status: x.status, at: require('../../utils/time').utcIso(x.at) })), ...timeline.filter((x) => x.status !== 'Submitted')].filter((x, i, a) => a.findIndex((y) => y.status === x.status && y.at === x.at) === i).sort(require('../../utils/time').byTime('at'));
-    else if (row.status && row.status !== 'Pending' && !timeline.some((x) => x.status === row.status)) timeline.push({ status: row.status, at: require('../../utils/time').utcIso(row.updated_at) });
+    else if (row.status && row.status !== 'Pending' && !timeline.some((x) => x.status === row.status)) timeline.push({ status: row.status, at: require('../../utils/time').utcIso(new Date(row.updated_at) < new Date(row.created_at) ? row.created_at : row.updated_at) });
     const tr = await one('SELECT vehicle_type FROM booking_transport_requirements WHERE booking_id=:i', { i: row.id });
     if (pub.approval_status === 'Not Submitted' && ((req.apiUser && req.apiUser.account_type) === 'individual')) pub.approval_status = 'not_required';   // no corporate approval applies to individuals
     const qt = await one('SELECT id, number, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: row.id });
@@ -206,6 +243,7 @@ module.exports = {
     const svc = require('./ServiceCatalogueController').CATALOGUE.find((x) => x.name === row.service);
     const kind = { warehousing: 'warehousing', parcel_express: 'parcel', express_courier: 'parcel' }[svc && svc.id] || 'freight';
     pub.service_code = svc ? svc.id : null; pub.booking_kind = kind; pub.service_name = serviceName(svc, row.service);
+    Object.assign(pub, await require('../../services/GeoPoints').bookingPoints(row.id).catch(() => ({ pickup_point: null, delivery_point: null })));
     pub.shipment_id = shipment ? shipment.id : null; pub.can_track = kind !== 'warehousing' && !!shipment;   // warehousing never has a shipment
     pub.icon = iconFor(kind, svc && svc.id, row);
     if (kind === 'warehousing') {
@@ -225,7 +263,7 @@ module.exports = {
     const quoted = Number(pub.amount) > 0; if (qt && !quoted) pub.total = null; else pub.total = quoted ? Number(pub.amount) : (pub.amount === undefined ? null : Number(pub.amount));
     const qblock = qt ? { id: qt.id, number: qt.number, status: qt.status, amount: Number(qt.amount) || 0, currency: qt.currency || row.currency || 'XAF', valid_until: require('./QuotePaymentController').validAt(qt.valid_until) } : null;
     pub.quoted_amount = qblock && qblock.amount > 0 ? qblock.amount : null;
-    Object.assign(pub, FSY.stageFields({ ...row, payment_status: ps }, lastQuote)); if (pub.balance_due <= 0 && ps === 'paid') pub.payment_required = false;
+    Object.assign(pub, await FSY.infoRequestFields(row), FSY.stageFields({ ...row, payment_status: ps }, lastQuote)); if (pub.balance_due <= 0 && ps === 'paid') pub.payment_required = false;
     ok(res, { ...pub, vehicle: QO ? null : kind === 'warehousing' ? null : (tr && tr.vehicle_type) || row.load_type || null, timeline, requires_quote: !!qt && qt.status !== 'Accepted', quote_id: qt ? qt.id : null, quote: qblock, shipment: shipment || null });
   }),
 
@@ -241,14 +279,15 @@ module.exports = {
     const p = page(req); const where = ['customer_id=:c', 'deleted_at IS NULL']; const r = { c: c.id };
     if (req.query.status) { where.push('status=:s'); r.s = String(req.query.status); }
     const [{ n }] = await q(`SELECT COUNT(*) n FROM shipments WHERE ${where.join(' AND ')}`, r);
-    const rows = await q(`SELECT id, number, service, origin, destination, eta, value, status, delivered_at FROM shipments WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
+    const rows = await q(`SELECT id, number, service, origin, destination, eta, value, status, delivered_at, booking_id, (SELECT b.number FROM bookings b WHERE b.id = shipments.booking_id) booking_number FROM shipments WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
     ok(res, { items: rows.map(money), meta: meta(num(n), p) });
   }),
 
   shipment: wrap(async (req, res, c) => {
     const row = await one('SELECT * FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
     if (!row) throw new ApiError(404, 'Shipment not found.');
-    ok(res, money(row));
+    const bk = row.booking_id ? await one('SELECT number FROM bookings WHERE id=:i', { i: row.booking_id }) : null;
+    ok(res, { ...money(row), booking_number: bk ? bk.number : null });
   }),
 
   pod: wrap(async (req, res, c) => {
@@ -262,28 +301,37 @@ module.exports = {
 
   invoices: wrap(async (req, res, c) => {
     const p = page(req); const [{ n }] = await q('SELECT COUNT(*) n FROM invoices WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id });
-    const rows = await q(`SELECT id, number, shipment_id, issued_on, due_on, amount, paid FROM invoices WHERE customer_id=:c AND deleted_at IS NULL ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, { c: c.id });
-    ok(res, { items: rows.map((r) => ({ ...money(r), balance: num(r.amount) - num(r.paid) })), meta: meta(num(n), p) });
+    const sel = `SELECT i.id, i.number, i.shipment_id, i.booking_id, i.issued_on, i.due_on, i.amount, i.paid, i.currency, i.subtotal, (SELECT b.number FROM bookings b WHERE b.id=i.booking_id) booking_number FROM invoices i WHERE i.customer_id=:c AND i.deleted_at IS NULL ORDER BY i.id DESC LIMIT ${p.per} OFFSET ${p.off}`;
+    let rows = await q(sel, { c: c.id });
+    if (rows.some((r) => r.booking_id && !(Number(r.subtotal) > 0))) { for (const r of rows) if (r.booking_id && !(Number(r.subtotal) > 0)) await FSY.fillInvoice(r.id).catch(() => null); rows = await q(sel, { c: c.id }); }
+    ok(res, { items: rows.map((r) => ({ ...money(r), currency: r.currency || null, balance: num(r.amount) - num(r.paid), status: num(r.paid) >= num(r.amount) ? 'Paid' : num(r.paid) > 0 ? 'Partially Paid' : 'Unpaid' })), meta: meta(num(n), p) });
   }),
 
   invoice: wrap(async (req, res, c) => {
-    const row = await one('SELECT * FROM invoices WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
+    let row = await one('SELECT * FROM invoices WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
     if (!row) throw new ApiError(404, 'Invoice not found.');
+    if (row.booking_id && !(Number(row.subtotal) > 0)) { await FSY.fillInvoice(row.id).catch(() => null); row = await one('SELECT * FROM invoices WHERE id=:i', { i: row.id }); }
+    const bk = row.booking_id ? await one('SELECT number FROM bookings WHERE id=:i', { i: row.booking_id }) : null;
+    const lines = await q('SELECT id, description, quantity, unit_price, tax_rate, discount, line_total FROM invoice_items WHERE invoice_id=:i ORDER BY id', { i: row.id });
     const payments = await q('SELECT id, number, method, amount, paid_on, status FROM payments WHERE invoice_id=:i AND deleted_at IS NULL ORDER BY id', { i: row.id });
-    ok(res, { ...money(row), balance: num(row.amount) - num(row.paid), payments: payments.map(money) });
+    ok(res, { ...money(row), booking_number: bk ? bk.number : null, balance: num(row.amount) - num(row.paid), status: num(row.paid) >= num(row.amount) ? 'Paid' : num(row.paid) > 0 ? 'Partially Paid' : 'Unpaid', lines: lines.map((l) => ({ ...l, quantity: num(l.quantity), unit_price: num(l.unit_price), tax_rate: num(l.tax_rate), discount: num(l.discount), line_total: num(l.line_total) })), subtotal: num(row.subtotal), tax_total: num(row.tax_total), discount_total: num(row.discount_total), total: num(row.amount), payments: payments.map((x) => ({ ...money(x), status: x.status === 'Success' ? 'Paid' : x.status, currency: row.currency })) });
   }),
 
   payments: wrap(async (req, res, c) => {
     const p = page(req); const [{ n }] = await q('SELECT COUNT(*) n FROM payments WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id });
-    const rows = await q(`SELECT id, number, invoice_id, method, amount, fee, paid_on, status FROM payments WHERE customer_id=:c AND deleted_at IS NULL ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, { c: c.id });
-    ok(res, { items: rows.map((r) => ({ ...money(r), fee: num(r.fee) })), meta: meta(num(n), p) });
+    const rows = await q(`SELECT p.id, p.number, p.invoice_id, p.method, p.amount, p.fee, p.paid_on, p.status, COALESCE(i.currency, p.currency) currency, i.booking_id, (SELECT b.number FROM bookings b WHERE b.id=i.booking_id) booking_number, i.number invoice_number FROM payments p LEFT JOIN invoices i ON i.id=p.invoice_id WHERE p.customer_id=:c AND p.deleted_at IS NULL ORDER BY p.id DESC LIMIT ${p.per} OFFSET ${p.off}`, { c: c.id });
+    ok(res, { items: rows.map((r) => ({ ...money(r), status: r.status === 'Success' ? 'Paid' : r.status, fee: num(r.fee) })), meta: meta(num(n), p) });
   }),
 
+  /** Totals are kept per currency (never summed across currencies): totals_by_currency { USD: {...}, XAF: {...} }; the flat fields describe the primary (largest-billed) currency. */
   statement: wrap(async (req, res, c) => {
-    const [t] = await q('SELECT COALESCE(SUM(amount),0) billed, COALESCE(SUM(paid),0) paid FROM invoices WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id });
-    const open = await q('SELECT id, number, due_on, amount, paid FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount>paid ORDER BY due_on', { c: c.id });
-    ok(res, { total_billed: num(t.billed), total_paid: num(t.paid), outstanding_balance: num(t.billed) - num(t.paid), open_invoices: open.map((r) => ({ ...money(r), balance: num(r.amount) - num(r.paid) })) });
+    const rows = await q("SELECT i.id, i.number, i.due_on, i.amount, i.paid, i.booking_id, UPPER(COALESCE(NULLIF(i.currency,''),'XAF')) currency, (SELECT b.number FROM bookings b WHERE b.id=i.booking_id) booking_number FROM invoices i WHERE i.customer_id=:c AND i.deleted_at IS NULL ORDER BY i.due_on", { c: c.id });
+    const by = {}; for (const r of rows) { const t = by[r.currency] || (by[r.currency] = { currency: r.currency, total_billed: 0, total_paid: 0, outstanding_balance: 0, open_invoices: [] }); t.total_billed += num(r.amount); t.total_paid += num(r.paid); if (num(r.amount) > num(r.paid)) t.open_invoices.push({ ...money(r), balance: num(r.amount) - num(r.paid) }); }
+    for (const t of Object.values(by)) t.outstanding_balance = t.total_billed - t.total_paid;
+    const list = Object.values(by).sort((a, b) => b.total_billed - a.total_billed); const main = list[0] || { currency: 'XAF', total_billed: 0, total_paid: 0, outstanding_balance: 0, open_invoices: [] };
+    ok(res, { currency: main.currency, total_billed: main.total_billed, total_paid: main.total_paid, outstanding_balance: main.outstanding_balance, open_invoices: main.open_invoices, totals_by_currency: Object.fromEntries(list.map((t) => [t.currency, t])), currencies: list.map((t) => t.currency), multi_currency: list.length > 1 });
   }),
+
 
   /** Public lookup by shipment number: status timeline only, no customer or money details. */
   async trackByNumber(req, res) {

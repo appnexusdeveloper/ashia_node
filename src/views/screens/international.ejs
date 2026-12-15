@@ -63,7 +63,7 @@ const SCREENS = {
   'shipping-partners': { tabs: [['partners', 'Partners']] }, 'air-carriers': { tabs: [['air_carriers', 'Air Carriers'], ['air_bookings', 'Air Freight Bookings'], ['airports', 'Airports']] },
   'sea-ports': { tabs: [['ports', 'Ports'], ['shipping_lines', 'Shipping Lines'], ['vessels', 'Vessels'], ['sea_bookings', 'Sea Freight Bookings']] },
 };
-const SCR = SCREENS[SLUG] || { tabs: [] };
+const SCR = Object.assign({ tabs: [] }, SCREENS[SLUG] || {});
 const NAME = { countries: 'Country', requirements: 'Requirement', routes: 'Route', multi_routes: 'Route Configuration', borders: 'Border Crossing', customs: 'Customs Record', partners: 'Partner', air_carriers: 'Air Carrier', airports: 'Airport', air_bookings: 'Air Booking', ports: 'Port', shipping_lines: 'Shipping Line', vessels: 'Vessel', sea_bookings: 'Sea Booking' };
 let tab = SCR.tabs.length ? SCR.tabs[0][0] : null; const LIST = {};
 
@@ -255,7 +255,7 @@ async function dashboard() {
 async function boot() {
   try { META = await api('GET', '/meta'); } catch (e) { $('ix-body').innerHTML = `<div class="ix-empty">${h(e.message)}</div>`; return; }
   const A = $('ix-actions');
-  if (SCR.dash) A.innerHTML = `<a class="ix-btn pri" href="/admin/bookings/create-booking">+ New International Booking</a><a class="ix-btn" href="${BASE}/multi-leg">Configure multi-leg route</a>`;
+  if (SCR.dash) A.innerHTML = `<a class="ix-btn pri" href="/admin/international/new-booking?new=1">+ New International Booking</a><a class="ix-btn" href="${BASE}/multi-leg">Configure multi-leg route</a>`;
   else { A.innerHTML = (SCR.report ? '<button class="ix-btn" id="ix-rep">Generate report</button>' : '') + (META.can_write ? '<button class="ix-btn pri" id="ix-new"></button>' : ''); }
   const tabsEl = $('ix-tabs');
   if (SCR.tabs.length > 1) tabsEl.innerHTML = SCR.tabs.map((t) => `<button class="ix-tab ${t[0] === tab ? 'on' : ''}" data-t="${t[0]}">${h(t[1])}</button>`).join('');

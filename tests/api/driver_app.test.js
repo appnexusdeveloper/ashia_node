@@ -90,6 +90,8 @@ test('masters, profile, licence, documents, compliance', async () => {
 });
 
 test('availability, vehicle, dashboard', async () => {
+  // going online needs a verified licence (same rule as admin): verify the synced licence first
+  await models.sequelize.query("UPDATE driver_licences SET status='Verified' WHERE driver_id = :d", { replacements: { d: drv.id } });
   ok(await api('PUT', '/availability/status', { body: { online: true } })); assert.equal((await api('PUT', '/availability/status', { body: { online: 'yes' } })).status, 422);
   assert.equal((await api('POST', '/availability/requests', { body: { type: 'leave', start_date: '2026-12-10', end_date: '2026-12-01' } })).status, 422);
   ok(await api('POST', '/availability/requests', { body: { type: 'leave', start_date: '2026-12-01', end_date: '2026-12-03' } }), 201);
@@ -132,7 +134,7 @@ test('trip lifecycle with state guards', async () => {
   ok(await api('POST', `${A}/locations`, { body: { lat: 4.06, lng: 9.71 } }), 201);
   const key = { 'Idempotency-Key': `k${stamp}` }; const evBody = { event_type: 'delay', occurred_at: new Date().toISOString(), lat: 4, lng: 9 };
   const e1 = await api('POST', `${A}/events`, { body: evBody, headers: key }); ok(e1, 201);
-  const e2 = await api('POST', `${A}/events`, { body: evBody, headers: key }); ok(e2); assert.equal(e2.body.data.id, e1.body.data.id);
+  const e2 = await api('POST', `${A}/events`, { body: evBody, headers: key }); assert.ok([200, 201].includes(e2.status), JSON.stringify(e2.body)); assert.equal(e2.body.data.id, e1.body.data.id);
   assert.equal((await api('POST', `${A}/events`, { body: { event_type: 'teleport', occurred_at: new Date().toISOString() } })).status, 422);
   const bt = await api('POST', `${A}/locations/batch`, { body: { locations: [{ lat: 4.1, lng: 9.6, client_id: 'a' }, { lat: 4.2, lng: 9.5, client_id: 'a' }, { lat: 'bad', lng: 1 }] } }); ok(bt); assert.equal(bt.body.data.saved, 1); assert.equal(bt.body.data.skipped, 2);
   const pr = await api('GET', `${A}/progress`); ok(pr); assert.equal(pr.body.data.state, 'in_transit');

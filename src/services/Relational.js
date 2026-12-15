@@ -19,7 +19,8 @@ const tx = (t, o = {}) => ({ ...o, transaction: t });
  * Writers take an optional trailing open transaction (`outer`) and thread it through every query.
  */
 class Relational {
-  static get MODELS() { return { customers: Customer, bookings: Booking, shipments: Shipment, invoices: Invoice }; }
+  // `delayed` is a read-only report over the same shipments table (late or flagged-delayed active shipments), not a separate register.
+  static get MODELS() { return { customers: Customer, bookings: Booking, shipments: Shipment, invoices: Invoice, delayed: Shipment }; }
 
   static handles(ds) {
     return Object.prototype.hasOwnProperty.call(Relational.MODELS, ds);
@@ -27,7 +28,7 @@ class Relational {
 
   /** Column indexes that are computed / auto-generated and not editable. */
   static readonly(ds) {
-    return ({ customers: [4, 5], bookings: [0], shipments: [0], invoices: [0, 5, 6] })[ds] || [];
+    return ({ customers: [4, 5], bookings: [0], shipments: [0], invoices: [0, 5, 6], delayed: [0, 1, 2, 3, 4, 5, 6] })[ds] || [];
   }
 
   /** Column index => allowed values, loaded from the database where relevant. */
@@ -52,6 +53,7 @@ class Relational {
     const inc = [{ association: 'customer', paranoid: false }];
     const rows = [];
     const ids = [];
+    if (ds === 'delayed') return Relational.delayedTable();
     switch (ds) {
       case 'customers': {
         const list = await Domain.rows(M, { order });
@@ -89,9 +91,32 @@ class Relational {
     return { rows, ids };
   }
 
+  /** Active shipments that are late (past their expected delivery date), flagged Delayed, or due within a day. Columns: Shipment, Customer, Route, Delay, Reason, Risk, Driver. */
+  static async delayedTable() {
+    const day = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+    const ACTIVE = ['Created', 'Confirmed', 'Pending', 'Pending Pickup', 'Picked Up', 'Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'On Hold', 'Delivery Attempted', 'Delayed'];
+    const list = ACTIVE.map((s) => `'${s}'`).join(', ');
+    const sql = `SELECT s.id, s.number, c.name AS customer, s.origin, s.destination, s.status, s.eta, d.name AS driver,
+      (SELECT h.remarks FROM shipment_status_history h WHERE h.shipment_id = s.id AND h.to_status = 'Delayed' ORDER BY h.id DESC LIMIT 1) AS reason
+      FROM shipments s LEFT JOIN customers c ON c.id = s.customer_id LEFT JOIN drivers d ON d.id = s.driver_id
+      WHERE s.deleted_at IS NULL AND s.status IN (${list}) AND (s.status = 'Delayed' OR s.eta <= :tomorrow)
+      ORDER BY s.eta ASC, s.id DESC`;
+    const rows = []; const ids = []; const today = day(0);
+    for (const r of await Domain.rows({ sql, replacements: { tomorrow: day(1) } })) {
+      const eta = r.eta ? new Date(r.eta).toISOString().slice(0, 10) : null;
+      const late = eta ? Math.round((Date.parse(today) - Date.parse(eta)) / 86400000) : 0;
+      const delay = late > 0 ? `${late} d late` : (r.status === 'Delayed' ? 'Flagged delayed' : 'Due within 24h');
+      const reason = r.reason || (late > 0 ? 'Past expected delivery date' : (r.status === 'Delayed' ? 'Flagged by operations' : 'Due within 24 hours'));
+      const risk = late >= 3 ? 'Critical' : (late >= 1 ? 'High' : (r.status === 'Delayed' ? 'Medium' : 'At Risk'));
+      rows.push([r.number, r.customer || '—', `${r.origin || '—'} → ${r.destination || '—'}`, delay, reason, risk, r.driver || '—']); ids.push(r.id);
+    }
+    return { rows, ids };
+  }
+
   // ───────────── write (create when id is null)
 
   static async save(ds, id, f, outer = null) {
+    if (ds === 'delayed') fail('Delayed shipments are derived from the shipments list. Change the shipment itself instead.');
     await Relational.ensureSeeded();
     return k.transaction(async (t) => {
       switch (ds) {
@@ -105,6 +130,7 @@ class Relational {
   }
 
   static async delete(ds, id, outer = null) {
+    if (ds === 'delayed') fail('Delayed shipments are derived from the shipments list and cannot be deleted here.');
     await k.transaction(async (t) => {
       const m = await k.findOrFail(Relational.MODELS[ds], id, tx(t));
       let blocked = null;

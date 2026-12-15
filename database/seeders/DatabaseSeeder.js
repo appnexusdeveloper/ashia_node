@@ -28,11 +28,18 @@ class DatabaseSeeder {
   }
 
   static async run() {
-    await User.updateOrCreate(
-      { email: 'admin@ashialogistics.com' },
-      { name: 'Gyan Jaiswal', role: 'super_admin', password: 'Admin@12345' }  // 'hashed' cast hashes on save (bcryptjs, 12 rounds)
-    );
-    await User.updateOrCreate({ email: 'viewer@ashialogistics.com' }, { name: 'Read-only Viewer', role: 'viewer', password: 'Viewer@12345' });
+    // Credentials: ADMIN_PASSWORD / VIEWER_PASSWORD rotate them. Without them the well-known demo passwords are used ONLY outside production; in production a random one is generated and printed once.
+    // An existing account keeps its current password unless the env var is set, so re-seeding never undoes a rotation.
+    const prod = process.env.NODE_ENV === 'production' || String(process.env.APP_ENV || '').toLowerCase() === 'production';
+    const seedUser = async (email, name, role, envKey, demo) => {
+      const exists = await User.findOne({ where: { email } });
+      const pw = process.env[envKey] || (prod ? require('node:crypto').randomBytes(12).toString('base64url') + 'aA1!' : demo);
+      if (exists) { await exists.update(process.env[envKey] ? { name, role, password: pw } : { name, role }); return; }
+      await User.create({ email, name, role, password: pw });   // 'hashed' cast hashes on save (bcryptjs, 12 rounds)
+      if (prod && !process.env[envKey]) console.log(`[seed] ${email} created with a generated password: ${pw} (change it now)`);
+    };
+    await seedUser('admin@ashialogistics.com', 'Gyan Jaiswal', 'super_admin', 'ADMIN_PASSWORD', 'Admin@12345');
+    await seedUser('viewer@ashialogistics.com', 'Read-only Viewer', 'viewer', 'VIEWER_PASSWORD', 'Viewer@12345');
     if (process.env.SKIP_TARIFF_SEED !== '1') await DatabaseSeeder.seedTariffs();
     // Store::seedAll() (support/Store.js) fills dataset_records / dataset_meta from the Mock generators.
     let Store;

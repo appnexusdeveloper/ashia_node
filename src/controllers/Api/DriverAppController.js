@@ -20,6 +20,10 @@ const { createOtp, checkOtp, issueTokens, devOtp, normPhone, validPhone, str } =
 const E = (field, msg) => new ApiError(422, 'The given data was invalid.', { [field]: [msg] });
 const J = (v) => { if (v == null) return {}; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch (e) { return {}; } };
 const out = (r) => r && ({ id: r.id, kind: r.kind, status: r.status, ref: r.ref, dispatch_id: r.dispatch_id, ...J(r.data), created_at: r.created_at, updated_at: r.updated_at });
+// support tickets live in the central tickets table (party_type = driver); the app keeps its original shapes
+const DS = require('../../services/support/tickets'); const SK = require('../../services/support/appKit');
+const URG = { low: 'Low', normal: 'Medium', high: 'High', urgent: 'Urgent' }; const URG_BACK = { Low: 'low', Medium: 'normal', High: 'high', Urgent: 'urgent' };
+const tView = (t) => ({ id: t.id, kind: 'ticket', status: t.status === 'Closed' ? 'closed' : t.status === 'Resolved' ? 'resolved' : 'open', status_label: t.status, ref: t.number, number: t.number, category: t.subcategory || t.category, category_name: t.category, subject: t.subject, description: t.description, urgency: URG_BACK[t.priority] || 'normal', priority: t.priority, dispatch_id: t.dispatch_id || null, assignment_id: t.dispatch_id || null, vehicle_id: t.vehicle_id || null, incident_at: t.incident_at || null, incident_location: t.incident_location || null, is_emergency: !!t.is_emergency, resolution: ['Resolved', 'Closed'].includes(t.status) ? t.resolution_notes : null, created_at: t.created_at, updated_at: t.updated_at });
 const page = (req) => { const p = Math.max(1, parseInt(req.query.page, 10) || 1); const n = Math.min(100, Math.max(1, parseInt(req.query.per_page, 10) || 20)); return { p, n, offset: (p - 1) * n }; };
 const paged = (req, rows, total) => { const { p, n } = page(req); return { items: rows, meta: { page: p, per_page: n, total, last_page: Math.max(1, Math.ceil(total / n)) } }; };
 
@@ -39,6 +43,54 @@ async function add(req, kind, data, { a, status, ref } = {}) {
 }
 const list = (req, kind, extra, opt = {}) => R.findAll({ where: mine(req, kind, extra), order: [['id', opt.asc ? 'ASC' : 'DESC']], limit: opt.limit });
 const latest = async (req, kind, extra) => (await R.findOne({ where: mine(req, kind, extra), order: [['id', 'DESC']] }));
+/** Pickup / delivery places of a trip with coordinates when the booking address has them (null otherwise). */
+async function places(a, s) {
+  let pu = null; let de = null;
+  try {
+    if (s && s.booking_id) {
+      const rows = await sequelize.query('SELECT id, type, name, company, address, city, country, latitude, longitude FROM booking_addresses WHERE booking_id = :b', { replacements: { b: s.booking_id }, type: 'SELECT' });
+      const key = process.env.GOOGLE_MAPS_API_KEY;   // a booking address saved without coordinates is geocoded once, server-side, and stored
+      if (key) for (const r of rows) {
+        if (r.latitude != null && r.longitude != null) continue; const text = [r.address, r.city, r.state, r.country].filter(Boolean).join(', '); if (!text) continue;
+        try {
+          const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 4000);
+          const j = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(text)}&key=${encodeURIComponent(key)}`, { signal: ctl.signal }).then((x) => x.json()).finally(() => clearTimeout(to));
+          const loc = j && j.status === 'OK' && j.results && j.results[0] && j.results[0].geometry && j.results[0].geometry.location;
+          if (loc) { await sequelize.query('UPDATE booking_addresses SET latitude = :la, longitude = :lo WHERE id = :i', { replacements: { la: loc.lat, lo: loc.lng, i: r.id } }); r.latitude = loc.lat; r.longitude = loc.lng; }
+        } catch (e) { /* leave null */ }
+      }
+      const mk = (r, fb) => ({ name: (r && (r.company || r.name)) || fb || null, address: (r && [r.address, r.city, r.country].filter(Boolean).join(', ')) || fb || null, lat: r && r.latitude != null ? Number(r.latitude) : null, lng: r && r.longitude != null ? Number(r.longitude) : null });
+      const p = rows.find((r) => /pick/i.test(r.type)); const d = rows.find((r) => /deliv/i.test(r.type));
+      pu = mk(p, s.origin); de = mk(d, s.destination);
+    }
+  } catch (e) { /* fall through to the plain text addresses */ }
+  return { pickup: pu || { name: s ? s.origin : null, address: s ? s.origin : null, lat: null, lng: null }, delivery: de || { name: s ? s.destination : null, address: s ? s.destination : null, lat: null, lng: null } };
+}
+/** Encoded road polyline for the trip, built server-side with the Google Directions API (key stays on the server) and cached per dispatch.
+ *  Returns null when no key is configured, a stop has no coordinates, or Google fails; the cache is keyed on the coordinates so a changed address rebuilds it. */
+async function routePolyline(a, stops) {
+  const key = process.env.GOOGLE_MAPS_API_KEY; if (!key) return null;
+  const pts = stops.filter((x) => x.lat != null && x.lng != null && Number.isFinite(x.lat) && Number.isFinite(x.lng)); if (pts.length < 2 || pts.length !== stops.length) return null;
+  const sig = pts.map((x) => `${x.lat.toFixed(5)},${x.lng.toFixed(5)}`).join('|');
+  try {
+    const c = await R.findOne({ where: { dispatch_id: a.id, kind: 'route_cache' } }); const cd = c ? J(c.data) : null; if (cd && cd.sig === sig && cd.polyline) return cd.polyline;
+    const o = pts[0]; const d = pts[pts.length - 1]; const ll = (x) => ({ location: { latLng: { latitude: x.lat, longitude: x.lng } } });
+    const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 6000);   // Routes API (the legacy Directions API is not enabled on the project)
+    const j = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'routes.polyline.encodedPolyline' }, body: JSON.stringify({ origin: ll(o), destination: ll(d), intermediates: pts.slice(1, -1).map(ll), travelMode: 'DRIVE' }) }).then((r) => r.json()).finally(() => clearTimeout(to));
+    const poly = j && j.routes && j.routes[0] && j.routes[0].polyline && j.routes[0].polyline.encodedPolyline; if (!poly) return null;
+    const data = JSON.stringify({ sig, polyline: poly, built_at: new Date().toISOString() });
+    if (c) await sequelize.query('UPDATE driver_records SET data = :x, updated_at = :t WHERE id = :i', { replacements: { x: data, t: new Date(), i: c.id } });
+    else await sequelize.query("INSERT INTO driver_records (driver_id, dispatch_id, kind, status, data, created_at, updated_at) VALUES (:d,:a,'route_cache','cached',:x,:t,:t)", { replacements: { d: a.driver_id, a: a.id, x: data, t: new Date() } });
+    return poly;
+  } catch (e) { return null; }
+}
+/** Keeps the stored status and online flag in step with the current eligibility (a rule change can make a working driver ineligible). */
+async function reconcile(req, el) {
+  if (el.eligible) return;
+  const d = req.driver; if (!d) return;
+  if (['Available', 'Off Duty', 'Active', 'Unavailable'].includes(d.status)) await d.update({ status: 'Under Review' });
+  const av = await kv(req, 'availability'); if (av && av.online) await kv(req, 'availability', { online: false, changed_at: new Date().toISOString() });
+}
 async function kv(req, kind, patch) {                 // per-driver single record, merged on write
   let r = await latest(req, kind);
   if (patch === undefined) return r ? J(r.data) : {};
@@ -89,6 +141,9 @@ function files(req, { optional, allowed = ['pdf', 'png', 'jpg', 'webp'], field =
 }
 const sign = (s) => crypto.createHmac('sha256', String(config.session.secret || config.session.key || config.app.key || 'dev')).update(s).digest('base64url');
 function link(req, rel, ttl = 900) { const exp = Math.floor(Date.now() / 1000) + ttl; const body = Buffer.from(`${rel}|${exp}`).toString('base64url'); return { url: `${req.protocol}://${req.get('host')}/api/v1/driver/files/${body}.${sign(body)}`, expires_at: new Date(exp * 1000).toISOString() }; }
+/** Same eligibility the admin applies (licence, documents, employment, suspension). Cached per request. */
+async function eligibility(req) { if (!req._elig) { const a = (await require('../../services/driver/core').assess([req.driver.id]))[req.driver.id]; req._elig = { eligible: !!(a && a.eligible), reasons: (a && a.reasons) || [] }; } return req._elig; }
+async function selfiePath(driverId) { const r = await R.findOne({ where: { driver_id: driverId, kind: 'verification_selfie' }, order: [['id', 'DESC']] }); const f = r && (J(r.data).files || [])[0]; return f ? f.path : null; }
 const withLink = (req, r) => { const o = out(r); const f = (o.files || [])[0]; if (f) o.download = link(req, f.path); return o; };
 
 // ── generic builders (used by the route table) ───────────────────────────────────────────
@@ -97,7 +152,7 @@ function create(o) {
   return async (req, res) => {
     await driverOf(req); const a = o.scope === 'a' ? await asg(req) : null; const b = req.body || {};
     need(b, o.need || []); (o.num || []).forEach((f) => num(b, f)); if (o.geo) geo(b);
-    if (o.check) o.check(b);
+    if (o.check) await o.check(b, req, a);
     if (o.once && await R.findOne({ where: { dispatch_id: a.id, kind: o.kind } }) && !o.repeat) throw new ApiError(409, 'This has already been submitted for the trip.');
     const fl = o.files ? files(req, { optional: o.files === 'optional' }) : [];
     const key = req.get('Idempotency-Key');
@@ -119,7 +174,7 @@ const single = (kind, scope, dflt = {}) => async (req, res) => {
   const r = await R.findOne({ where: { driver_id: req.driver.id, kind, ...(a ? { dispatch_id: a.id } : {}) }, order: [['id', 'DESC']] });
   return ok(res, r ? withLink(req, r) : { ...dflt, submitted: false });
 };
-const master = (key) => async (req, res) => { let v = M[key]; if (req.query.q && Array.isArray(v)) { const s = String(req.query.q).toLowerCase(); v = v.filter((x) => JSON.stringify(x).toLowerCase().includes(s)); } return ok(res, v); };
+const master = (key) => async (req, res) => { let v = key === 'licenceCategories' ? M.licenceCategoriesFor(req.query.country) : M[key]; if (key === 'licenceCategories' && req.query.country) return ok(res, { categories: v }); if (req.query.q && Array.isArray(v)) { const s = String(req.query.q).toLowerCase(); v = v.filter((x) => JSON.stringify(x).toLowerCase().includes(s)); } return ok(res, v); };
 const prefs = (kind, defaults, allowed) => ({
   get: async (req, res) => { await driverOf(req); ok(res, { ...defaults, ...(await kv(req, kind)) }); },
   put: async (req, res) => {
@@ -131,13 +186,28 @@ const prefs = (kind, defaults, allowed) => ({
 });
 
 // ── trip views ────────────────────────────────────────────────────────────────────────────
+/** Vehicle capacity is free text ("10t", "20000"): returns the number, a unit (a bare number is read as kg) and the weight in kg. */
+function capInfo(raw) {
+  const m = String(raw == null ? '' : raw).trim().toLowerCase().match(/^([\d.,]+)\s*(kg|kgs|t|ton|tons|tonne|tonnes)?/); if (!m) return { capacity_value: null, capacity_unit: null, capacity_kg: null };
+  const n = Number(m[1].replace(',', '.')); if (!Number.isFinite(n)) return { capacity_value: null, capacity_unit: null, capacity_kg: null };
+  const t = m[2] && m[2] !== 'kg' && m[2] !== 'kgs'; return { capacity_value: n, capacity_unit: t ? 't' : 'kg', capacity_kg: t ? n * 1000 : n };
+}
+/** The admin-side ids of a trip: the dispatch job and the driver assignment (the app's own `id` is the dispatch record). */
+async function adminIds(a) {
+  try {
+    const j = await sequelize.query('SELECT id, number FROM dispatch_jobs WHERE shipment_id = :s ORDER BY id DESC LIMIT 1', { replacements: { s: a.shipment_id }, type: 'SELECT' }); if (!j[0]) return { assignment_id: null, job_id: null, job_number: null };
+    const x = await sequelize.query("SELECT id FROM dispatch_assignments WHERE job_id = :j AND kind = 'Driver' AND ref_id = :d AND active = :t ORDER BY id DESC LIMIT 1", { replacements: { j: j[0].id, d: a.driver_id, t: true }, type: 'SELECT' });
+    return { assignment_id: x[0] ? x[0].id : null, job_id: j[0].id, job_number: j[0].number };
+  } catch (e) { return { assignment_id: null, job_id: null, job_number: null }; }
+}
 async function tripView(req, a) {
+  const adm = await adminIds(a);
   const [s, v, state] = await Promise.all([a.shipment_id ? Shipment.findByPk(a.shipment_id) : null, a.vehicle_id ? Vehicle.findByPk(a.vehicle_id) : null, stateOf(a)]);
   const ack = await R.findOne({ where: { dispatch_id: a.id, kind: 'state', status: 'accepted' } });
   return {
-    id: a.id, reference: s ? s.number : `TRIP-${a.id}`, status: state, dispatch_status: a.status, dispatched_at: a.dispatched_at, completed_at: a.completed_at, accepted_at: ack ? ack.created_at : null,
+    id: a.id, assignment_id: adm.assignment_id, job_id: adm.job_id, job_number: adm.job_number, reference: s ? s.number : `TRIP-${a.id}`, status: state, dispatch_status: a.status, dispatched_at: a.dispatched_at, completed_at: a.completed_at, accepted_at: ack ? ack.created_at : null,
     service: s && s.service, origin: s && s.origin, destination: s && s.destination, eta: s && s.eta, containers: s && s.containers, cargo_value: s && s.value, shipment_status: s && s.status,
-    vehicle: v ? { id: v.id, plate: v.plate, type: v.type, capacity: v.capacity } : null, receiver: s ? { name: s.receiver_name, phone: s.receiver_phone } : null,
+    vehicle: v ? { id: v.id, plate: v.plate, type: v.type, capacity: v.capacity, ...capInfo(v.capacity) } : null, receiver: s ? { name: s.receiver_name, phone: s.receiver_phone } : null,
   };
 }
 const TAB = { upcoming: ['assigned', 'accepted', 'inspected'], active: ['at_pickup', 'loading', 'loaded', 'in_transit', 'at_delivery'], completed: ['delivered', 'closed'], cancelled: ['cancelled'], rejected: ['rejected'], reassigned: ['reassigned'] };
@@ -170,6 +240,7 @@ const H = {
     if (u && u.account_type !== 'driver') throw new ApiError(409, 'This phone number belongs to another account type.');
     if (!u) u = await models.User.create({ name: d.name, phone, email: `${phone.replace('+', '')}@phone.ashia.local`, password: crypto.randomBytes(12).toString('hex'), role: 'driver', is_active: true, partner_status: 'pending', account_type: 'driver' });
     await d.update({ user_id: u.id });
+    await sequelize.query("UPDATE partner_records SET status = 'active', updated_at = :n WHERE kind = 'driver_invite' AND scope = 'driver' AND ref_id = :i", { replacements: { n: new Date(), i: d.id } }).catch(() => {});   // transporter's invite: Pending -> Active
     const code = await createOtp(phone, 'verify');
     return ok(res, { driver: { code: d.code, name: d.name }, otp_sent: true, ...devOtp(code) }, 'Verification code sent.');
   },
@@ -184,8 +255,16 @@ const H = {
   async activateConfirm(req, res) {
     await driverOf(req); const sec = await kv(req, 'security');
     if (!sec.pin_hash) throw new ApiError(409, 'Set your password and PIN first.');
-    await req.driver.update({ status: req.driver.status === 'On Trip' ? 'On Trip' : 'Available' }); await kv(req, 'activation', { confirmed_at: new Date().toISOString() });
-    return ok(res, { activated: true, driver: { code: req.driver.code, name: req.driver.name } }, 'Account activated.');
+    // Same eligibility rules as admin POST /admin/driver-api/drivers/:id/activate (licence, documents, employment, suspension).
+    await require('../../services/driver/AppSync').syncDriver(req.driver.id);   // admin sees the latest app uploads before eligibility is judged
+    const a = (await require('../../services/driver/core').assess([req.driver.id]))[req.driver.id];
+    await kv(req, 'activation', { confirmed_at: new Date().toISOString() });
+    if (!a || !a.eligible) {
+      if (!['Under Review', 'Suspended', 'Inactive'].includes(req.driver.status) && !['Assigned', 'On Trip'].includes(req.driver.status)) await req.driver.update({ status: 'Under Review' });
+      return ok(res, { activated: false, eligible: false, status: req.driver.status, reasons: (a && a.reasons) || [], driver: { code: req.driver.code, name: req.driver.name } }, 'Account created. Your profile is under review; you can receive trips once your licence, documents and employment are verified.');
+    }
+    await req.driver.update({ status: ['On Trip', 'Assigned'].includes(req.driver.status) ? req.driver.status : 'Available' });
+    return ok(res, { activated: true, eligible: true, status: req.driver.status, driver: { code: req.driver.code, name: req.driver.name } }, 'Account activated.');
   },
   async phoneChange(req, res) {
     const b = req.body || {}; need(b, ['phone', 'new_phone']); const np = normPhone(b.new_phone); const old = normPhone(b.phone);
@@ -253,17 +332,27 @@ const H = {
   // ── profile ──
   async profile(req, res) {
     const d = await driverOf(req); const p = await kv(req, 'profile'); const lic = await kv(req, 'licence');
-    const checks = [p.date_of_birth, p.email || req.apiUser.email, p.emergency_contact && p.emergency_contact.name, p.address && p.address.city, p.photo, lic.number, d.phone, d.name];
-    return ok(res, { id: d.id, code: d.code, name: d.name, phone: d.phone, email: req.apiUser.email, status: d.status, rating: d.rating, profile: p, completion_percent: Math.round(checks.filter(Boolean).length / checks.length * 100) });
+    const realEmail = (e) => (e && !/@phone\.ashia\.local$/i.test(e) ? e : null); const checks = [p.date_of_birth, p.email || realEmail(req.apiUser.email), p.emergency_contact && p.emergency_contact.name, p.address && p.address.city, p.photo, lic.number, d.phone, d.name];
+    const addr = p.address ? { ...p.address, address: p.address.address || p.address.street || null, street: p.address.street || p.address.address || null } : null; const photoRel = p.photo || await selfiePath(d.id); return ok(res, { photo_url: photoRel ? `${req.protocol}://${req.get('host')}/api/v1/driver/profile/photo` : null, id: d.id, code: d.code, name: d.name, phone: d.phone, email: realEmail(req.apiUser.email), status: d.status, rating: d.rating, address: addr, profile: { ...p, address: addr }, completion_percent: Math.round(checks.filter(Boolean).length / checks.length * 100) });
   },
   profilePart(key, fields, reqd) {
     return async (req, res) => {
       const d = await driverOf(req); const b = req.body || {}; need(b, reqd || []); const patch = {};
       if (key === 'personal') { for (const f of fields) if (b[f] !== undefined) patch[f] = b[f]; if (patch.date_of_birth && Number.isNaN(Date.parse(patch.date_of_birth))) throw E('date_of_birth', 'The date of birth is not a valid date.'); if (b.name) await d.update({ name: String(b.name).slice(0, 255) }); }
       else if (key === 'contact') { if (b.phone) throw new ApiError(422, 'The phone number is a sensitive field. Submit a profile change request.', { phone: ['Use a profile change request to change your phone number.'] }); if (b.email) { if (!C.helpers.isEmail(b.email)) throw E('email', 'The email must be a valid email address.'); if (await models.User.findOne({ where: { email: b.email.toLowerCase(), id: { [Op.ne]: req.apiUser.id } } })) throw E('email', 'The email has already been taken.'); await req.apiUser.update({ email: b.email.toLowerCase() }); } patch.alternate_phone = b.alternate_phone; }
+      else if (key === 'address') { const line = b.address !== undefined ? b.address : b.street; patch.address = { address: line == null ? undefined : String(line).slice(0, 255), street: line == null ? undefined : String(line).slice(0, 255), ...['city', 'region', 'country', 'nationality'].reduce((o, f) => (b[f] !== undefined ? { ...o, [f]: b[f] } : o), {}) }; Object.keys(patch.address).forEach((k) => patch.address[k] === undefined && delete patch.address[k]); }
       else patch[key] = fields.reduce((o, f) => (b[f] !== undefined ? { ...o, [f]: b[f] } : o), {});
       const data = await kv(req, 'profile', JSON.parse(JSON.stringify(patch))); return ok(res, data, 'Profile updated.');
     };
+  },
+  async photoGet(req, res) {
+    await driverOf(req); const p = await kv(req, 'profile'); const rel = p.photo || await selfiePath(req.driver.id); const abs = rel && path.join(ROOT(), String(rel));
+    if (!abs || !abs.startsWith(ROOT()) || !fs.existsSync(abs)) throw new ApiError(404, 'No profile photo.'); res.set('Cache-Control', 'private, max-age=300'); return res.sendFile(abs);
+  },
+  // GET /documents: licence + uploaded documents + identity verification documents + selfie, one wallet list.
+  async documentsAll(req, res) {
+    await driverOf(req); const rows = await R.findAll({ where: { driver_id: req.driver.id, kind: { [Op.in]: ['document', 'verification_document', 'verification_selfie'] } }, order: [['id', 'DESC']] });
+    return ok(res, rows.map((r) => { const o = withLink(req, r); if (r.kind === 'verification_selfie') { o.type = 'selfie'; o.title = 'Selfie'; } else if (r.kind === 'verification_document') o.title = o.title || o.type; o.source = r.kind; return o; }));
   },
   async photo(req, res) { await driverOf(req); const [f] = files(req, { allowed: ['png', 'jpg', 'webp'], field: 'photo' }); const data = await kv(req, 'profile', { photo: f.path }); return ok(res, { photo: data.photo, download: link(req, f.path) }, 'Photo updated.'); },
   async changeRequestCreate(req, res) {
@@ -275,6 +364,7 @@ const H = {
   async licenceSave(req, res) {
     await driverOf(req); const b = req.body || {}; need(b, ['number', 'issue_date', 'expiry_date']); for (const f of ['issue_date', 'expiry_date']) if (Number.isNaN(Date.parse(b[f]))) throw E(f, `The ${f.replace('_', ' ')} is not a valid date.`);
     if (Date.parse(b.expiry_date) <= Date.parse(b.issue_date)) throw E('expiry_date', 'The expiry date must be after the issue date.');
+    if (String(b.expiry_date).slice(0, 10) <= new Date().toISOString().slice(0, 10)) throw E('expiry_date', 'The expiry date must be in the future.');
     const data = await kv(req, 'licence', { number: b.number, issue_date: b.issue_date, expiry_date: b.expiry_date, issuing_country: b.issuing_country || null, issuing_authority: b.issuing_authority || null, status: 'pending_review' });
     await req.driver.update({ licence: String(b.number).slice(0, 60) }); return ok(res, data, 'Licence saved.');
   },
@@ -286,13 +376,13 @@ const H = {
   async licenceDocs(req, res) { await driverOf(req); const fl = files(req, { field: 'front' }); const side = (req.body || {}).side || 'front'; if (!['front', 'back'].includes(side)) throw E('side', 'The side must be front or back.'); await kv(req, 'licence', { [`${side}_file`]: fl[0].path }); const r = await add(req, 'document', { type: 'licence', side, files: fl }, { status: 'pending_review' }); return ok(res, withLink(req, r), 'Uploaded.', 201); },
   async docUpload(req, res) {
     await driverOf(req); const b = req.body || {}; need(b, ['type']); if (!M.documentTypes.includes(b.type)) throw E('type', `The type must be one of: ${M.documentTypes.join(', ')}.`);
-    if (b.expiry_date && Number.isNaN(Date.parse(b.expiry_date))) throw E('expiry_date', 'The expiry date is not a valid date.');
+    if (b.expiry_date && Number.isNaN(Date.parse(b.expiry_date))) throw E('expiry_date', 'The expiry date is not a valid date.'); if (b.expiry_date && String(b.expiry_date).slice(0, 10) <= new Date().toISOString().slice(0, 10)) throw E('expiry_date', 'The expiry date must be in the future.');
     const fl = files(req); const r = await add(req, 'document', { type: b.type, title: b.title || b.type, number: b.number || null, expiry_date: b.expiry_date || null, files: fl }, { status: 'pending_review' }); return ok(res, withLink(req, r), 'Uploaded.', 201);
   },
   async docOwn(req) { await driverOf(req); const r = await R.findOne({ where: { id: parseInt(req.params.id, 10) || 0, driver_id: req.driver.id, kind: 'document' } }); if (!r) throw new ApiError(404, 'Document not found.'); return r; },
   async docShow(req, res) { return ok(res, withLink(req, await H.docOwn(req))); },
   async docDelete(req, res) { const r = await H.docOwn(req); if (r.status === 'approved') throw new ApiError(409, 'Approved documents cannot be removed. Submit a renewal instead.'); await r.destroy(); return ok(res, {}, 'Document removed.'); },
-  async docRenew(req, res) { const r = await H.docOwn(req); const b = req.body || {}; need(b, ['expiry_date']); if (Number.isNaN(Date.parse(b.expiry_date))) throw E('expiry_date', 'The expiry date is not a valid date.'); const fl = files(req); const n = await add(req, 'document', { ...J(r.data), expiry_date: b.expiry_date, files: fl, renews: r.id }, { status: 'pending_review' }); return ok(res, withLink(req, n), 'Renewal submitted.', 201); },
+  async docRenew(req, res) { const r = await H.docOwn(req); const b = req.body || {}; need(b, ['expiry_date']); if (Number.isNaN(Date.parse(b.expiry_date))) throw E('expiry_date', 'The expiry date is not a valid date.'); if (String(b.expiry_date).slice(0, 10) <= new Date().toISOString().slice(0, 10)) throw E('expiry_date', 'The expiry date must be in the future.'); const fl = files(req); const n = await add(req, 'document', { ...J(r.data), expiry_date: b.expiry_date, files: fl, renews: r.id }, { status: 'pending_review' }); return ok(res, withLink(req, n), 'Renewal submitted.', 201); },
   async certificates(req, res) { await driverOf(req); const rows = (await list(req, 'document', {})).filter((r) => M.certTypes.includes(J(r.data).type)); return ok(res, rows.map((r) => withLink(req, r))); },
   async certUpload(req, res) { await driverOf(req); const b = req.body || {}; need(b, ['type']); if (!M.certTypes.includes(b.type)) throw E('type', `The type must be one of: ${M.certTypes.join(', ')}.`); return H.docUpload(req, res); },
   async compliance(req, res) {
@@ -312,7 +402,7 @@ const H = {
   async permits(req, res) { await driverOf(req); return ok(res, (await list(req, 'document', {})).filter((r) => J(r.data).type === 'permit').map((r) => withLink(req, r))); },
   // ── vehicle ──
   async vehicleOf(req) { await driverOf(req); const a = await Dispatch.findOne({ where: { driver_id: req.driver.id, status: 'Assigned', vehicle_id: { [Op.ne]: null } }, order: [['id', 'DESC']] }); return a ? { a, v: await Vehicle.findByPk(a.vehicle_id) } : {}; },
-  vehicleView: (v) => ({ id: v.id, plate: v.plate, type: v.type, capacity: v.capacity, location: v.location, status: v.status }),
+  vehicleView: (v) => ({ id: v.id, plate: v.plate, type: v.type, capacity: v.capacity, ...capInfo(v.capacity), location: v.location, status: v.status }),
   async vehicle(req, res) { const { a, v } = await H.vehicleOf(req); return ok(res, v ? { assignment_id: a.id, vehicle: H.vehicleView(v), trailer: null } : { vehicle: null }); },
   async vehicleGuard(req) { const { v } = await H.vehicleOf(req); const id = parseInt(req.params.id, 10); const past = await Dispatch.findOne({ where: { driver_id: req.driver.id, vehicle_id: id } }); if (!past) throw new ApiError(404, 'Vehicle not found.'); return Vehicle.findByPk(id); },
   async vehicleShow(req, res) { const v = await H.vehicleGuard(req); return ok(res, { ...H.vehicleView(v), features: M.vehicleFeatures }); },
@@ -324,16 +414,31 @@ const H = {
   async vehicleMismatch(req, res) { const a = await asg(req); const b = req.body || {}; need(b, ['reason']); const r = await add(req, 'vehicle_mismatch', { reason: b.reason, comment: b.comment || null, vehicle_id: a.vehicle_id }, { a, status: 'open' }); await notify(req, 'Vehicle issue reported', b.reason, 'trips', a); return ok(res, out(r), 'Reported to dispatch.', 201); },
   // ── dashboard / availability ──
   async dashboard(req, res) {
+    const el = await eligibility(req.driver ? req : (await driverOf(req), req));
+    await reconcile(req, el);
     const d = await driverOf(req); const trips = await tripsByStatus(req); const av = { online: false, ...(await kv(req, 'availability')) };
     const unread = await R.count({ where: { driver_id: d.id, kind: 'notification', status: 'unread' } }); const sec = await kv(req, 'activation');
     const active = trips.find((t) => TAB.active.includes(t.status)) || null;
-    return ok(res, { driver: { name: d.name, code: d.code, rating: d.rating, status: d.status }, availability: av, current_trip: active, stats: { upcoming: trips.filter((t) => TAB.upcoming.includes(t.status)).length, active: trips.filter((t) => TAB.active.includes(t.status)).length, completed: trips.filter((t) => TAB.completed.includes(t.status)).length }, unread_notifications: unread, account_state: { activated: !!sec.confirmed_at, status: d.status }, quick_actions: M.quickActions });
+    return ok(res, { driver: { name: d.name, code: d.code, rating: d.rating, status: d.status }, availability: av, current_trip: active, stats: { upcoming: trips.filter((t) => TAB.upcoming.includes(t.status)).length, active: trips.filter((t) => TAB.active.includes(t.status)).length, completed: trips.filter((t) => TAB.completed.includes(t.status)).length }, unread_notifications: unread, account_state: { activated: !!sec.confirmed_at, status: d.status }, quick_actions: el.eligible ? M.quickActions : [], restricted: !el.eligible, restriction_reasons: el.reasons });
   },
   async briefing(req, res) { await driverOf(req); return ok(res, { date: new Date().toISOString().slice(0, 10), items: M.briefing, announcements: (await R.findAll({ where: { kind: 'announcement' }, order: [['id', 'DESC']], limit: 5 })).map(out) }); },
-  async availabilitySet(req, res) { await driverOf(req); const o = (req.body || {}).online; if (typeof o !== 'boolean') throw E('online', 'The online field must be true or false.'); if (o && req.driver.status === 'Suspended') throw new ApiError(403, 'Your account is suspended.'); if (!o && (await tripsByStatus(req)).some((t) => TAB.active.includes(t.status))) throw new ApiError(409, 'You cannot go offline during an active trip.'); await kv(req, 'availability', { online: o, changed_at: new Date().toISOString() }); if (req.driver.status !== 'On Trip') await req.driver.update({ status: o ? 'Available' : 'Off Duty' }); return ok(res, { online: o }, o ? 'You are online.' : 'You are offline.'); },
+    async availabilitySet(req, res) {
+      await driverOf(req); const o = (req.body || {}).online;
+      if (typeof o !== 'boolean') throw E('online', 'The online field must be true or false.');
+      if (o && req.driver.status === 'Suspended') throw new ApiError(403, 'Your account is suspended.');
+      const el = o ? await eligibility(req) : null;
+      if (o && !el.eligible) throw new ApiError(403, 'You cannot go online until your licence, documents and employment are verified.', { reasons: el.reasons }, 'NOT_ELIGIBLE');
+      if (o && req.driver.status === 'Under Review' && !(await kv(req, 'activation')).confirmed_at) throw new ApiError(403, 'Your account is under review. Complete account activation before going online.', {}, 'NOT_ACTIVATED');
+      if (!o && (await tripsByStatus(req)).some((t) => TAB.active.includes(t.status))) throw new ApiError(409, 'You cannot go offline during an active trip.');
+      await kv(req, 'availability', { online: o, changed_at: new Date().toISOString() });
+      // Confirmed drivers may return from Under Review once their current eligibility checks pass.
+      if (o && req.driver.status === 'Under Review') await req.driver.update({ status: 'Available' });
+      else if (['Available', 'Off Duty', 'Active', 'Unavailable'].includes(req.driver.status) && (!o || el.eligible)) await req.driver.update({ status: o ? 'Available' : 'Off Duty' });
+      return ok(res, { online: o }, o ? 'You are online.' : 'You are offline.');
+    },
   async autoAccept(req, res) { await driverOf(req); const v = (req.body || {}).enabled; if (typeof v !== 'boolean') throw E('enabled', 'The enabled field must be true or false.'); return ok(res, await kv(req, 'availability', { auto_accept: v }), 'Updated.'); },
   async schedule(req, res) { const date = req.query.date; const t = (await tripsByStatus(req)).filter((x) => !date || String(x.eta || x.dispatched_at || '').slice(0, 10) === date); return ok(res, t); },
-  async duty(req, res) { await driverOf(req); const t = await tripsByStatus(req); const av = await kv(req, 'availability'); return ok(res, { date: new Date().toISOString().slice(0, 10), online: !!av.online, trips_today: t.filter((x) => TAB.active.includes(x.status) || TAB.upcoming.includes(x.status)).length, completed: t.filter((x) => TAB.completed.includes(x.status)).length, hours_driven: 0, rest_required: false }); },
+  async duty(req, res) { await driverOf(req); await reconcile(req, await eligibility(req)); const t = await tripsByStatus(req); const av = await kv(req, 'availability'); return ok(res, { date: new Date().toISOString().slice(0, 10), online: !!av.online, trips_today: t.filter((x) => TAB.active.includes(x.status) || TAB.upcoming.includes(x.status)).length, completed: t.filter((x) => TAB.completed.includes(x.status)).length, hours_driven: 0, rest_required: false }); },
   // ── notifications ──
   async notifications(req, res) { await driverOf(req); const t = req.query.type; const rows = (await list(req, 'notification', {})).map(out).filter((n) => !t || t === 'all' || n.type === t); return ok(res, pager(req, rows)); },
   async unread(req, res) { await driverOf(req); return ok(res, { count: await R.count({ where: { driver_id: req.driver.id, kind: 'notification', status: 'unread' } }) }); },
@@ -345,12 +450,16 @@ const H = {
   async assignment(req, res) { const a = await asg(req); const v = await tripView(req, a); const s = a.shipment_id && await Shipment.findByPk(a.shipment_id); return ok(res, { ...v, shipment: s ? { number: s.number, status: s.status, service: s.service } : null }); },
   async cargo(req, res) { const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); return ok(res, { shipment: s && s.number, service: s && s.service, containers: s && s.containers, value: s && s.value, photos: (await R.findAll({ where: { dispatch_id: a.id, kind: { [Op.in]: ['loading_photo', 'cargo_photo'] } } })).map((r) => withLink(req, r)) }); },
   async locations(req, res) { const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); return ok(res, { pickup: { address: s && s.origin, contact: null }, delivery: { address: s && s.destination, contact: s ? { name: s.receiver_name, phone: s.receiver_phone } : null } }); },
-  async route(req, res) { const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); const cps = await R.findAll({ where: { dispatch_id: a.id, kind: 'checkpoint_plan' } }); return ok(res, { stops: [{ seq: 1, type: 'pickup', name: s && s.origin }, ...cps.map((c, i) => ({ seq: i + 2, type: 'checkpoint', ...J(c.data) })), { seq: cps.length + 2, type: 'delivery', name: s && s.destination }], eta: s && s.eta }); },
+  async route(req, res) {
+    const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); const cps = await R.findAll({ where: { dispatch_id: a.id, kind: 'checkpoint_plan' }, order: [['id', 'ASC']] }); const pl = await places(a, s);
+    const stops = [{ order: 1, seq: 1, type: 'pickup', ...pl.pickup }, ...cps.map((c, i) => { const d = J(c.data); return { order: i + 2, seq: i + 2, type: 'checkpoint', ...d, name: d.name || null, address: d.address || d.name || null, lat: d.lat != null ? Number(d.lat) : null, lng: d.lng != null ? Number(d.lng) : null }; }), { order: cps.length + 2, seq: cps.length + 2, type: 'delivery', ...pl.delivery }];
+    return ok(res, { stops, polyline: await routePolyline(a, stops), eta: s && s.eta });
+  },
   async instructions(req, res) { const a = await asg(req); const ins = await R.findAll({ where: { dispatch_id: a.id, kind: 'instruction' } }); return ok(res, { instructions: ins.length ? ins.map(out) : M.defaultInstructions, acknowledged: !!(await R.findOne({ where: { dispatch_id: a.id, kind: 'instructions_ack' } })) }); },
   async jobDocs(req, res) { const a = await asg(req); const rows = await R.findAll({ where: { dispatch_id: a.id, kind: { [Op.in]: ['job_document', 'loading_document'] } }, order: [['id', 'DESC']] }); return ok(res, rows.map((r) => withLink(req, r))); },
   async jobDocDownload(req, res) { const a = await asg(req); const r = await R.findOne({ where: { id: parseInt(req.params.docId, 10) || 0, dispatch_id: a.id, kind: { [Op.in]: ['job_document', 'loading_document'] } } }); const f = r && (J(r.data).files || [])[0]; if (!f) throw new ApiError(404, 'Document not found.'); return ok(res, link(req, f.path)); },
-  async accept(req, res) { const a = await asg(req); await step(req, a, ['assigned'], 'accepted'); await req.driver.update({ status: 'On Trip' }); await notify(req, 'Trip accepted', `Trip ${a.id} accepted.`, 'trips', a); return ok(res, { trip_state: 'accepted' }, 'Trip accepted.'); },
-  async reject(req, res) { const a = await asg(req); const b = req.body || {}; need(b, ['reason']); if (!M.rejectionReasons.some((r) => r.code === b.reason)) throw E('reason', 'Choose a valid rejection reason.'); await step(req, a, ['assigned', 'accepted'], 'rejected', b.comment); await add(req, 'rejection', { reason: b.reason, comment: b.comment || null }, { a, status: 'rejected' }); return ok(res, { trip_state: 'rejected' }, 'Trip rejected. Dispatch has been notified.'); },
+  async accept(req, res) { const a = await asg(req); await step(req, a, ['assigned'], 'accepted'); await require('../../services/driver/ops').driverResponded(req.driver.id, a.shipment_id, 'accept').catch(() => {}); await req.driver.update({ status: 'On Trip' }); await notify(req, 'Trip accepted', `Trip ${a.id} accepted.`, 'trips', a); return ok(res, { trip_state: 'accepted' }, 'Trip accepted.'); },
+  async reject(req, res) { const a = await asg(req); const b = req.body || {}; need(b, ['reason']); if (!M.rejectionReasons.some((r) => r.code === b.reason)) throw E('reason', 'Choose a valid rejection reason.'); await step(req, a, ['assigned', 'accepted'], 'rejected', b.comment); await require('../../services/driver/ops').driverResponded(req.driver.id, a.shipment_id, 'reject', b.comment || b.reason).catch(() => {}); await add(req, 'rejection', { reason: b.reason, comment: b.comment || null }, { a, status: 'rejected' }); return ok(res, { trip_state: 'rejected' }, 'Trip rejected. Dispatch has been notified.'); },
   async readiness(req, res) {
     const a = await asg(req); const insp = await R.findOne({ where: { dispatch_id: a.id, kind: 'inspection', status: { [Op.in]: ['submitted', 'approved'] } } });
     const lic = await kv(req, 'licence'); const checks = [{ item: 'trip_accepted', ok: !['assigned'].includes(await stateOf(a)) }, { item: 'licence_valid', ok: !!lic.expiry_date && Date.parse(lic.expiry_date) > Date.now() }, { item: 'vehicle_assigned', ok: !!a.vehicle_id }, { item: 'inspection_submitted', ok: !!insp }];
@@ -365,7 +474,7 @@ const H = {
   async batch(req, res) {
     const a = await asg(req); const b = req.body || {}; const key = b.events ? 'events' : 'locations'; if (!Array.isArray(b[key]) || !b[key].length) throw E(key, `Provide a non-empty ${key} array.`); if (b[key].length > 500) throw E(key, 'A batch is limited to 500 items.');
     const kind = key === 'events' ? 'event' : 'location'; let saved = 0; let skipped = 0;
-    for (const it of b[key]) { try { need(it, key === 'events' ? ['event_type', 'occurred_at'] : ['lat', 'lng']); geo(it); } catch (e) { skipped++; continue; } const ref = it.client_id ? String(it.client_id).slice(0, 80) : null; if (ref && await R.findOne({ where: { driver_id: req.driver.id, kind, ref } })) { skipped++; continue; } await add(req, kind, it, { a, status: 'synced', ref }); saved++; }
+    for (const it of b[key]) { try { need(it, key === 'events' ? ['event_type', 'occurred_at'] : ['lat', 'lng']); geo(it); } catch (e) { skipped++; continue; } const ref = it.client_id ? String(it.client_id).slice(0, 80) : ((it.device_time || it.recorded_at || it.timestamp) ? `${kind}:${it.device_time || it.recorded_at || it.timestamp}:${it.lat}:${it.lng}`.slice(0, 80) : null); if (ref && await R.findOne({ where: { driver_id: req.driver.id, kind, ref } })) { skipped++; continue; } await add(req, kind, it, { a, status: 'synced', ref }); saved++; }
     return ok(res, { saved, skipped }, 'Synced.');
   },
   async stopEnd(req, res) { const a = await asg(req); const r = await R.findOne({ where: { id: parseInt(req.params.stopId, 10) || 0, dispatch_id: a.id, kind: 'stop' } }); if (!r) throw new ApiError(404, 'Stop not found.'); if (r.status === 'ended') throw new ApiError(409, 'The stop has already ended.'); await r.update({ status: 'ended', data: { ...J(r.data), ended_at: new Date().toISOString() } }); return ok(res, out(r), 'Stop ended.'); },
@@ -391,7 +500,7 @@ const H = {
   // ── expenses / incidents ──
   async expenses(req, res) { const a = await asg(req); const rows = (await R.findAll({ where: { dispatch_id: a.id, kind: 'expense' }, order: [['id', 'DESC']] })).map(out); const total = rows.reduce((s, r) => s + Number(r.amount || 0), 0); const byType = {}; rows.forEach((r) => { byType[r.type] = (byType[r.type] || 0) + Number(r.amount || 0); }); return ok(res, { total, currency: 'XAF', by_type: byType, items: rows }); },
   async expenseOwn(req, allowed) { await driverOf(req); const r = await R.findOne({ where: { id: parseInt(req.params.expenseId, 10) || 0, driver_id: req.driver.id, kind: 'expense' } }); if (!r) throw new ApiError(404, 'Expense not found.'); if (allowed && !['draft', 'submitted'].includes(r.status)) throw new ApiError(409, 'Only draft or submitted expenses can be changed.'); return r; },
-  async expenseUpdate(req, res) { const r = await H.expenseOwn(req, true); const b = req.body || {}; num(b, 'amount'); if (b.amount !== undefined && Number(b.amount) <= 0) throw E('amount', 'The amount must be greater than zero.'); if (b.type && !M.expenseTypes.some((t) => t.code === b.type)) throw E('type', 'Unknown expense type.'); await r.update({ data: { ...J(r.data), ...b } }); return ok(res, out(r), 'Expense updated.'); },
+  async expenseUpdate(req, res) { const r = await H.expenseOwn(req, true); const b = req.body || {}; num(b, 'amount'); if (b.amount !== undefined && Number(b.amount) <= 0) throw E('amount', 'The amount must be greater than zero.'); if (b.type && !M.expenseTypes.some((t) => t.code === b.type)) throw E('type', 'Unknown expense type.'); if (b.currency !== undefined) await H.expenseCurrency(b, req, J(r.data).currency); await r.update({ data: { ...J(r.data), ...b } }); return ok(res, out(r), 'Expense updated.'); },
   async expenseDelete(req, res) { const r = await H.expenseOwn(req, true); await r.destroy(); return ok(res, {}, 'Expense deleted.'); },
   async expenseReceipt(req, res) { const r = await H.expenseOwn(req, true); const fl = files(req, { field: 'receipt' }); await r.update({ data: { ...J(r.data), files: [...(J(r.data).files || []), ...fl] } }); return ok(res, withLink(req, r), 'Receipt attached.'); },
   async incidentOwn(req) { await driverOf(req); const r = await R.findOne({ where: { id: parseInt(req.params.incId, 10) || 0, driver_id: req.driver.id, kind: 'incident' } }); if (!r) throw new ApiError(404, 'Incident not found.'); return r; },
@@ -401,7 +510,7 @@ const H = {
   async incidentDraftSync(req, res) { await driverOf(req); const b = req.body || {}; need(b, ['client_id', 'category']); const dup = await R.findOne({ where: { driver_id: req.driver.id, kind: 'incident', ref: String(b.client_id).slice(0, 80) } }); if (dup) return ok(res, out(dup), 'Already synced.'); const a = b.assignment_id ? await Dispatch.findOne({ where: { id: b.assignment_id, driver_id: req.driver.id } }) : null; const r = await add(req, 'incident', b, { a, status: 'reported', ref: String(b.client_id).slice(0, 80) }); return ok(res, out(r), 'Synced.', 201); },
   async sos(req, res) { await driverOf(req); geo(req.body || {}); const trips = await tripsByStatus(req); const act = trips.find((t) => TAB.active.includes(t.status)); const r = await add(req, 'incident', { category: 'emergency', severity: 'critical', sos: true, ...(req.body || {}) }, { a: act ? { id: act.id } : null, status: 'sos' }); await notify(req, 'SOS sent', 'Operations and safety have been alerted.', 'system'); return ok(res, { ...out(r), notified: ['operations', 'safety'], emergency_numbers: M.emergencyContacts }, 'SOS sent.', 201); },
   // ── delivery / POD ──
-  async delivery(req, res) { const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); return ok(res, { destination: s && s.destination, receiver: s ? { name: s.receiver_name, phone: s.receiver_phone } : null, trip_state: await stateOf(a) }); },
+  async delivery(req, res) { const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); const pl = await places(a, s); return ok(res, { destination: s && s.destination, delivery_location: pl.delivery, receiver: s ? { name: s.receiver_name, phone: s.receiver_phone } : null, trip_state: await stateOf(a) }); },
   async otpSend(req, res) { const a = await asg(req); if (await stateOf(a) !== 'at_delivery') throw new ApiError(409, 'Confirm delivery arrival first.', {}, 'INVALID_TRIP_STATE'); const rc = await latest(req, 'receiver', { dispatch_id: a.id }); const phone = (req.body || {}).phone || (rc && J(rc.data).phone); if (!phone || !validPhone(normPhone(phone))) throw E('phone', 'A valid receiver phone is required.'); const code = await createOtp(`${normPhone(phone)}#${a.id}`, 'delivery'); await add(req, 'delivery_otp', { phone: normPhone(phone) }, { a, status: 'sent' }); return ok(res, { sent: true, ...devOtp(code) }, 'Code sent to the receiver.'); },
   async otpVerify(req, res) { const a = await asg(req); need(req.body || {}, ['otp']); const s = await latest(req, 'delivery_otp', { dispatch_id: a.id, status: 'sent' }); if (!s) throw new ApiError(409, 'Send the delivery code first.'); await checkOtp(`${J(s.data).phone}#${a.id}`, 'delivery', req.body.otp); await s.update({ status: 'verified' }); return ok(res, { verified: true }, 'Code verified.'); },
   async pod(req, res) {
@@ -463,12 +572,13 @@ const H = {
   async announcements(req, res) { await driverOf(req); return ok(res, [...(await R.findAll({ where: { kind: 'announcement' }, order: [['id', 'DESC']] })).map(out), ...M.announcements]); },
   async announcement(req, res) { await driverOf(req); const id = req.params.id; const r = /^\d+$/.test(id) ? await R.findOne({ where: { id, kind: 'announcement' } }) : null; const a = r ? out(r) : M.announcements.find((x) => String(x.id) === id); if (!a) throw new ApiError(404, 'Announcement not found.'); return ok(res, a); },
   // ── support ──
-  async tickets(req, res) { await driverOf(req); const st = req.query.status; const rows = (await list(req, 'ticket', {})).map(out).filter((t) => !st || (st === 'closed' ? t.status === 'closed' : t.status !== 'closed')); return ok(res, pager(req, rows)); },
-  async ticketOwn(req) { await driverOf(req); const t = await R.findOne({ where: { id: parseInt(req.params.id, 10) || 0, driver_id: req.driver.id, kind: 'ticket' } }); if (!t) throw new ApiError(404, 'Ticket not found.'); return t; },
-  async ticketShow(req, res) { const t = await H.ticketOwn(req); const rep = (await R.findAll({ where: { driver_id: req.driver.id, kind: 'ticket_reply' }, order: [['id', 'ASC']] })).filter((r) => J(r.data).ticket_id === t.id).map((r) => withLink(req, r)); return ok(res, { ...out(t), replies: rep }); },
-  async ticketCreate(req, res) { await driverOf(req); const b = req.body || {}; need(b, ['category', 'subject', 'description']); if (!M.ticketCategories.some((c) => c.code === b.category)) throw E('category', 'Unknown ticket category.'); if (b.urgency && !['low', 'normal', 'high', 'urgent'].includes(b.urgency)) throw E('urgency', 'The urgency must be low, normal, high or urgent.'); if (b.assignment_id && !(await Dispatch.findOne({ where: { id: b.assignment_id, driver_id: req.driver.id } }))) throw E('assignment_id', 'The selected assignment is invalid.'); const r = await add(req, 'ticket', { ...b, number: `DT-${Date.now().toString().slice(-7)}` }, { a: b.assignment_id ? { id: b.assignment_id } : null, status: 'open' }); return ok(res, out(r), 'Ticket created.', 201); },
-  async ticketReply(req, res) { const t = await H.ticketOwn(req); if (t.status === 'closed') throw new ApiError(409, 'This ticket is closed.'); need(req.body || {}, ['body']); const r = await add(req, 'ticket_reply', { ticket_id: t.id, sender: 'driver', body: req.body.body }, { status: 'sent' }); return ok(res, out(r), 'Reply sent.', 201); },
-  async ticketAttach(req, res) { const t = await H.ticketOwn(req); if (t.status === 'closed') throw new ApiError(409, 'This ticket is closed.'); const r = await add(req, 'ticket_reply', { ticket_id: t.id, sender: 'driver', body: '', files: files(req) }, { status: 'sent' }); return ok(res, withLink(req, r), 'Attached.', 201); },
+  async tickets(req, res) { await driverOf(req); const st = req.query.status; const r = await SK.run(() => DS.appList('driver', req.driver, { per_page: 5000 })); const rows = r.items.map(tView).filter((t) => !st || (st === 'closed' ? t.status === 'closed' : t.status !== 'closed')); return ok(res, pager(req, rows)); },
+  async ticketOwn(req) { await driverOf(req); return SK.run(() => DS.ownRow('driver', req.driver, req.params.id)); },
+  async ticketShow(req, res) { await driverOf(req); const d = await SK.run(() => DS.appGet('driver', req.driver, req.params.id)); return ok(res, { ...tView(d.ticket), replies: d.messages.map((m) => ({ id: m.id, kind: 'ticket_reply', ticket_id: d.ticket.id, sender: m.sender === 'agent' ? 'support' : m.sender, body: m.body, status: 'sent', created_at: m.created_at })), attachments: d.attachments.map(SK.fileView('/api/v1/driver/support/files')), timeline: d.activities.map((x) => ({ action: x.action, status: x.to_status, detail: x.detail, at: x.created_at })) }); },
+  async ticketCreate(req, res) { await driverOf(req); const b = req.body || {}; need(b, ['category', 'subject', 'description']); if (!M.ticketCategories.some((c) => c.code === b.category)) throw E('category', 'Unknown ticket category.'); if (b.urgency && !['low', 'normal', 'high', 'urgent'].includes(b.urgency)) throw E('urgency', 'The urgency must be low, normal, high or urgent.'); if (b.assignment_id && !(await Dispatch.findOne({ where: { id: b.assignment_id, driver_id: req.driver.id } }))) throw E('assignment_id', 'The selected assignment is invalid.'); const d = await SK.run(() => DS.create('driver', { ...b, subcategory: b.category, priority: URG[b.urgency || 'normal'] }, { type: 'driver', id: req.driver.id, name: req.driver.name }, { partyRow: req.driver, app: true, channel: 'App', status: 'Open', files: req.files })); return ok(res, tView(d.ticket), 'Ticket created.', 201); },
+  async ticketReply(req, res) { await driverOf(req); need(req.body || {}, ['body']); const r = await SK.run(() => DS.appReply('driver', req.driver, req.params.id, { body: req.body.body }, req.files)); return ok(res, { id: r.message_id, kind: 'ticket_reply', ticket_id: r.ticket_id, sender: 'driver', body: r.body, status: 'sent' }, 'Reply sent.', 201); },
+  async ticketAttach(req, res) { await driverOf(req); const r = await SK.run(() => DS.appAttach('driver', req.driver, req.params.id, req.files)); return ok(res, { attachments: r }, 'Attached.', 201); },
+  async ticketFile(req, res) { await driverOf(req); return SK.sendFile(res, await SK.ownFile('driver', req.driver, req.params.id)); },
   async helpArticles(req, res) { const q = String(req.query.q || '').toLowerCase(); return ok(res, M.help.filter((h) => !q || `${h.title} ${h.body}`.toLowerCase().includes(q))); },
   // ── settings ──
   settings: prefs('settings', M.defaultSettings, ['language', 'theme', 'map_app', 'date_format', 'distance_unit', 'font_scale', 'high_contrast']),
@@ -491,5 +601,13 @@ const H = {
   },
 };
 function pinHash(p) { return crypto.createHmac('sha256', String(config.session.secret || config.app.key || 'dev')).update(String(p)).digest('hex'); }
-H.create = create; H.lister = lister; H.single = single; H.master = master; H.pager = pager; H.driverOf = driverOf; H.asg = asg; H.stateOf = stateOf; H.M = M; H.files = files; H.kv = kv; H.add = add; H.out = out;
+/** Expense currency: the driver's country currency + USD / EUR / CNY; defaults to the country currency, stored per expense. */
+async function expenseCurrency(b, req, current) {
+  const CR = require('../../support/CurrencyRule');
+  let country = req.driver && req.driver.country; if (!country && req.driver) { const r = await sequelize.query('SELECT country FROM drivers WHERE id=:i', { replacements: { i: req.driver.id }, type: 'SELECT' }).catch(() => []); country = r[0] && r[0].country; }
+  const allowed = CR.expenseCurrencies(country); const sent = b.currency == null || b.currency === '' ? null : String(b.currency).trim().toUpperCase();
+  if (sent && !allowed.includes(sent)) throw E('currency', 'Expenses can be recorded in ' + allowed.join(', ') + '.');
+  b.currency = sent || current || allowed[0]; return b.currency;
+}
+H.expenseCurrency = expenseCurrency; H.places = places; H.create = create; H.lister = lister; H.single = single; H.master = master; H.pager = pager; H.driverOf = driverOf; H.asg = asg; H.stateOf = stateOf; H.M = M; H.files = files; H.kv = kv; H.add = add; H.out = out;
 module.exports = H;

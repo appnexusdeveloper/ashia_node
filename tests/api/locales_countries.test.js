@@ -9,7 +9,14 @@ const app = require('../../src/app');
 const models = require('../../src/models');
 let server; let base;
 const get = async (p) => { const r = await fetch(`${base}${p}`); return { status: r.status, body: await r.json().catch(() => ({})) }; };
-test.before(async () => { await models.sequelize.authenticate(); server = http.createServer(app); await new Promise((r) => server.listen(0, '127.0.0.1', r)); base = `http://127.0.0.1:${server.address().port}`; });
+test.before(async () => {
+  await models.sequelize.authenticate();
+  await require('../../src/services/IntlFreight').ensureReference();
+  await models.sequelize.query('UPDATE countries SET operating_registration = 0');
+  await models.sequelize.query("UPDATE countries SET operating_registration = 1 WHERE iso2 IN ('TD','CM','CF','GA','CG','NE','NG','IN')");
+  await require('../../src/services/OperatingCountries').refresh(true);
+  server = http.createServer(app); await new Promise((r) => server.listen(0, '127.0.0.1', r)); base = `http://127.0.0.1:${server.address().port}`;
+});
 test.after(async () => { server.close(); await models.sequelize.close(); });
 
 test('every language endpoint offers the same list as app config (en, fr; no Arabic)', async () => {
@@ -21,7 +28,7 @@ test('every language endpoint offers the same list as app config (en, fr; no Ara
 });
 test('/master/countries lists Chad and the operating countries first with operating:true', async () => {
   const d = (await get('/api/v1/master/countries')).body.data;
-  assert.deepEqual(d.slice(0, 7).map((c) => c.code), ['TD', 'CM', 'CF', 'GA', 'CG', 'NE', 'NG']); assert.ok(d.slice(0, 7).every((c) => c.operating === true));
-  assert.ok(d.slice(7).every((c) => c.operating === false)); assert.ok(d.length > 50);
+  assert.deepEqual(d.slice(0, 8).map((c) => c.code), ['TD', 'CM', 'CF', 'GA', 'CG', 'NE', 'NG', 'IN']); assert.ok(d.slice(0, 8).every((c) => c.operating === true));
+  assert.ok(d.slice(8).every((c) => c.operating === false)); assert.ok(d.length > 50);
   const c2 = (await get('/api/v1/countries')).body.data; if (Array.isArray(c2)) assert.equal(c2[0].code, 'TD');
 });

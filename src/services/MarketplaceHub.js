@@ -114,10 +114,19 @@ async function ownLoad(a, load) { if (a.kind === 'shipper' && String(load.custom
 async function ownBid(a, bid) { if (a.kind === 'transporter' && String(bid.transporter_id) !== String(a.transporter_id)) fail('You can only manage your own bids.', 403); }
 
 // ───────────────────────────────────────────────────────── notifications
-async function notifyTransporter(id, title, body, t = null) {
+/** In-app notice + best-effort push to the transporter's registered devices. data carries the deep-link keys the Transporter app opens: load_id / opportunity_id (a load) and job_id (an awarded job; same id as /partner/jobs/{id}, which is the load id). */
+async function notifyTransporter(id, title, body, t = null, data = null) {
   if (!id) return;
-  try { await ins('partner_records', { transporter_id: id, kind: 'notification', status: 'unread', scope: null, data: { type: 'jobs', title, body } }, t); } catch (_) { /* best effort */ }
+  const extra = {}; for (const [k, v] of Object.entries(data || {})) if (v !== null && v !== undefined) extra[k] = String(v);
+  try { await ins('partner_records', { transporter_id: id, kind: 'notification', status: 'unread', scope: null, data: { type: 'jobs', title, body, ...extra } }, t); } catch (_) { /* best effort */ }
+  Promise.resolve().then(async () => {
+    const devs = await q("SELECT ref, data FROM partner_records WHERE transporter_id = :t AND kind = 'device' AND status = 'active'", { t: id }); if (!devs.length) return;
+    const Push = require('./Push');
+    await Promise.all(devs.map((d) => Push.send({ token: d.ref, platform: J(d.data, {}).platform }, title, String(body), null, { type: 'jobs', ...extra }).catch(() => false)));
+  }).catch(() => {});
 }
+const lk = (l) => ({ load_id: l.id, opportunity_id: l.id });          // a load in the marketplace
+const jk = (l) => ({ job_id: l.id });   // an awarded job: only job_id (= /partner/jobs/{id}, the load id); shipment_id is a different id and would open the wrong record
 async function notifyShipper(customerId, title, body, data) { try { await require('./Notifier').notify(customerId, 'marketplace', title, body, data || {}); } catch (_) { /* best effort */ } }
 
 // ───────────────────────────────────────────────────────── reference data
@@ -146,9 +155,12 @@ Hub.reference = async () => {
   };
 };
 Hub.geo = (country, state) => {
-  const sil = require('@sil/data'); let states = []; let cities = [];
-  try { const code = (sil.countries.find((c) => c.name === country) || {}).alpha2; if (code) { states = (sil.getStatesByCountry(code) || []).map((s) => s.name || s).sort(); cities = (sil.getCitiesByCountry(code) || []).filter((c) => !state || (c.state || c.admin1) === state || (!c.state && String(c.name || c).toLocaleLowerCase() === state.toLocaleLowerCase())).map((c) => c.name || c).sort(); } } catch (_) { /* optional */ }
-  return { states, cities: [...new Set(cities)].slice(0, 500) };
+  const L = require('./Locations');
+  const sl = L.states(country);
+  if (!sl) return { states: [], cities: [] };
+  const names = sl.map((x) => x.name);
+  const ct = state ? L.cities(country, state) : L.cities(country);
+  return { states: names, cities: (ct || []).map((x) => x.name).slice(0, 2000) };
 };
 Hub.referenceRate = async (origin, destination) => {
   const o = S(origin); const d = S(destination); if (!o || !d) return [];
@@ -297,7 +309,7 @@ async function doPublish(id, user, a, t) {
   await notifyShipper(l.customer_id, 'Load published', `Your load ${l.number} (${l.title || l.cargo}) is now live in the marketplace.`, { load_id: id });
   // new eligible load alert to active, KYC-approved transporters that serve the route
   const trs = await q("SELECT t.id, p.service_areas FROM transporters t LEFT JOIN transporter_profiles p ON p.transporter_id = t.id WHERE t.deleted_at IS NULL AND t.status = 'Active' AND t.kyc_status = 'Approved'", {}, t);
-  for (const tr of trs) { if (routeOk(J(tr.service_areas, []), full.addresses) && (await eligibleReason(tr.id, full, t)) === null) await notifyTransporter(tr.id, 'New eligible load available', `${l.number}: ${l.origin} → ${l.destination}, ${l.weight_t}t. Bid before ${day(l.closes_at)}.`, t); }
+  for (const tr of trs) { if (routeOk(J(tr.service_areas, []), full.addresses) && (await eligibleReason(tr.id, full, t)) === null) await notifyTransporter(tr.id, 'New eligible load available', `${l.number}: ${l.origin} → ${l.destination}, ${l.weight_t}t. Bid before ${day(l.closes_at)}.`, t, lk(l)); }
 }
 function flattenForValidation(f) {
   const L = f.load; const R = f.requirements || {}; const it = (f.items || [])[0] || {}; const ad = f.addresses || {};
@@ -428,7 +440,7 @@ function routeOk(areas, addresses) {
   const hay = ['pickup', 'delivery'].flatMap((k2) => { const x = (addresses || {})[k2] || {}; return [x.city, x.state, x.country]; }).filter(Boolean).map((s) => String(s).toLowerCase());
   return areas.some((ar) => { const s = String(ar).toLowerCase(); return hay.some((h) => h.includes(s) || s.includes(h)); });
 }
-const capNum = (v) => { const m = /([\d.]+)/.exec(String(v || '')); return m ? Number(m[1]) : null; };
+const capNum = (v) => { const str = String(v || ''); const m = /([\d.]+)/.exec(str); if (!m) return null; const n = Number(m[1]); return /\bkg\b/i.test(str) ? n / 1000 : n; };
 /** returns null when eligible, otherwise the reason */
 async function eligibleReason(transporterId, full, t = null, bidData = null) {
   const tr = await one('SELECT t.*, p.service_areas, p.transport_categories, p.vehicle_types FROM transporters t LEFT JOIN transporter_profiles p ON p.transporter_id = t.id WHERE t.id = :i AND t.deleted_at IS NULL', { i: transporterId }, t);
@@ -690,7 +702,7 @@ Hub.rejectBid = async (user, id, reason) => {
     await upd('marketplace_bids', id, { reject_reason: S(reason) }, t); await setStatus('bid', 'marketplace_bids', id, 'Rejected', user, S(reason), t); await logDecision(l.id, id, 'Rejected', S(reason), user, t);
     await run("UPDATE marketplace_negotiations SET status = 'Rejected', updated_at = :n WHERE bid_id = :i AND status IN ('Open','Counteroffer Sent','Counteroffer Received')", { n: now(), i: id }, t);
     await run("UPDATE marketplace_counteroffers SET status = 'Rejected', updated_at = :n WHERE bid_id = :i AND status = 'Pending'", { n: now(), i: id }, t);
-    await notifyTransporter(b.transporter_id, 'Bid rejected', `Your bid ${b.number} on ${l.number} was rejected: ${S(reason)}.`, t); await audit(user, 'bid.reject', 'bid', id, { reason }, t);
+    await notifyTransporter(b.transporter_id, 'Bid rejected', `Your bid ${b.number} on ${l.number} was rejected: ${S(reason)}.`, t, lk(l)); await audit(user, 'bid.reject', 'bid', id, { reason }, t);
     return Hub.bidRow(id, t);
   });
 };
@@ -845,6 +857,11 @@ async function createAward(user, l, bidId, remarks, t, { reassignOf = null } = {
 }
 Hub.approveAward = async (user, id, d = {}) => {
   const a = await Hub.actor(user); needApprover(a); needWrite(a);
+  /* The booking is prepared BEFORE the award is marked Approved: if it cannot be created the request fails and the award stays 'Pending Approval' (nothing is half-approved). */
+  let booking = null; let created = false;
+  const x0 = await one('SELECT * FROM marketplace_awards WHERE id = :i', { i: id });
+  if (x0 && x0.status === 'Pending Approval' && (a.admin || String(x0.awarded_by) !== String(user.id))) { const l0 = await getLoadRow(x0.load_id); booking = await findBooking(l0, x0); if (!booking) { booking = await createBookingViaModule(user, l0, x0); created = true; } }
+  try {
   await tx(async (t) => {
     const x = await one('SELECT * FROM marketplace_awards WHERE id = :i', { i: id }, t); x || fail('Award not found.', 404);
     x.status === 'Pending Approval' || fail(`A ${x.status} award cannot be approved.`, 409);
@@ -864,14 +881,22 @@ Hub.approveAward = async (user, id, d = {}) => {
     for (const o of others) { await setStatus('bid', 'marketplace_bids', o.id, 'Not Selected', user, 'Another bid was awarded', t); await notifyTransporter(o.transporter_id, 'Load awarded to another transporter', `Load ${l.number} was awarded to another bidder. Bid ${o.number} was not selected.`, t); }
     await run("UPDATE marketplace_negotiations SET status = 'Withdrawn', updated_at = :n WHERE load_id = :l AND status IN ('Open','Counteroffer Sent','Counteroffer Received')", { n: now(), l: l.id }, t);
     await setStatus('load', 'marketplace_loads', l.id, 'Awarded', user, `Award ${x.number} approved`, t);
+    await upd('marketplace_loads', l.id, { awarded_bid_id: x.bid_id }, t);
     await dec(id, l.id, 'Award approved', user, S(d.remarks), null, t);
     await audit(user, 'award.approve', 'award', id, null, t);
-    await notifyTransporter(x.transporter_id, 'Load awarded', `You won load ${l.number} at ${x.final_amount} ${x.currency}. Award ${x.number}.`, t);
+    await notifyTransporter(x.transporter_id, 'Load awarded', `You won load ${l.number} at ${x.final_amount} ${x.currency}. Award ${x.number}.`, t, jk(l));
     await notifyShipper(l.customer_id, 'Load awarded', `Load ${l.number} was awarded (${x.final_amount} ${x.currency}), award ${x.number}.`, { load_id: l.id });
     return aw.detail(id, t);
   });
-  await Hub.linkOperational(user, id);
+  } catch (e) { if (created && booking) await run("UPDATE bookings SET status = 'Cancelled', updated_at = :n WHERE id = :i", { n: now(), i: booking.id }).catch(() => {}); throw e; }
+  await Hub.linkOperational(user, id, booking, created);
   return aw.detail(id);
+};
+/** Retry the booking/shipment step for an award that is Approved but has no booking (e.g. approved before the booking step was made atomic). */
+Hub.relink = async (user, id) => {
+  const a = await Hub.actor(user); needApprover(a); needWrite(a); const x = await one('SELECT * FROM marketplace_awards WHERE id = :i', { i: id }); x || fail('Award not found.', 404);
+  (x.status === 'Approved' || (x.status === 'Confirmed' && !x.booking_id)) || fail(`A ${x.status} award has nothing to link.`, 409);
+  await Hub.linkOperational(user, id); return aw.detail(id);
 };
 /** Links the award    return aw.detail(id, t);
   });
@@ -894,22 +919,22 @@ async function findBooking(l, x, t = null) {
 async function createBookingViaModule(user, l, x) {
   const BookingOps = require('./BookingOps'); const cu = await one('SELECT name, phone FROM customers WHERE id = :i', { i: l.customer_id });
   const full = await Hub.loadDetail(l.id, null, null, true); const A = full.addresses; const p = A.pickup || {}; const d = A.delivery || {}; const it = (full.items || [])[0] || {}; const sh = A.shipper || {};
-  const country = (v) => S(v) || 'Cameroon'; const domestic = country(p.country) === 'Cameroon' && country(d.country) === 'Cameroon';
+  const tail = (txt) => { const parts = S(txt).split(',').map((x) => x.trim()).filter(Boolean); return parts.length > 1 ? parts[parts.length - 1] : ''; }; /* "Adoni, India" -> India */ const pc = S(p.country) || tail(l.origin) || 'Cameroon'; const dc = S(d.country) || tail(l.destination) || 'Cameroon'; const country = (v) => S(v) || ''; /* booking type follows the countries: the same country at both ends is domestic, different countries are international */ const domestic = pc.toLowerCase() === dc.toLowerCase();
   const payload = {
     customer_id: l.customer_id, booking_type: domestic ? 'Domestic Freight' : 'International Freight', transport_mode: ['Road', 'Rail', 'Sea', 'Air'].includes(l.transport_mode) ? l.transport_mode : 'Road', priority: PRIORITIES.includes(l.priority) ? l.priority : 'Normal',
     booking_date: day(now()), pickup_date: day(x.pickup_date || l.pickup_date) || day(new Date(Date.now() + 86400000)), expected_delivery_date: day(x.delivery_date || l.delivery_date) || day(new Date(Date.now() + 4 * 86400000)), cargo_category: l.cargo_category || undefined,
     special_instructions: `Marketplace load ${l.number}, award ${x.number}, bid ${x.bid_id}, transporter #${x.transporter_id}. Payment terms: ${x.payment_terms || 'as agreed'}.`,
-    pickup: { name: S(p.contact_name) || S(sh.contact_name) || cu.name, phone: S(p.phone) || S(sh.phone) || S(cu.phone) || 'N/A', country: country(p.country), state: p.state || undefined, city: p.city || (l.origin || '').split(',')[0], address: p.address || '-', postal_code: p.postal_code || undefined, scheduled_date: day(p.on_date) || undefined },
-    delivery: { name: S(d.contact_name) || S(d.contact_person) || 'Consignee', phone: S(d.phone) || S(cu.phone) || 'N/A', country: country(d.country), state: d.state || undefined, city: d.city || (l.destination || '').split(',')[0], address: d.address || '-', postal_code: d.postal_code || undefined },
+    pickup: { name: S(p.contact_name) || S(sh.contact_name) || cu.name, phone: S(p.phone) || S(sh.phone) || S(cu.phone) || 'N/A', country: pc, state: p.state || undefined, city: p.city || (l.origin || '').split(',')[0], address: p.address || '-', postal_code: p.postal_code || undefined, scheduled_date: day(p.on_date) || undefined },
+    delivery: { name: S(d.contact_name) || S(d.contact_person) || 'Consignee', phone: S(d.phone) || S(cu.phone) || 'N/A', country: dc, state: d.state || undefined, city: d.city || (l.destination || '').split(',')[0], address: d.address || '-', postal_code: d.postal_code || undefined },
     cargo: { description: it.description || l.cargo, category: l.cargo_category || undefined, weight: Number(l.weight_t) * 1000, weight_unit: 'kg', packages: it.package_count || 1, declared_value: it.declared_value || undefined },
-    transport: { transporter_id: x.transporter_id }, pricing: { freight: Number(x.final_amount), use_tariff: false },
+    source: 'marketplace', transport: { transporter_id: x.transporter_id }, pricing: { freight: Number(x.final_amount), use_tariff: false },
   };
   const r = await BookingOps.create(payload, { user, ip: null });
   return one('SELECT * FROM bookings WHERE id = :i', { i: r.id });
 }
-Hub.linkOperational = async (user, awardId) => {
+Hub.linkOperational = async (user, awardId, preBooking = null, preCreated = false) => {
   const x = await one('SELECT * FROM marketplace_awards WHERE id = :i', { i: awardId }); const l = await getLoadRow(x.load_id);
-  let booking = await findBooking(l, x); let created = false;
+  let booking = preBooking || await findBooking(l, x); let created = preCreated;
   if (!booking) { booking = await createBookingViaModule(user, l, x); created = true; }
   return tx(async (t) => {
     const b = await Hub.bidRow(x.bid_id, t); const link = await finalizeBooking(user, l, x, b, booking, created, t);
@@ -918,7 +943,7 @@ Hub.linkOperational = async (user, awardId) => {
     await upd('marketplace_loads', l.id, { awarded_bid_id: x.bid_id, booking_id: link.booking.id, shipment_id: link.shipment ? link.shipment.id : null }, t);
     await ins('marketplace_assignment_history', { load_id: l.id, award_id: awardId, event: 'Booking linked', to_transporter_id: x.transporter_id, amount: x.final_amount, reason: null, user_id: user.id, detail: { booking: link.booking.number, created } }, t);
     await audit(user, 'award.link', 'award', awardId, { booking: link.booking.number, created }, t);
-    await notifyTransporter(x.transporter_id, 'Booking created for your award', `Load ${l.number} is linked to booking ${link.booking.number}.`, t);
+    await notifyTransporter(x.transporter_id, 'Booking created for your award', `Load ${l.number} is linked to booking ${link.booking.number}.`, t, jk(l));
     await notifyShipper(l.customer_id, 'Booking linked to awarded load', `Load ${l.number} is linked to booking ${link.booking.number}.`, { load_id: l.id, booking_id: link.booking.id });
   });
 };
@@ -962,7 +987,7 @@ Hub.rejectAward = async (user, id, reason) => {
     await setStatus('load', 'marketplace_loads', l.id, 'Under Evaluation', user, `Award ${x.number} rejected`, t);
     await dec(id, l.id, 'Award rejected', user, S(reason), null, t); await audit(user, 'award.reject', 'award', id, { reason }, t);
     await notifyShipper(l.customer_id, 'Award rejected', `Award ${x.number} for ${l.number} was rejected: ${S(reason)}.`, { load_id: l.id });
-    const b = await Hub.bidRow(x.bid_id, t); await notifyTransporter(b.transporter_id, 'Award rejected', `The award for load ${l.number} was not approved.`, t);
+    const b = await Hub.bidRow(x.bid_id, t); await notifyTransporter(b.transporter_id, 'Award rejected', `The award for load ${l.number} was not approved.`, t, jk(l));
     return aw.detail(id, t);
   });
 };
@@ -982,7 +1007,7 @@ Hub.cancelAward = async (user, id, reason) => {
     if (op.shipment && op.shipment.transporter_id && String(op.shipment.transporter_id) === String(x.transporter_id)) await run('UPDATE shipments SET transporter_id = NULL, updated_at = :n WHERE id = :i', { n: now(), i: op.shipment.id }, t);
     await reopenLoad(l, x, user, S(reason), t);
     await dec(id, l.id, 'Award cancelled', user, S(reason), null, t); await audit(user, 'award.cancel', 'award', id, { reason }, t);
-    await notifyTransporter(x.transporter_id, 'Award cancelled', `The award for load ${l.number} (${x.number}) was cancelled: ${S(reason)}.`, t);
+    await notifyTransporter(x.transporter_id, 'Award cancelled', `The award for load ${l.number} (${x.number}) was cancelled: ${S(reason)}.`, t, jk(l));
     await notifyShipper(l.customer_id, 'Award cancelled', `Award ${x.number} for ${l.number} was cancelled: ${S(reason)}.`, { load_id: l.id });
     return aw.detail(id, t);
   });
@@ -1009,7 +1034,7 @@ Hub.reassign = async (user, id, d) => {
     await dec(id, l.id, 'Award reassigned', user, S(d.reason), null, t);
     const fresh = await getLoadRow(l.id, t); const n = await createAward(user, fresh, d.bid_id, S(d.remarks) || `Reassigned from ${x.number}`, t, { reassignOf: x.transporter_id });
     await upd('marketplace_awards', id, { replaced_by: n.id }, t);
-    await notifyTransporter(x.transporter_id, 'Award reassigned', `Load ${l.number} was reassigned to another transporter: ${S(d.reason)}.`, t); await audit(user, 'award.reassign', 'award', id, { to: n.id }, t);
+    await notifyTransporter(x.transporter_id, 'Award reassigned', `Load ${l.number} was reassigned to another transporter: ${S(d.reason)}.`, t, jk(l)); await audit(user, 'award.reassign', 'award', id, { to: n.id }, t);
     return n;
   });
 };

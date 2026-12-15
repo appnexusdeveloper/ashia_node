@@ -32,7 +32,7 @@ const Maps = {
   async search(text, limit = 5, country = '') {
     const cc = /^[A-Za-z]{2}$/.test(country) ? `&countrycodes=${country.toLowerCase()}` : '';
     const r = await call('geocode', text, `${GEO()}/search?format=json&addressdetails=1&limit=${limit}${cc}&q=${encodeURIComponent(text)}`);
-    return Array.isArray(r) ? r.map((x) => { const a = x.address || {}; return { name: x.display_name, label: x.display_name, city: a.city || a.town || a.village || a.county || null, country_code: a.country_code ? a.country_code.toUpperCase() : null, lat: Number(x.lat), lon: Number(x.lon), lng: Number(x.lon), type: x.type || null }; }) : null;
+    return Array.isArray(r) ? r.map((x) => { const a = x.address || {}; return { name: x.display_name, label: x.display_name, city: a.city || a.town || a.village || a.county || null, country_code: a.country_code ? a.country_code.toUpperCase() : null, state: a.state || a.state_district || a.region || null, postal_code: a.postcode || null, address_line: [a.house_number, a.road || a.pedestrian || a.suburb].filter(Boolean).join(' ') || null, building: a.building || a.amenity || a.shop || null, landmark: a.neighbourhood || a.suburb || null, lat: Number(x.lat), lon: Number(x.lon), lng: Number(x.lon), type: x.type || null }; }) : null;
   },
   /** Reverse geocode: {name, city, country} or null when nothing is found / provider unreachable. */
   async reverse(lat, lon) {
@@ -40,7 +40,7 @@ const Maps = {
     if (!r || r.error) return null;
     const a = r.address || {};
     const cc = a.country_code ? a.country_code.toUpperCase() : null; const city = a.city || a.town || a.village || a.county || null;
-    return { name: r.display_name, label: [city, a.state, a.country].filter(Boolean).join(', ') || r.display_name, city, country: cc, country_code: cc, lat: Number(lat), lng: Number(lon) };
+    return { name: r.display_name, label: [city, a.state, a.country].filter(Boolean).join(', ') || r.display_name, city, country: cc, country_code: cc, state: a.state || a.state_district || a.region || null, postal_code: a.postcode || null, address_line: [a.house_number, a.road || a.pedestrian || a.suburb].filter(Boolean).join(' ') || null, building: a.building || a.amenity || a.shop || null, landmark: a.neighbourhood || a.suburb || null, lat: Number(lat), lng: Number(lon) };
   },
   /** Driving distance in km between two place names, or null when it cannot be determined. */
   async distanceKm(from, to) {

@@ -83,6 +83,7 @@ test('booking cancel / modify / reschedule create admin change requests', async 
   assert.equal(rs.status, 201); assert.equal(rs.body.data.change_type, 'Reschedule'); assert.equal(rs.body.data.reason, 'Truck delay'); assert.equal(rs.body.data.new_date, days(9));
   assert.equal((await api('POST', `/bookings/${bk.id}/cancel`, { token: A, body: { reason: 'Changed plans' } })).status, 409);   // open request exists
   await run("UPDATE booking_changes SET status='Approved' WHERE booking_id=:b", { b: bk.id });
+  await run("UPDATE booking_modifications SET status='Approved' WHERE booking_id=:b", { b: bk.id }); await run("UPDATE bookings SET status='Approved' WHERE id=:b AND status LIKE 'Modification%'", { b: bk.id });   // the admin side was decided too
   const cn = await api('POST', `/bookings/${bk.id}/cancel`, { token: A, body: { reason: 'Changed plans' } });
   assert.equal(cn.status, 201); assert.equal(cn.body.data.change_type, 'Cancellation'); assert.equal(cn.body.data.status, 'Requested');
   await run("UPDATE bookings SET status='Rejected' WHERE id=:b", { b: bk.id });

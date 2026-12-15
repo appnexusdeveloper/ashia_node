@@ -24,7 +24,7 @@ class Part5 {
                 'Admin Users|86|+4|users|blue', '2FA Enabled|91%|+3%|shield-check|green', 'Suspended|3|0|user-x|pink', 'Active Sessions|34|+6|monitor|yellow',
             ], {'n' : 10, 'actions' : ['Export|download', 'Add User|plus|primary']}),
             'create-user' : P.s('Create & Edit Admin Users', [
-                B.form('User Details', [B.f('Full Name *', 'text', 'Samuel Ateba'), B.f('Email *', 'text', 'samuel.ateba@ashialogistics.com'), B.f('Phone', 'text', '+237 677 220 118'), B.f('Role *', 'select', 'Operations Manager', 1, ['Super Admin', 'Finance Manager', 'Operations Manager', 'Dispatcher', 'Support Lead', 'Auditor']), B.f('Department', 'select', 'Operations', 1, ['Operations', 'Finance', 'Sales', 'Support']), B.f('Branch Access', 'select', 'Douala (HQ)', 1, ['All Branches', 'Douala (HQ)', 'Yaoundé']), B.f('Temporary Password', 'password', 'Ashia#2026!x'), B.f('Require 2FA', 'select', 'Yes', 1, ['Yes', 'No'])], 8, {'buttons' : ['Cancel', 'Create User']}),
+                B.form('User Details', [B.f('Full Name *', 'text', 'Samuel Ateba'), B.f('Email *', 'text', 'samuel.ateba@ashialogistics.com'), B.f('Phone', 'text', '+237 677 220 118'), B.f('Role *', 'select', 'Operations Manager', 1, ['Super Admin', 'Finance Manager', 'Operations Manager', 'Dispatcher', 'Support Lead', 'Sales Executive', 'Marketing Executive', 'Auditor']), B.f('Department', 'select', 'Operations', 1, ['Operations', 'Finance', 'Sales', 'Support']), B.f('Branch Access', 'select', 'Douala (HQ)', 1, ['All Branches', 'Douala (HQ)', 'Yaoundé']), B.f('Temporary Password', 'password', 'Ashia#2026!x'), B.f('Require 2FA', 'select', 'Yes', 1, ['Yes', 'No'])], 8, {'buttons' : ['Cancel', 'Create User']}),
                 B.toggles('Account Options', [['Send welcome email', 'Credentials and setup link', true], ['Force password change', 'On first sign-in', true], ['Allow API access', 'Personal access tokens', false]], 4),
             ], 'Add a new administrator or edit an existing one', []),
             'role-management' : P.lst('Role Management', 'roles', [
@@ -71,6 +71,7 @@ class Part5 {
                 B.table('Currencies', 'currencies', 8, {'search' : false}),
                 B.chart('XAF / USD (30 days)', 'line', 4, {'series' : ['XAF per USD'], 'base' : 606, 'var' : 5, 'h' : 200}),
             ], 'Multi-currency settings and daily rates', ['Update Rates|refresh-cw|primary']),
+            'partner-options' : P.s('Partner Options by Country', [], 'Business types and KYC document types per country'),
             'tax-vat' : P.lst('Tax & VAT Configuration', 'taxes', [
                 'Tax Rules|6|0|percent|blue', 'Default VAT|19.25%|—|receipt|yellow', 'Exempt Services|2|0|badge-check|green', 'Jurisdictions|4|0|globe|purple',
             ], {'actions' : ['Add Tax Rule|plus|primary']}),
@@ -81,6 +82,7 @@ class Part5 {
                 B.toggles('Events', [['Shipment status change', 'Email + Push', true], ['Invoice issued', 'Email', true], ['Payment received', 'Email + SMS', true], ['Document expiring', 'Email', true], ['Driver assigned', 'Push', false], ['Daily executive digest', 'Email · 07:00', true]], 6),
                 B.form('Email Settings', [B.f('From Name', 'text', 'ASHIA Logistics'), B.f('From Email', 'text', 'no-reply@ashialogistics.com'), B.f('Reply-to', 'text', 'support@ashialogistics.com'), B.f('Footer', 'textarea', '© 2026 ASHIA Logistics. All rights reserved.', 1)], 6, {'cols' : 1, 'buttons' : ['Send Test', 'Save']}),
             ], 'Control what notifications are sent and how', []),
+            'push-notifications' : P.s('Push Notifications (FCM)', [], 'Connect Firebase Cloud Messaging, see registered app devices and send a test push', []),
             'language-translation' : P.s('Language & Translation Management', [
                 B.table('Languages', 'languages', 12, {'search' : false}),
                 B.form('Edit Translation', [B.f('Key', 'text', 'shipment.status.in_transit'), B.f('English', 'text', 'In Transit'), B.f('Français', 'text', 'En transit'), B.f('العربية (RTL)', 'text', 'قيد النقل')], 7, {'cols' : 2, 'buttons' : ['Import CSV', 'Save']}),

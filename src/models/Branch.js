@@ -22,6 +22,8 @@ module.exports = (sequelize) => {
     code: { type: D.STRING(10) },
     name: { type: D.STRING(80) },
     city: { type: D.STRING(80) },
+    latitude: { type: D.DECIMAL(10, 7), allowNull: true },
+    longitude: { type: D.DECIMAL(10, 7), allowNull: true },
     country: { type: D.STRING(60) },
     is_hq: { type: D.BOOLEAN },
     status: { type: D.STRING(20) },

@@ -12,7 +12,8 @@ const country = (code) => R.COUNTRIES.find((c) => c.code === str(code).toUpperCa
 const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUser));
 
 module.exports = {
-  countries(req, res) {
+  async countries(req, res) {
+    await require('../../services/OperatingCountries').refresh();
     const s = str(req.query.q || req.query.search).toLowerCase();
     ok(res, require('../../support/Locales').orderCountries(R.COUNTRIES)
       .filter((c) => req.query.scope === 'land' ? (c.cities && c.cities.length) : true)   // default: full ISO list (air/sea ship worldwide); ?scope=land limits to land-corridor countries

@@ -6,6 +6,25 @@
 <%- csrf_field() %>
 <div id="ie-msg" style="display:none;margin:8px 0;padding:8px 12px;border-radius:8px"></div>
 <div id="ie-root"><div class="card" style="padding:24px;text-align:center;color:#6b7a90">Loading…</div></div>
+<style>
+  .ie-decl-overlay { box-sizing: border-box; padding: 16px; }
+  .ie-decl-dialog { box-sizing: border-box; width: 100%; max-width: 900px; max-height: 90vh; overflow: auto; padding: 18px; border-radius: 14px; background: #fff; }
+  .ie-decl-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }
+  .ie-decl-fields label { display: flex; min-width: 0; flex-direction: column; gap: 5px; color: #34425a; font-size: 12px; font-weight: 600; }
+  .ie-decl-form > label { display: block; margin-top: 12px; color: #34425a; font-size: 12px; font-weight: 600; }
+  .ie-decl-form input, .ie-decl-form select { box-sizing: border-box; width: 100%; min-width: 0; min-height: 38px; padding: 8px 10px; border: 1px solid #b8c5d6; border-radius: 6px; background: #fff; color: #202b3c; font: inherit; }
+  .ie-decl-form input:focus, .ie-decl-form select:focus { border-color: #1765c0; outline: none; box-shadow: 0 0 0 3px rgba(23, 101, 192, .15); }
+  .ie-decl-items { overflow-x: auto; }
+  .ie-decl-items input { min-height: 36px; padding: 6px 8px; }
+  .ie-decl-error { margin-top: 10px; padding: 9px 11px; border: 1px solid #f1b6b8; border-radius: 6px; background: #fff5f5; color: #b42318; font-size: 13px; white-space: pre-wrap; }
+  .ie-decl-error:empty { display: none; }
+  .ie-shared-modal { box-sizing: border-box; padding: 16px; }
+  .ie-shared-modal input, .ie-shared-modal select, .ie-shared-modal textarea { box-sizing: border-box; display: block; width: 100%; min-width: 0; min-height: 38px; margin-top: 5px; padding: 8px 10px; border: 1px solid #b8c5d6; border-radius: 6px; background: #fff; color: #202b3c; font: inherit; }
+  .ie-shared-modal textarea { min-height: 84px; resize: vertical; }
+  .ie-shared-modal input:focus, .ie-shared-modal select:focus, .ie-shared-modal textarea:focus { border-color: #1765c0; outline: none; box-shadow: 0 0 0 3px rgba(23, 101, 192, .15); }
+  .ie-shared-modal [data-err]:not(:empty) { padding: 8px 10px; border: 1px solid #f1b6b8; border-radius: 6px; background: #fff5f5; }
+  @media (max-width: 600px) { .ie-decl-overlay { padding: 10px; } }
+</style>
 <script>
 (function () {
   const MODE = <%- JSON.stringify(mode) %>, SLUG = <%- JSON.stringify(slug) %>, SID = <%- JSON.stringify(sid) %>, API = '/admin/ie-api';
@@ -32,16 +51,30 @@
   // modal form helper: fields [{n,l,t,opts,req,val}]
   function modal(title, fields, submit, multipart) {
     const m = document.createElement('div'); m.style.cssText = 'display:flex;position:fixed;inset:0;align-items:center;justify-content:center;background:rgba(10,25,50,.5);z-index:60';
+    m.classList.add('ie-shared-modal');
     m.innerHTML = '<div style="background:#fff;border-radius:14px;padding:18px;max-width:520px;width:94%;max-height:90vh;overflow:auto"><h3 style="margin:0 0 6px">' + esc(title) + '</h3><form>' + fields.map((f) =>
-      '<label style="display:block;margin:8px 0 3px;font-weight:600;font-size:12px">' + esc(f.l) + (f.req ? ' *' : '') + '</label>' + (f.t === 'select' ? '<select name="' + f.n + '" style="width:100%">' + f.opts.map((o) => '<option value="' + esc(o) + '"' + (o === f.val ? ' selected' : '') + '>' + esc(o || '— select —') + '</option>').join('') + '</select>'
+      '<label style="display:block;margin:8px 0 3px;font-weight:600;font-size:12px">' + esc(f.l) + (f.req ? ' *' : '') + '</label>' + (f.t === 'select' ? '<select name="' + f.n + '" style="width:100%">' + f.opts.map((o) => { const v = o && typeof o === 'object' ? o.v : o, l = o && typeof o === 'object' ? o.l : o; return '<option value="' + esc(v) + '"' + (String(v) === String(f.val == null ? '' : f.val) ? ' selected' : '') + '>' + esc(l || '— select —') + '</option>'; }).join('') + '</select>'
         : f.t === 'textarea' ? '<textarea name="' + f.n + '" rows="3" style="width:100%">' + esc(f.val) + '</textarea>' : '<input name="' + f.n + '" type="' + (f.t || 'text') + '" style="width:100%" value="' + esc(f.val) + '"' + (f.t === 'number' ? ' step="any"' : '') + (f.req ? ' required' : '') + '>')).join('') +
       '<div data-err style="color:#c62828;font-size:12px;margin-top:8px"></div><div style="margin-top:12px;text-align:right"><button type="button" class="btn" data-x>Cancel</button> <button class="btn btn-primary" data-ok>Save</button></div></form></div>';
+    fields.filter((f) => f.req).forEach((f) => {
+      const control = [...m.querySelectorAll('input,select,textarea')].find((el) => el.name === f.n);
+      if (control) control.required = true;
+    });
     document.body.appendChild(m); m.querySelector('[data-x]').onclick = () => m.remove();
     m.querySelector('form').onsubmit = async (ev) => {
       ev.preventDefault(); const ok = m.querySelector('[data-ok]'); ok.disabled = true;
       try { await submit(multipart ? new FormData(ev.target) : Object.fromEntries([...new FormData(ev.target).entries()].filter(([, v]) => v !== ''))); m.remove(); } catch (e) { m.querySelector('[data-err]').textContent = e.message; ok.disabled = false; }
     };
   }
+  // dropdown choices for order / shipment pickers (readable names instead of raw IDs)
+  const pick = async () => {
+    if (!pick.c) { const [o, sh] = await Promise.all([call('GET', '/orders?per_page=100').catch(() => ({ rows: [] })), call('GET', '/shipments?per_page=100').catch(() => ({ rows: [] }))]);
+      const shp = new Map(); (sh.rows || []).forEach((x) => { if (x.shipment_id) shp.set(x.shipment_id, x.shipment_no + ' · ' + (x.order_ref || '') + (x.customer ? ' · ' + x.customer : '')); });
+      pick.c = { orders: [{ v: '', l: '— select order —' }].concat((o.rows || []).map((x) => ({ v: x.id, l: (x.order_ref || x.ref) + ' · ' + (x.direction || '') + (x.customer ? ' · ' + x.customer : '') }))),
+        shipments: [{ v: '', l: '— select shipment —' }].concat([...shp].map(([v, l]) => ({ v, l }))) }; }
+    return pick.c;
+  };
+  let PK = { orders: [{ v: '', l: '— select order —' }], shipments: [{ v: '', l: '— select shipment —' }] };
   const F = (n, l, t, extra) => Object.assign({ n, l, t: t || 'text' }, extra || {});
   const confirmDo = (text, fn) => { if (confirm(text)) fn().catch((e) => msg(e.message, true)); };
 
@@ -50,7 +83,28 @@
     acts.innerHTML = '<button class="btn btn-primary" id="new">Open clearance for a declaration</button>';
     const d = await call('GET', '/customs-clearance' + qs({ q: Q.q, status: Q.status, page: Q.page }));
     root.innerHTML = filterBar(sel('status', d.statuses, Q.status, 'All statuses')) + table(['Clearance', 'Declaration', 'Order', 'Shipment', 'Customs ref', 'Duty / Tax', 'Payment', 'Status', 'Actions'], d.rows.map((r) => '<tr><td>' + esc(r.ref) + '</td><td>' + esc(r.declaration_no) + '</td><td>' + esc(r.order_ref || '-') + '</td><td>' + esc(r.shipment_no || '-') + '</td><td>' + esc(r.customs_ref || '-') + '</td><td>' + esc(r.duty) + ' / ' + esc(r.tax) + '</td><td>' + esc(r.payment_status) + '</td><td>' + pill(r.status) + '</td><td>' + btn('Open', 'data-open="' + r.id + '"') + '</td></tr>'), 'No clearances yet. Open one for a customs declaration.') + pager(d.meta, 'cl');
-    document.getElementById('new').onclick = async () => { const decl = await fetch('/admin/api/customs-declarations/options', { headers: { Accept: 'application/json' } }).catch(() => null); modal('Open clearance', [F('declaration_id', 'Customs declaration ID', 'number', { req: 1 }), F('authority', 'Customs authority')], async (b) => { await call('POST', '/customs-clearance', b); msg('Clearance opened.'); clearances(); }); };
+    document.getElementById('new').onclick = async () => {
+      const button = document.getElementById('new'); button.disabled = true;
+      try {
+        const [declarationData, clearanceData] = await Promise.all([
+          call('GET', '/customs-declarations?per_page=100'),
+          call('GET', '/customs-clearance?per_page=100'),
+        ]);
+        const alreadyLinked = new Set(clearanceData.rows.map((row) => String(row.declaration_id)));
+        const available = declarationData.rows.filter((row) => !alreadyLinked.has(String(row.id)));
+        if (!available.length) {
+          msg(declarationData.rows.length ? 'Every listed declaration already has a clearance.' : 'Create a customs declaration before opening a clearance.', true);
+          return;
+        }
+        const options = [{ v: '', l: 'Select a declaration' }].concat(available.map((row) => ({
+          v: row.id, l: [row.number, row.kind, row.customs_office, row.status].filter(Boolean).join(' · '),
+        })));
+        modal('Open clearance', [
+          F('declaration_id', 'Customs declaration', 'select', { opts: options, req: 1 }),
+          F('authority', 'Customs authority'),
+        ], async (b) => { await call('POST', '/customs-clearance', b); msg('Clearance opened.'); clearances(); });
+      } catch (e) { msg(e.message, true); } finally { button.disabled = false; }
+    };
     bind(clearanceOpen);
   }
   async function clearanceOpen(id) {
@@ -70,7 +124,7 @@
     acts.innerHTML = '<button class="btn btn-primary" id="new">New transit record</button>';
     const d = await call('GET', '/transit' + qs({ q: Q.q, status: Q.status, page: Q.page }));
     root.innerHTML = filterBar(sel('status', d.statuses, Q.status, 'All statuses')) + table(['Transit', 'Shipment', 'Route', 'Transit countries', 'Entry', 'Exit', 'Permit', 'Status', 'Actions'], d.rows.map((r) => '<tr><td>' + esc(r.ref) + '</td><td>' + esc(r.shipment_no) + '</td><td>' + esc(r.origin_country + ' → ' + r.destination_country) + '</td><td>' + esc([].concat(typeof r.transit_countries === 'string' ? JSON.parse(r.transit_countries || '[]') : r.transit_countries).join(', ')) + '</td><td>' + esc(d10(r.entry_at)) + '</td><td>' + esc(d10(r.exit_at)) + '</td><td>' + esc(r.permit_no || '-') + '</td><td>' + pill(r.status) + '</td><td>' + btn('Open', 'data-open="' + r.id + '"') + '</td></tr>'), 'No transit records yet.') + pager(d.meta, 'tr');
-    document.getElementById('new').onclick = () => modal('New transit record', [F('shipment_id', 'Existing shipment ID', 'number', { req: 1 }), F('origin_country', 'Origin country', 'text', { req: 1 }), F('transit_countries', 'Transit countries (comma separated)', 'text', { req: 1 }), F('destination_country', 'Destination country', 'text', { req: 1 }), F('route', 'Transit route'), F('checkpoint', 'Border checkpoint'), F('start_date', 'Start date', 'date'), F('expected_exit', 'Expected exit', 'date'), F('permit_no', 'Transit permit no.'), F('bond_ref', 'Customs bond reference'), F('declaration_id', 'Declaration ID', 'number'), F('transporter_id', 'Transporter ID', 'number'), F('vehicle_id', 'Vehicle ID', 'number'), F('driver_id', 'Driver ID', 'number'), F('remarks', 'Remarks', 'textarea')], async (b) => { await call('POST', '/transit', b); msg('Transit created.'); transits(); });
+    document.getElementById('new').onclick = async () => modal('New transit record', [F('shipment_id', 'Existing shipment', 'select', { opts: (await pick()).shipments, req: 1 }), F('origin_country', 'Origin country', 'text', { req: 1 }), F('transit_countries', 'Transit countries (comma separated)', 'text', { req: 1 }), F('destination_country', 'Destination country', 'text', { req: 1 }), F('route', 'Transit route'), F('checkpoint', 'Border checkpoint'), F('start_date', 'Start date', 'date'), F('expected_exit', 'Expected exit', 'date'), F('permit_no', 'Transit permit no.'), F('bond_ref', 'Customs bond reference'), F('declaration_id', 'Declaration ID', 'number'), F('transporter_id', 'Transporter ID', 'number'), F('vehicle_id', 'Vehicle ID', 'number'), F('driver_id', 'Driver ID', 'number'), F('remarks', 'Remarks', 'textarea')], async (b) => { await call('POST', '/transit', b); msg('Transit created.'); transits(); });
     bind(transitOpen);
   }
   async function transitOpen(id) {
@@ -148,12 +202,13 @@
   const MODEF = { sea: ['shipping_line', 'vessel', 'voyage', 'port_loading', 'port_discharge', 'container_type', 'container_qty', 'container_nos'], air: ['airline', 'flight_no', 'awb_no', 'airport_departure', 'airport_arrival'], road: ['transporter_id', 'vehicle_id', 'driver_id', 'route'], rail: ['rail_operator', 'rail_terminal', 'route'] };
   const FBL = { shipping_line: 'Shipping line', vessel: 'Vessel', voyage: 'Voyage', port_loading: 'Port of loading', port_discharge: 'Port of discharge', container_type: 'Container type (20GP, 40HC…)', container_qty: 'Container quantity', container_nos: 'Container numbers (comma separated)', airline: 'Airline', flight_no: 'Flight no.', awb_no: 'Air waybill no.', airport_departure: 'Airport of departure', airport_arrival: 'Airport of arrival', transporter_id: 'Transporter ID', vehicle_id: 'Vehicle ID', driver_id: 'Driver ID', route: 'Route', rail_operator: 'Rail operator', rail_terminal: 'Rail terminal' };
   function fbForm(b) {
-    const mode = b.mode || 'sea'; const common = [F('order_id', 'Import/Export order ID', 'number', { val: b.order_id }), F('shipment_id', 'Existing shipment ID', 'number', { val: b.shipment_id }), F('mode', 'Transport mode', 'select', { opts: ['sea', 'air', 'road', 'rail'], val: mode }), F('forwarder', 'Freight forwarder', 'text', { val: b.forwarder }), F('carrier', 'Carrier', 'text', { val: b.carrier })];
+    const mode = b.mode || 'sea'; const common = [F('order_id', 'Import/Export order', 'select', { opts: PK.orders, val: b.order_id }), F('shipment_id', 'Existing shipment', 'select', { opts: PK.shipments, val: b.shipment_id }), F('mode', 'Transport mode', 'select', { opts: ['sea', 'air', 'road', 'rail'], val: mode }), F('forwarder', 'Freight forwarder', 'text', { val: b.forwarder }), F('carrier', 'Carrier', 'text', { val: b.carrier })];
     const spec = MODEF[mode].map((k) => F(k, FBL[k], k.endsWith('_id') || k === 'container_qty' ? 'number' : 'text', { val: Array.isArray(b[k]) ? b[k].join(',') : b[k] }));
     const tail = [F('origin_country', 'Origin country', 'text', { val: b.origin_country }), F('destination_country', 'Destination country', 'text', { val: b.destination_country }), F('pickup_location', 'Pickup location', 'text', { val: b.pickup_location }), F('delivery_location', 'Delivery location', 'text', { val: b.delivery_location }), F('cargo_weight', 'Cargo weight (kg)', 'number', { val: b.cargo_weight }), F('cargo_volume', 'Cargo volume (cbm)', 'number', { val: b.cargo_volume }), F('pickup_date', 'Pickup date', 'date', { val: d10(b.pickup_date) === '-' ? '' : d10(b.pickup_date) }), F('expected_arrival', 'Expected arrival', 'date', { val: d10(b.expected_arrival) === '-' ? '' : d10(b.expected_arrival) }), F('freight_charges', 'Freight charges', 'number', { val: b.freight_charges }), F('currency', 'Currency', 'text', { val: b.currency }), F('payment_terms', 'Payment terms', 'text', { val: b.payment_terms }), F('marketplace_load_id', 'Awarded marketplace load ID (optional)', 'number', { val: b.marketplace_load_id }), F('remarks', 'Remarks', 'textarea', { val: b.remarks })];
     return common.concat(spec, tail);
   }
-  function fbModal(title, b, submit) {
+  async function fbModal(title, b, submit) {
+    PK = await pick();
     modal(title, fbForm(b), submit); const m = document.body.lastChild; const s = m.querySelector('[name=mode]'); let cur = Object.assign({}, b);
     s.onchange = () => { const vals = Object.fromEntries([...new FormData(m.querySelector('form')).entries()]); m.remove(); fbModal(title, Object.assign(cur, vals, { mode: s.value }), submit); };
   }
@@ -173,24 +228,86 @@
   }
   // ───────── customs declarations (draft → submitted; items + versions)
   function declItemsEditor(items) {
-    return '<table class="tbl" style="width:100%"><thead><tr><th>HS</th><th>Description</th><th>Origin</th><th>Qty</th><th>Declared value</th><th>Duty</th><th>Tax</th><th></th></tr></thead><tbody id="di">' + items.map((i) => '<tr class="dr">' + ['hs_code', 'description', 'origin_country', 'quantity', 'declared_value', 'duty', 'tax'].map((k) => '<td><input data-k="' + k + '" value="' + esc(i[k]) + '" style="width:' + (k === 'description' ? 160 : 80) + 'px"></td>').join('') + '<td><button type="button" data-rm>✕</button></td></tr>').join('') + '</tbody></table>';
+    return '<table class="tbl" style="width:100%"><thead><tr><th>HS</th><th>Description</th><th>Origin</th><th>Qty</th><th>Declared value</th><th>Duty</th><th>Tax</th><th></th></tr></thead><tbody id="di">' + items.map((i) => '<tr class="dr">' + ['hs_code', 'description', 'origin_country', 'quantity', 'declared_value', 'duty', 'tax'].map((k) => '<td><input data-k="' + k + '"' + (k === 'hs_code' ? ' placeholder="e.g. 8471.30" title="Enter 6-10 digits, optionally separated by dots."' : '') + ' value="' + esc(i[k]) + '" style="width:' + (k === 'description' ? 160 : 80) + 'px"></td>').join('') + '<td><button type="button" data-rm>✕</button></td></tr>').join('') + '</tbody></table>';
   }
   async function declarations() {
     acts.innerHTML = '<button class="btn btn-primary" id="new">New declaration</button> <button class="btn" id="rep">Report</button>';
     const d = await call('GET', '/customs-declarations' + qs({ q: Q.q, status: Q.status, kind: Q.kind, page: Q.page }));
     root.innerHTML = filterBar(sel('kind', ['import', 'export', 'transit'], Q.kind, 'All types')) + table(['Declaration', 'Type', 'Order', 'Office', 'Broker', 'Customs ref', 'Declared', 'Duty+Tax', 'Ver.', 'Status', 'Actions'], d.rows.map((r) => '<tr><td>' + esc(r.number) + '</td><td>' + esc(r.kind) + '</td><td>' + esc(r.order_ref || '-') + '</td><td>' + esc(r.customs_office || '-') + '</td><td>' + esc(r.broker || '-') + '</td><td>' + esc(r.reference_no || '-') + '</td><td>' + esc(r.declared_total == null ? '-' : r.declared_total + ' ' + (r.currency || '')) + '</td><td>' + esc(r.charges == null ? '-' : r.charges) + '</td><td>' + esc(r.version) + '</td><td>' + pill(r.status) + '</td><td>' + btn('Open', 'data-open="' + r.id + '"') + '</td></tr>'), 'No declarations yet.') + pager(d.meta, 'dc');
     document.getElementById('rep').onclick = async () => { const r = await call('GET', '/customs-declarations/report'); alert(r.by_status.map((x) => x.kind + ' / ' + x.status + ': ' + x.n + ' (declared ' + (x.declared || 0) + ', duty+tax ' + (x.charges || 0) + ')').join('\n') || 'No data.'); };
-    document.getElementById('new').onclick = () => declModal('New declaration', {}, async (b) => { const r = await call('POST', '/customs-declarations', b); msg('Draft declaration created.'); declOpen(r.id); });
+    document.getElementById('new').onclick = async () => {
+      try {
+        const options = await declarationOptions();
+        declModal('New declaration', {}, async (b) => { const r = await call('POST', '/customs-declarations', b); msg('Draft declaration created.'); declOpen(r.id); }, options);
+      } catch (e) { msg(e.message, true); }
+    };
     bind(declOpen);
   }
-  function declModal(title, d, submit) {
+  async function declarationOptions() {
+    const [orders, transits] = await Promise.all([call('GET', '/orders?per_page=100'), call('GET', '/transit?per_page=100')]);
+    return { orders: orders.rows, transits: transits.rows };
+  }
+  function declModal(title, d, submit, options) {
     const m = document.createElement('div'); m.style.cssText = 'display:flex;position:fixed;inset:0;align-items:center;justify-content:center;background:rgba(10,25,50,.5);z-index:60';
     const items = (d.items && d.items.length ? d.items : [{}]);
     m.innerHTML = '<div style="background:#fff;border-radius:14px;padding:18px;max-width:900px;width:96%;max-height:90vh;overflow:auto"><h3 style="margin:0 0 8px">' + esc(title) + '</h3><form><div style="display:flex;gap:8px;flex-wrap:wrap">' + (d.id ? '' : '<label>Type<br><select name="kind"><option>import</option><option>export</option><option>transit</option></select></label><label>Order ID<br><input name="order_id" type="number"></label><label>Transit ID (transit only)<br><input name="transit_id" type="number"></label>') +
       '<label>Customs office *<br><input name="customs_office" value="' + esc(d.customs_office) + '"></label><label>Customs broker<br><input name="broker" value="' + esc(d.broker) + '"></label><label>Currency<br><input name="currency" size="4" value="' + esc(d.currency) + '"></label></div><label>Customs valuation details<br><input name="valuation" style="width:100%" value="' + esc(d.valuation) + '"></label><h4>Goods (each with its own HS code)</h4>' + declItemsEditor(items) + '<p><button type="button" data-add>+ Item</button></p><div data-err style="color:#c62828;font-size:12px"></div><div style="text-align:right"><button type="button" class="btn" data-x>Cancel</button> <button class="btn btn-primary">Save</button></div></form></div>';
+    m.classList.add('ie-decl-overlay');
+    const dialog = m.firstElementChild; dialog.classList.add('ie-decl-dialog');
+    const form = dialog.querySelector('form'); form.classList.add('ie-decl-form');
+    const fields = form.firstElementChild; fields.classList.add('ie-decl-fields'); fields.style.display = 'grid';
+    fields.querySelectorAll('label').forEach((label) => { const br = label.querySelector('br'); if (br) br.remove(); });
+    const error = form.querySelector('[data-err]'); error.className = 'ie-decl-error'; error.setAttribute('role', 'alert'); error.setAttribute('aria-live', 'assertive');
+    const save = form.querySelector('button:not([type])'); save.type = 'submit'; save.dataset.save = 'true';
+    if (!d.id && options) {
+      const replaceIdField = (name, labelText, placeholder, rows, text, directionKey) => {
+        const old = form.querySelector('input[name="' + name + '"]'), label = old.closest('label'), select = document.createElement('select');
+        select.name = name;
+        const blank = document.createElement('option'); blank.value = ''; blank.textContent = placeholder; select.appendChild(blank);
+        rows.forEach((row) => {
+          const option = document.createElement('option'); option.value = row.id; option.textContent = text(row);
+          if (directionKey) option.dataset.direction = row[directionKey];
+          select.appendChild(option);
+        });
+        label.firstChild.nodeValue = labelText; label.appendChild(select); old.remove();
+        const br = label.querySelector('br'); if (br) br.remove();
+        return { label, select, blank };
+      };
+      const orderField = replaceIdField('order_id', 'Import/Export order *', 'Select a matching order', options.orders,
+        (o) => [o.ref, o.order_ref, o.direction, o.customer].filter(Boolean).join(' · '), 'direction');
+      const transitField = replaceIdField('transit_id', 'Transit record *', 'Select a transit record', options.transits,
+        (t) => [t.ref, t.status, t.shipment_no].filter(Boolean).join(' · '));
+      const kind = form.querySelector('[name=kind]');
+      const updateLinkedFields = () => {
+        const transit = kind.value === 'transit';
+        orderField.label.style.display = transit ? 'none' : 'flex';
+        transitField.label.style.display = transit ? 'flex' : 'none';
+        orderField.select.disabled = transit; orderField.select.required = !transit; orderField.select.value = '';
+        transitField.select.disabled = !transit; transitField.select.required = transit; transitField.select.value = '';
+        let matches = 0;
+        [...orderField.select.options].slice(1).forEach((option) => {
+          option.hidden = option.dataset.direction !== kind.value;
+          option.disabled = option.hidden;
+          if (!option.hidden) matches++;
+        });
+        orderField.blank.textContent = matches ? 'Select an ' + kind.value + ' order' : 'No ' + kind.value + ' orders available';
+        transitField.blank.textContent = options.transits.length ? 'Select a transit record' : 'No transit records available';
+      };
+      kind.addEventListener('change', updateLinkedFields); updateLinkedFields();
+    }
     document.body.appendChild(m); m.querySelector('[data-x]').onclick = () => m.remove();
     m.addEventListener('click', (e) => { if (e.target.dataset.rm !== undefined) e.target.closest('tr').remove(); if (e.target.dataset.add !== undefined) m.querySelector('#di').insertAdjacentHTML('beforeend', declItemsEditor([{}]).match(/<tbody id="di">([\s\S]*)<\/tbody>/)[1]); });
-    m.querySelector('form').onsubmit = async (ev) => { ev.preventDefault(); const b = Object.fromEntries([...new FormData(ev.target).entries()].filter(([, v]) => v !== '')); b.items = [...m.querySelectorAll('.dr')].map((r) => Object.fromEntries([...r.querySelectorAll('[data-k]')].map((i) => [i.dataset.k, i.value]))); try { await submit(b); m.remove(); } catch (e) { m.querySelector('[data-err]').textContent = e.message; } };
+    form.addEventListener('input', () => { error.textContent = ''; });
+    form.onsubmit = async (ev) => {
+      ev.preventDefault(); error.textContent = '';
+      const hs = [...m.querySelectorAll('.dr [data-k="hs_code"]')];
+      const invalid = hs.find((input) => !/^[\d.\s]+$/.test(input.value.trim()) || input.value.replace(/\D/g, '').length < 6 || input.value.replace(/\D/g, '').length > 10);
+      if (invalid) { error.textContent = 'Each HS code must contain 6-10 digits (for example, 8471.30).'; invalid.focus(); return; }
+      const b = Object.fromEntries([...new FormData(form).entries()].filter(([, v]) => v !== ''));
+      b.items = [...m.querySelectorAll('.dr')].map((r) => Object.fromEntries([...r.querySelectorAll('[data-k]')].map((i) => [i.dataset.k, i.value])));
+      save.disabled = true; save.textContent = 'Saving…';
+      try { await submit(b); m.remove(); } catch (e) { error.textContent = e.message; save.disabled = false; save.textContent = 'Save'; error.scrollIntoView({ block: 'nearest' }); }
+    };
   }
   async function declOpen(id) {
     const d = await call('GET', '/customs-declarations/' + id);

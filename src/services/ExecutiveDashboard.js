@@ -32,6 +32,11 @@ const dialect = () => sequelize().getDialect();
 
 // One reporting currency for every money figure on the dashboard (invoices carry no currency; all are XAF).
 const CUR = (process.env.DASHBOARD_CURRENCY || 'XAF') + ' ';
+// Invoices can be in several currencies (domestic = local currency, international = USD/EUR/CNY). Money is never summed raw:
+// every invoice amount is converted to the reporting currency with the currency-master rate (admin: Master Data -> Currency & Exchange Rate Management).
+const AMT = "(invoices.amount * COALESCE((SELECT c.rate_to_usd FROM currencies c WHERE c.code = invoices.currency), 1) / COALESCE((SELECT c2.rate_to_usd FROM currencies c2 WHERE c2.code = '" + (process.env.DASHBOARD_CURRENCY || 'XAF').replace(/[^A-Za-z]/g, '') + "'), 1))";
+/** "XAF 1,200,000 · INR 50,000": one total per currency, never summed across currencies. */
+const perCur = (m) => { const e = Object.entries(m).filter(([, v]) => Math.abs(v) > 0.005).sort((a, b) => b[1] - a[1]); return e.length ? e.map(([c, v]) => Fmt.money(v, c + ' ')).join(' · ') : Fmt.money(0, CUR); };
 const n = (v) => (v === null || v === undefined || v === '' ? 0 : Number(v));
 const today = () => dayjs.utc().startOf('day');
 const fmtTs = (d) => d.format('YYYY-MM-DD HH:mm:ss.SSS');
@@ -156,7 +161,7 @@ class Q {
 class ExecutiveDashboard {
   static OPERATING = [['TD', 'Chad'], ['CM', 'Cameroon'], ['CF', 'Central African Republic'], ['GA', 'Gabon'], ['CG', 'Congo'], ['NE', 'Niger'], ['NG', 'Nigeria']];
   static PRESETS = { today: 'Today', '7d': 'Last 7 Days', '30d': 'Last 30 Days', '90d': 'Last 90 Days', mtd: 'This Month', lastmonth: 'Last Month', ytd: 'This Year', all: 'All Time', custom: 'Custom Range' };
-  static SERVICES = { 'Road Freight': '#1765C0', International: '#7C5CFC', 'Air Freight': '#F5B800', 'Sea Freight': '#E5484D', Warehousing: '#22A559' };
+  static SERVICES = { 'Road Freight': '#1765C0', International: '#7C5CFC', 'Air Freight': '#F5B800', 'Sea Freight': '#E5484D', Warehousing: '#22A559', 'Special Cargo': '#8B5CF6', 'Last-mile Delivery': '#0EA5A4', 'Bulk Cargo': '#D97706' };
   static ACTIVE_VEHICLE = ['Available', 'On Trip'];
   static ACTIVE_DRIVER = ['Available', 'On Trip'];
   /** Schematic map positions keyed by branch code. */
@@ -268,7 +273,8 @@ class ExecutiveDashboard {
     if (this.branchLocked) {
       this._countries = [this.country];
     } else {
-      this._countries = (await new Q('branches').rows('DISTINCT country', { order: 'country' })).map((x) => x.country);
+      const [branches, transporters] = await Promise.all([new Q('branches').rows('DISTINCT country', { order: 'country' }), new Q('transporters').whereNotNull('country').rows('DISTINCT country', { order: 'country' })]);
+      this._countries = [...new Set([...branches, ...transporters].map((x) => x.country).filter(Boolean))].sort();
     }
     const q = new Q('branches');
     if (this.branchLocked) q.where('id = ?', this.branchId);
@@ -313,10 +319,17 @@ class ExecutiveDashboard {
 
   // ───────────── payload
 
+  /** Invoice totals per invoice currency for the selected period. */
+  async revenueByCurrency() {
+    const r = await this.invoices().pluck('COALESCE(invoices.currency, \'XAF\') AS c, SUM(invoices.amount) AS a', 'c', 'a', { group: "COALESCE(invoices.currency, 'XAF')" });
+    return Object.fromEntries(Object.entries(r).map(([c, v]) => [c, n(v)]));
+  }
+
   async data() {
     const ships = await this.ships().count();
     const books = await this.books().count();
-    const revenue = this.canSeeRevenue ? await this.invoices().sum('invoices.amount') : null;
+    const revenue = this.canSeeRevenue ? await this.invoices().sum(AMT) : null;   // converted total: used only for the trend %, never displayed as money
+    const revenueBy = this.canSeeRevenue ? await this.revenueByCurrency() : null;
     const vehicles = await this.fleet('Vehicle').whereIn('status', ExecutiveDashboard.ACTIVE_VEHICLE).count();
     const drivers = await this.activeDrivers();
     const transporters = await this.activeTransporters();
@@ -326,7 +339,7 @@ class ExecutiveDashboard {
       prev = {
         ships: await this.ships(this.prevFrom, this.prevTo).count(),
         books: await this.books(this.prevFrom, this.prevTo).count(),
-        rev: this.canSeeRevenue ? await this.invoices(this.prevFrom, this.prevTo).sum('invoices.amount') : null,
+        rev: this.canSeeRevenue ? await this.invoices(this.prevFrom, this.prevTo).sum(AMT) : null,
       };
     }
 
@@ -338,7 +351,7 @@ class ExecutiveDashboard {
       kpis: {
         'Total Shipments': [number_format(ships), this.delta(ships, prev ? prev.ships : null)],
         'Total Bookings': [number_format(books), this.delta(books, prev ? prev.books : null)],
-        'Total Revenue': [revenue === null ? 'Restricted' : Fmt.money(revenue, CUR), this.delta(revenue, prev ? prev.rev : null)],
+        'Total Revenue': [revenueBy === null ? 'Restricted' : perCur(revenueBy), this.delta(revenue, prev ? prev.rev : null)],
         'Active Vehicles': [number_format(vehicles), ''],
         'Active Drivers': [number_format(drivers), ''],
         'Active Transporters': [number_format(transporters), ''],
@@ -412,11 +425,13 @@ class ExecutiveDashboard {
 
   async revenueByService() {
     const q = this.invoices().join('LEFT JOIN shipments ON shipments.id = invoices.shipment_id').join('LEFT JOIN bookings ON bookings.id = invoices.booking_id').whereRaw('shipments.deleted_at IS NULL', []);   // invoices raised on a booking (no shipment yet) count too
-    const by = await q.pluck('COALESCE(shipments.service, bookings.service) AS s, SUM(invoices.amount) AS a', 's', 'a', { group: 'COALESCE(shipments.service, bookings.service)' });
+    const raw = await q.pluck(`COALESCE(shipments.service, bookings.service) AS s, SUM(${AMT}) AS a`, 's', 'a', { group: 'COALESCE(shipments.service, bookings.service)' });
+    const canonical = (s) => ({ 'Road Freight FTL': 'Road Freight', 'Air': 'Air Freight', 'Air Cargo': 'Air Freight', 'Sea': 'Sea Freight', 'Ocean Freight': 'Sea Freight', 'International Freight': 'International', 'Specialised & Hazardous': 'Special Cargo', 'Project & Heavy Lift': 'Special Cargo', 'Parcel Express': 'Last-mile Delivery' }[s] || s);
+    const by = {}; for (const [s, amount] of Object.entries(raw)) { const k = canonical(s || 'Unspecified'); by[k] = n(by[k]) + n(amount); }
     const vals = Object.values(by).map(n);
     const total = vals.reduce((s, v) => s + v, 0);
     const max = Math.max(1.0, vals.length ? Math.max(...vals) : 0);
-    const icons = { 'Road Freight': 'truck', International: 'globe', 'Air Freight': 'plane', 'Sea Freight': 'ship', Warehousing: 'warehouse' };
+    const icons = { 'Road Freight': 'truck', International: 'globe', 'Air Freight': 'plane', 'Sea Freight': 'ship', Warehousing: 'warehouse', 'Special Cargo': 'boxes', 'Last-mile Delivery': 'package', 'Bulk Cargo': 'container' };
     const out = [];
     for (const [name, color] of Object.entries(ExecutiveDashboard.SERVICES)) {
       const a = n(by[name]);
@@ -475,7 +490,7 @@ class ExecutiveDashboard {
 
   async revenueTrend() {
     const [unit, keys, labels] = this.buckets();
-    const r = await this.invoices().pluck(`${dayText('invoices.issued_on')} AS d, SUM(invoices.amount) AS a`, 'd', 'a', { group: dayText('invoices.issued_on') });
+    const r = await this.invoices().pluck(`${dayText('invoices.issued_on')} AS d, SUM(${AMT}) AS a`, 'd', 'a', { group: dayText('invoices.issued_on') });
     const data = this.fold(r, unit, keys).map((v) => round(v, 2));
     return { kind: 'bar', labels, series: [{ name: 'Revenue (USD)', data }], empty: data.reduce((x, y) => x + y, 0) <= 0 };
   }
@@ -486,7 +501,7 @@ class ExecutiveDashboard {
     const q = new Q('branches').where('status = ?', 'Active');
     if (this.branchId) q.where('id = ?', this.branchId);
     if (!this.branchId && this.country) q.where('country = ?', this.country);
-    return (await q.rows('id, code, name, city, country')).map((b) => ({ ...b, id: Number(b.id) }));
+    return (await q.rows('id, code, name, city, country, latitude, longitude')).map((b) => ({ ...b, id: Number(b.id) }));
   }
 
   /** One row per branch in scope, sorted by revenue then shipments. */
@@ -500,7 +515,7 @@ class ExecutiveDashboard {
     const book = await new Q('bookings').whereIn('branch_id', ids).whereBetween('created_at', fmtTs(this.from), fmtTs(this.to)).pluck('branch_id, COUNT(*) AS c', 'branch_id', 'c', { group: 'branch_id' });
     const rev = this.canSeeRevenue
       ? await new Q('invoices').join('INNER JOIN shipments ON shipments.id = invoices.shipment_id').whereNull('shipments.deleted_at').whereIn('shipments.branch_id', ids)
-        .whereBetween('invoices.issued_on', fmtDate(this.from), fmtDate(this.to)).pluck('shipments.branch_id AS b, SUM(invoices.amount) AS a', 'b', 'a', { group: 'shipments.branch_id' })
+        .whereBetween('invoices.issued_on', fmtDate(this.from), fmtDate(this.to)).pluck(`shipments.branch_id AS b, SUM(${AMT}) AS a`, 'b', 'a', { group: 'shipments.branch_id' })
       : {};
 
     const rows = branches.map((b) => {
@@ -558,7 +573,7 @@ class ExecutiveDashboard {
       const active = ['In Transit','Dispatched','Arrived at Hub','Out for Delivery','Delivery Attempted'].reduce((a, k) => a + n(st[k]), 0) + delayed;
       const total = Object.values(st).reduce((s, v) => s + v, 0);
       const [x, y] = MAP_XY[b.code];
-      pins.push({ x, y, name: b.name, city: b.city, total, active, delayed, color: delayed > 0 ? '#E5484D' : (active > 0 ? '#1765C0' : (total > 0 ? '#22A559' : '#94A3B8')) });
+      pins.push({ x, y, name: b.name, city: b.city, lat: b.latitude != null ? Number(b.latitude) : null, lng: b.longitude != null ? Number(b.longitude) : null, total, active, delayed, color: delayed > 0 ? '#E5484D' : (active > 0 ? '#1765C0' : (total > 0 ? '#22A559' : '#94A3B8')) });
     }
     const cities = (await new Q('branches').rows('id, city, code')).map((c) => ({ ...c, id: Number(c.id) }));
     const at = (place) => cities.find((c) => place && String(place).toLowerCase().startsWith(String(c.city).toLowerCase()));
@@ -592,15 +607,17 @@ class ExecutiveDashboard {
     const csat = r && n(r.n) > 0 ? number_format(n(r.a), 1) + ' / 5' : '—';   // average of ratings captured at delivery
     let profit = null;
     if (this.canSeeRevenue && !this.geoActive()) {   // payouts are not branch-specific, so profit is only exact for the whole network
-      const a = [fmtTs(this.from), fmtTs(this.to)];
+      const a = [fmtTs(this.from), fmtTs(this.to)]; const a2 = a;
       const haul = await new Q('transporter_payouts').whereIn('status', ['Approved', 'Paid']).whereBetween('created_at', ...a).sum('gross - commission')
         + await new Q('driver_payouts').whereIn('status', ['Approved', 'Paid']).whereBetween('created_at', ...a).sum('allowance + bonus');
-      profit = await this.invoices().sum('invoices.amount') - haul;
+      profit = await this.revenueByCurrency(); profit.XAF = (profit.XAF || 0) - haul;   // payouts are recorded in XAF
+      // approved / paid expenses are costs too, in their own currency (never summed across currencies)
+      try { const ex = await new Q('expenses').whereIn('status', ['Approved', 'Paid']).whereNull('deleted_at').whereBetween('created_at', ...a2).pluck("COALESCE(currency, 'XAF') AS c, SUM(amount) AS a", 'c', 'a', { group: "COALESCE(currency, 'XAF')" }); for (const [c, v] of Object.entries(ex)) profit[c] = (profit[c] || 0) - n(v); } catch (e) { /* expenses table optional */ }
     }
     return [
       ['On-Time Delivery', ot && n(ot.n) > 0 ? number_format(n(ot.ok) / n(ot.n) * 100, 1) + '%' : '—', 'target', '#1765C0', '#e1edfd'],
       ['Vehicle Utilization', activeVehicles > 0 ? number_format(onTrip / activeVehicles * 100, 1) + '%' : '—', 'truck', '#1765C0', '#e1edfd'],
-      ['Gross Profit', profit === null ? '—' : Fmt.money(profit, CUR), 'trending-up', '#22A559', '#dff5e7'],
+      ['Gross Profit', profit === null ? '—' : perCur(profit), 'trending-up', '#22A559', '#dff5e7'],
       ['Customer Satisfaction', csat, 'star', '#F59E0B', '#fff1d9'],
     ];
   }
@@ -624,12 +641,25 @@ class ExecutiveDashboard {
       await safe(() => act('Driver Payouts Pending', 'payout(s) waiting for approval.', new Q('driver_payouts').where('status = ?', 'Pending'), 'created_at', 'blue', 'banknote', ['finance', 'driver-payments']));
       // customer-app items an admin has to act on: price a quote, approve a parcel / warehouse booking, see new payments
       await safe(() => act('Quote Requests Awaiting a Price', 'customer quote request(s) need pricing (Pricing → Quotation Approval).', new Q('quotations').whereIn('status', ['Pending', 'Under Review']).whereNull('deleted_at'), 'created_at', 'amber', 'file-clock', ['pricing', 'quotation-approval']));
-      await safe(() => act('Quotes Accepted by Customers', 'quote(s) accepted by the customer in the last 7 days; the booking is approved and invoiced.', new Q('quotations').where('status = ?', 'Accepted').whereNull('deleted_at').where('updated_at >= ?', new Date(Date.now() - 7 * 864e5)), 'updated_at', 'green', 'circle-check', ['pricing', 'quotation-approval']));
+      await safe(() => act('Quotes Accepted by Customers', 'quote(s) accepted by the customer in the last 7 days; payment and booking approval may still be pending.', new Q('quotations').where('status = ?', 'Accepted').whereNull('deleted_at').where('updated_at >= ?', new Date(Date.now() - 7 * 864e5)), 'updated_at', 'green', 'circle-check', ['pricing', 'quotation-approval']));
+      const qLink = ['pricing', 'quotation-approval'];
+      await safe(() => act('Quotations Awaiting Approval', 'quotation(s) submitted and waiting for approval.', new Q('quotations').whereIn('workflow', ['Pending Approval', 'Under Review']).whereNull('deleted_at'), 'updated_at', 'amber', 'file-clock', qLink));
+      await safe(() => act('Approved Quotations to Send', 'approved quotation(s) not yet sent to the customer.', new Q('quotations').where('workflow = ?', 'Approved').whereNull('deleted_at'), 'updated_at', 'blue', 'send', qLink));
+      await safe(() => act('Quotations Accepted - Convert to Booking', 'customer-accepted quotation(s) waiting to be converted to a booking.', new Q('quotations').where('workflow = ?', 'Customer Accepted').whereNull('deleted_at'), 'updated_at', 'green', 'circle-check', qLink));
+      await safe(() => act('Quotations Declined by Customers', 'quotation(s) declined by the customer in the last 7 days.', new Q('quotations').where('workflow = ?', 'Customer Declined').whereNull('deleted_at').where('updated_at >= ?', new Date(Date.now() - 7 * 864e5)), 'updated_at', 'red', 'x-circle', qLink));
       await safe(() => act('Parcel & Express Bookings to Approve', 'parcel booking(s) submitted and waiting for approval.', new Q('bookings').where('status = ?', 'Pending').where('service = ?', 'Parcel Express').whereNull('deleted_at'), 'created_at', 'blue', 'package', ['bookings', 'all-bookings']));
       await safe(() => act('Warehousing Bookings to Approve', 'warehousing booking(s) submitted and waiting for approval.', new Q('bookings').where('status = ?', 'Pending').where('service = ?', 'Warehousing').whereNull('deleted_at'), 'created_at', 'blue', 'warehouse', ['bookings', 'all-bookings']));
       await safe(() => act('Customer Payments Received', 'payment(s) received in the last 24 hours.', new Q('payments').where('status = ?', 'Success').whereNull('deleted_at').where('created_at >= ?', new Date(Date.now() - 864e5)), 'created_at', 'green', 'banknote', ['payments', 'transactions']));
       await safe(() => act('New Bookings Awaiting Review', 'new booking(s) submitted and waiting for review / approval.', new Q('bookings').whereIn('status', ['Pending', 'Submitted']).whereNull('deleted_at').where("service NOT IN ('Parcel Express', 'Warehousing')"), 'created_at', 'blue', 'package', ['bookings', 'all-bookings']));
       await safe(() => act('Booking Change Requests', 'modification / cancellation request(s) need a decision.', new Q('booking_changes').where('status = ?', 'Requested'), 'created_at', 'amber', 'repeat', ['bookings', 'all-bookings']));
+      // CRM & Marketing action items
+      const d0 = new Date().toISOString().slice(0, 10); const d7 = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10);
+      await safe(() => act('Promotional Offers Awaiting Approval', 'promotional offer(s) submitted and waiting for approval.', new Q('crm_offers').where('approval = ?', 'Pending'), 'updated_at', 'amber', 'ticket', ['crm', 'offers']));
+      await safe(() => act('Promotional Offers Expiring Soon', 'active offer(s) end within 7 days.', new Q('crm_offers').where('status = ?', 'Active').where('ends_on >= ?', d0).where('ends_on <= ?', d7), 'updated_at', 'amber', 'ticket', ['crm', 'offers']));
+      await safe(() => act('Unassigned Leads', 'lead(s) need a sales employee.', new Q('crm_leads').whereIn('status', ['New', 'Unassigned']).whereNull('owner_id').whereNull('deleted_at'), 'created_at', 'blue', 'target', ['crm', 'leads']));
+      await safe(() => act('Lead Follow-ups Due', 'lead follow-up(s) are due.', new Q('crm_activities').where('entity = ?', 'lead').where('kind = ?', 'Follow-up').whereNull('done_at').where('due_at <= ?', new Date()), 'due_at', 'red', 'calendar-clock', ['crm', 'leads']));
+      await safe(() => act('Communication Templates Awaiting Approval', 'template(s) need approval before use.', new Q('crm_templates').where('approval = ?', 'Pending'), 'updated_at', 'amber', 'file-check', ['crm', 'templates']));
+      await safe(() => act('Campaign Messages Failed', 'campaign message(s) failed in the last 24 hours (check provider settings).', new Q('crm_comm_logs').where('status = ?', 'Failed').where('created_at >= ?', new Date(Date.now() - 864e5)), 'created_at', 'red', 'mail-x', ['crm', 'templates']));
     }
     const delayed = () => this.geo(new Q('shipments').where('status = ?', 'Delayed'), 'shipments.branch_id');
     let cnt = await delayed().count();

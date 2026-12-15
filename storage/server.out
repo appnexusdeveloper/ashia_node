@@ -1,0 +1,10 @@
+[db] DATABASE CONNECTED SUCCESSFULLY (postgres @ 127.0.0.1 / logisticss, ssl=off)
+ASHIA Logistics portal listening on http://127.0.0.1:8000 (local)
+[driver-sweep] done {"licences_expired":0,"licences_expiring":0,"documents_expired":0,"documents_expiring":0,"notified":0,"status_rechecked":0}
+[auth] 2FA verify user=1 session=4LK2uMp5 digits=6 pending_code=yes
+[db] DATABASE CONNECTED SUCCESSFULLY (postgres @ 127.0.0.1 / logisticss, ssl=off)
+ASHIA Logistics portal listening on http://127.0.0.1:8000 (local)
+[driver-sweep] done {"licences_expired":0,"licences_expiring":0,"documents_expired":0,"documents_expiring":0,"notified":0,"status_rechecked":0}
+[db] DATABASE CONNECTED SUCCESSFULLY (postgres @ 127.0.0.1 / logisticss, ssl=off)
+ASHIA Logistics portal listening on http://127.0.0.1:8000 (local)
+[driver-sweep] done {"licences_expired":0,"licences_expiring":0,"documents_expired":0,"documents_expiring":0,"notified":0,"status_rechecked":0}

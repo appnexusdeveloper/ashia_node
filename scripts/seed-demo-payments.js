@@ -58,6 +58,21 @@ const day = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10
     const [inv] = await q('SELECT id FROM invoices WHERE number=:n', { n: 'INV-DEMO-PP' });
     await run("INSERT INTO payments (number, invoice_id, customer_id, method, amount, fee, paid_on, status, created_at, updated_at) VALUES ('PAY-DEMO-PP',:i,:c,'Mobile Money',80000,0,:d,'Success',:t,:t)", { i: inv.id, c: cid, d: day(0), t });
   }
+  // This fixture represents an approved booking with a partial balance. Older local seeds
+  // could leave it Confirmed and give updated_at a wall-clock value earlier than created_at,
+  // so the customer timeline showed Confirmed before Submitted. Keep this fixture stable.
+  const [ppState] = await q('SELECT b.created_at, COALESCE(SUM(i.amount),0) amount, COALESCE(SUM(i.paid),0) paid, MAX(p.updated_at) last_payment FROM bookings b LEFT JOIN invoices i ON i.booking_id=b.id AND i.deleted_at IS NULL LEFT JOIN payments p ON p.invoice_id=i.id AND p.status=\'Success\' AND p.deleted_at IS NULL WHERE b.id=:b GROUP BY b.id', { b: pp });
+  if (ppState && Number(ppState.paid) > 0 && Number(ppState.paid) < Number(ppState.amount)) {
+    const updated = ppState.last_payment && new Date(ppState.last_payment) > new Date(ppState.created_at) ? ppState.last_payment : ppState.created_at;
+    await run("UPDATE bookings SET status='Approved', approval_status='Approved', payment_status='Partially Paid', updated_at=:u WHERE id=:b", { u: updated, b: pp });
+  } else if (ppState && Number(ppState.amount) > 0 && Number(ppState.paid) >= Number(ppState.amount)) {
+    const latest = ppState.last_payment && new Date(ppState.last_payment) > new Date(ppState.created_at) ? new Date(ppState.last_payment) : new Date(ppState.created_at);
+    if (latest.getTime() <= new Date(ppState.created_at).getTime()) latest.setTime(new Date(ppState.created_at).getTime() + 1000);
+    await run("UPDATE bookings SET status='Confirmed', payment_status='Paid', updated_at=:u WHERE id=:b", { u: latest, b: pp });
+  }
+
+  // 4b. no demo booking may be updated before it was created (timeline would show Confirmed before Submitted)
+  await run("UPDATE bookings SET updated_at=created_at WHERE number LIKE 'BKG-DEMO-%' AND updated_at < created_at");
 
   // 5. every demo booking shows a vehicle (booking_transport_requirements + load_type)
   for (const [num, cls] of [['BKG-92007-CLS', 'Heavy'], ['BKG-92008-RJB', 'Heavy'], ['BKG-DEMO-Q1', 'Heavy'], ['BKG-DEMO-Q2', 'Heavy'], ['BKG-DEMO-PP', 'Medium']]) {

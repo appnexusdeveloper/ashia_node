@@ -17,7 +17,38 @@
     const st = D['status'];
     const noData = (msg) => '<div style="position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:0 12px;color:var(--muted);font-weight:600;font-size:13px;background:rgba(255,255,255,.75);border-radius:10px">' + e(msg) + '</div>';
 %>
-<div style="display:flex;flex-direction:column;gap:18px">
+<style>
+.exec-dash .exec-metrics{grid-template-columns:repeat(2,minmax(0,1fr))!important}.exec-dash .exec-metrics .sbox{min-width:0;padding:10px!important;gap:8px!important}.exec-dash .exec-metrics .ico-circle{width:30px;height:30px}.exec-dash .alerts-col .card-b{max-height:430px;overflow-y:auto}
+.exec-dash .exec-map{grid-template-columns:minmax(0,1fr)!important;grid-template-rows:auto 1fr;gap:14px!important}
+.exec-dash .exec-map .exec-stats{order:-1;grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:8px!important}.exec-dash .exec-map .sbox small{font-size:11px;gap:4px!important}.exec-dash .exec-map .sbox .ico-circle{display:none}
+.exec-dash .exec-map .map,.exec-dash .exec-map .gmap{min-height:420px!important;height:100%!important;width:100%}
+.exec-dash .exec-map .sbox{padding:10px!important}
+.exec-dash .tbl-wrap,.exec-dash .card .tbl{max-width:100%}
+.exec-dash .tbl-wrap{overflow-x:auto}
+@media (max-width:1700px){
+.exec-dash>.grid12:nth-of-type(2)>.span-4,.exec-dash>.grid12:nth-of-type(2)>.span-3{display:contents!important}
+.exec-dash>.grid12:nth-of-type(2)>.span-5{grid-column:1/-1}
+.exec-dash>.grid12:nth-of-type(2)>.span-4>:nth-child(1){grid-column:span 7;height:auto!important}
+.exec-dash>.grid12:nth-of-type(2)>.span-4>:nth-child(2){grid-column:span 5;height:auto!important}
+.exec-dash>.grid12:nth-of-type(2)>.span-3>:nth-child(1){grid-column:span 5;height:auto!important}
+.exec-dash>.grid12:nth-of-type(2)>.span-3>:nth-child(2){grid-column:span 7;height:auto!important}
+.exec-dash>.grid12:nth-of-type(2){align-items:stretch}
+.exec-dash .exec-map .map,.exec-dash .exec-map .gmap{height:400px!important;min-height:400px!important}
+.exec-dash>.grid12:nth-of-type(3)>.span-5{grid-column:span 7}
+.exec-dash>.grid12:nth-of-type(3)>.span-4{grid-column:span 5}
+.exec-dash>.grid12:nth-of-type(3)>.span-3{grid-column:1/-1}
+.exec-dash .alerts-col .card-b{max-height:none;column-count:2;column-gap:28px}
+.exec-dash .alerts-col .list-item{break-inside:avoid}
+}
+.exec-dash .kpis{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.exec-dash .grid12+.grid12{align-items:start}
+.exec-dash .grid12+.grid12>div>.card{height:auto!important}
+.exec-dash .exec-map{align-items:stretch}
+.exec-dash .card{transition:box-shadow .2s,transform .2s}
+.exec-dash .card:hover{box-shadow:0 10px 26px rgba(18,59,120,.12)}
+.exec-dash .kpi{transition:transform .2s;padding:14px 12px;gap:10px}.exec-dash .kpi>div:last-child{min-width:0}.exec-dash .kpi .vl{font-size:17px!important;overflow-wrap:anywhere}.exec-dash .kpi .tile{width:40px;height:40px}.exec-dash .kpi:hover{transform:translateY(-2px)}
+</style>
+<div class="exec-dash" style="display:flex;flex-direction:column;gap:18px">
     <%- await include('blocks/kpis', {b: kpis}) %>
 
     <div class="grid12">
@@ -25,7 +56,7 @@
         <div class="span-5"><div class="card" style="height:100%;display:flex;flex-direction:column">
             <div class="card-h"><h3>Shipment Coverage & Live Operations</h3></div>
             <div class="card-b exec-map" style="flex:1;display:grid;grid-template-columns:1fr 128px;gap:12px">
-                <div class="map" style="min-height:380px"><%- await include('partials/map-svg', {live: false, fit: 'slice', pins: D['map']['pins'], routes: D['map']['routes']}) %><div class="map-zoom"><button>+</button><button>−</button></div></div>
+                <div class="map" style="min-height:380px"><%- await include('partials/map-svg', {live: false, fit: 'slice', pins: D['map']['pins'], routes: D['map']['routes']}) %><div class="map-zoom"><button>+</button><button>−</button></div></div><%- await include('partials/gmap', {pins: D['map']['pins'], h: 380}) %>
                 <div class="exec-stats" style="display:grid;gap:10px;align-content:start">
                     <% for (const [l, v, i, c, bg] of [['In Transit', st['In Transit'], 'truck', '#1765C0', '#e1edfd'], ['Delivered', st['Delivered'], 'circle-check', '#22A559', '#dff5e7'], ['Delayed', st['Delayed'], 'triangle-alert', '#E5484D', '#ffe7e8'], ['At Risk', st['At Risk'], 'clock', '#F59E0B', '#fff1d9']]) { %>
                         <div class="sbox" style="flex-direction:column;align-items:flex-start;gap:4px;padding:12px">
@@ -72,7 +103,7 @@
                 </div>
             </div>
             <div class="card">
-                <div class="card-h"><h3>Revenue by Service (USD)</h3></div>
+                <div class="card-h"><h3>Revenue by Service (XAF) <small style="font-weight:400;color:#6b7a90">· converted at master rate</small></h3></div>
                 <div class="card-b">
                     <% if (D['revenueByService'] === null) { %><div style="color:var(--muted);padding:10px 0">Revenue figures are restricted for your role.</div><% } %>
                     <% for (const r of (D['revenueByService'] ?? [])) { %>
@@ -107,7 +138,7 @@
             <div class="card" style="height:100%">
                 <div class="card-h"><h3>Branch Performance (Top 5)</h3></div>
                 <div class="tbl-wrap"><table class="tbl compact">
-                    <thead><tr><th>Branch</th><th>Shipments</th><th>Revenue (USD)</th><th>Growth</th></tr></thead>
+                    <thead><tr><th>Branch</th><th>Shipments</th><th>Revenue (XAF)</th><th>Growth</th></tr></thead>
                     <tbody>
                     <% if (D['branches'].length) { for (const r of D['branches']) { %>
                         <tr><td><%= r['name'] %></td><td><%= php.number_format(r['shipments']) %></td><td><%= r['revenue'] === null ? '—' : Fmt.money(r['revenue'], (process.env.DASHBOARD_CURRENCY || 'XAF') + ' ') %></td>
@@ -119,7 +150,7 @@
                 </table></div>
             </div>
         </div>
-        <div class="span-3">
+        <div class="span-3 alerts-col">
             <%- await include('blocks/alerts', {b: B.alerts('Business Alerts & Notifications', D['alerts'])}) %>
         </div>
     </div>
@@ -127,7 +158,7 @@
     <div class="grid12">
         <div class="span-6">
             <div class="card" style="height:100%">
-                <div class="card-h"><h3>Revenue Trend (USD)</h3></div>
+                <div class="card-h"><h3>Revenue Trend (XAF) <small style="font-weight:400;color:#6b7a90">· other currencies converted at the dated master rate</small></h3></div>
                 <div class="card-b"><div style="height:220px;position:relative">
                     <% if (D['revenueTrend'] === null) { %>
                         <%- noData('Revenue figures are restricted for your role.') %>
@@ -141,7 +172,7 @@
             <div class="card" style="height:100%">
                 <div class="card-h"><h3>Country-wise Performance</h3></div>
                 <div class="tbl-wrap"><table class="tbl compact">
-                    <thead><tr><th>Country</th><th>Branches</th><th>Bookings</th><th>Shipments</th><th>Revenue (USD)</th></tr></thead>
+                    <thead><tr><th>Country</th><th>Branches</th><th>Bookings</th><th>Shipments</th><th>Revenue (XAF)</th></tr></thead>
                     <tbody>
                     <% if (D['countries'].length) { for (const r of D['countries']) { %>
                         <tr><td><%= r['country'] %></td><td><%= r['branches'] %></td><td><%= php.number_format(r['bookings']) %></td><td><%= php.number_format(r['shipments']) %></td><td><%= r['revenue'] === null ? '—' : Fmt.money(r['revenue'], (process.env.DASHBOARD_CURRENCY || 'XAF') + ' ') %></td></tr>

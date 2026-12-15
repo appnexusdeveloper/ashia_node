@@ -28,7 +28,7 @@ const stagesOf = (direction) => (direction === 'import' ? C.IMPORT_STAGES : C.EX
 /** Required documents = OrderConfig defaults + active admin rules for the order's countries ('*' = everywhere). 'waive' removes, 'require' adds. */
 async function docsFor(direction, category, method, countries = []) {
   const set = new Set(C.requiredTradeDocs(direction, category, method)); const cs = countries.map((c) => str(c).toLowerCase()).filter(Boolean);
-  const rules = await q("SELECT * FROM document_rules WHERE active=1 OR active='true' ORDER BY id");
+  const rules = await q("SELECT * FROM document_rules WHERE active IS TRUE ORDER BY id");
   const hit = (r) => (r.jurisdiction === '*' || cs.includes(str(r.jurisdiction).toLowerCase())) && (!r.direction || r.direction === direction) && (!r.category || r.category === category) && (!r.method || r.method === method) && C.DOCS[r.doc_type];
   for (const r of rules.filter(hit)) { if (r.action === 'waive') set.delete(r.doc_type); else set.add(r.doc_type); }
   return [...set];
@@ -203,6 +203,8 @@ async function ensureReceipt({ bookingId, userId, warehouseId, containerNo }) {
 }
 // ═════════════════════════ BUSINESS PROFILES ═════════════════════════
 async function saveProfile(customerId, b) {
+  await require('./BusinessExtras').syncConfig();
+  { const cur = await one('SELECT category FROM business_profiles WHERE customer_id=:c', { c: customerId }); if (C.BUSINESS_TYPES[str(b.category)]) await require('./BusinessExtras').assertActive(str(b.category), cur && cur.category); }
   const errs = {}; const cat = str(b.category); if (!C.BUSINESS_TYPES[cat]) errs.category = [`category must be one of: ${Object.keys(C.BUSINESS_TYPES).join(', ')}.`];
   if (str(b.business_name).length < 2) errs.business_name = ['The business name is required.'];
   if (cat !== 'individual' && !/^[A-Za-z0-9./\- ]{4,40}$/.test(str(b.reg_no))) errs.reg_no = ['A valid business registration number is required.'];
@@ -210,9 +212,10 @@ async function saveProfile(customerId, b) {
   if (str(b.email) && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(str(b.email))) errs.email = ['Invalid email address.'];
   const terms = str(b.payment_terms) || 'Prepaid'; if (!['Prepaid', 'Net 7', 'Net 15', 'Net 30'].includes(terms)) errs.payment_terms = ['payment_terms must be Prepaid, Net 7, Net 15 or Net 30.'];
   if (Object.keys(errs).length) throw E(errs);
-  const r = { c: customerId, cat, bn: str(b.business_name).slice(0, 120), rn: str(b.reg_no) || null, tx: str(b.tax_id) || null, co: str(b.country) || null, st: str(b.state) || null, ci: str(b.city) || null, ad: str(b.address) || null, cp: str(b.contact_person) || null, em: str(b.email) || null, ph: str(b.phone) || null, pt: terms, bl: JSON.stringify(b.billing || {}), lo: JSON.stringify(Array.isArray(b.locations) ? b.locations.slice(0, 50) : []), t: new Date() };
-  if (await one('SELECT id FROM business_profiles WHERE customer_id=:c', { c: customerId })) await run('UPDATE business_profiles SET category=:cat, business_name=:bn, reg_no=:rn, tax_id=:tx, country=:co, state=:st, city=:ci, address=:ad, contact_person=:cp, email=:em, phone=:ph, payment_terms=:pt, billing=:bl, locations=:lo, deleted_at=NULL, updated_at=:t WHERE customer_id=:c', r);
-  else await run("INSERT INTO business_profiles (customer_id, category, business_name, reg_no, tax_id, country, state, city, address, contact_person, email, phone, payment_terms, billing, locations, status, created_at, updated_at) VALUES (:c,:cat,:bn,:rn,:tx,:co,:st,:ci,:ad,:cp,:em,:ph,:pt,:bl,:lo,'Active',:t,:t)", r);
+  const BA = require('./BusinessAccounts'); const rk = cat !== 'individual' ? await BA.assertUniqueReg(customerId, b.reg_no) : null;
+  const r = { c: customerId, cat, bn: str(b.business_name).slice(0, 120), rn: str(b.reg_no) || null, tx: str(b.tax_id) || null, co: str(b.country) || null, st: str(b.state) || null, ci: str(b.city) || null, ad: str(b.address) || null, cp: str(b.contact_person) || null, em: str(b.email) || null, ph: str(b.phone) || null, pt: terms, bl: JSON.stringify(b.billing || {}), lo: JSON.stringify(Array.isArray(b.locations) ? b.locations.slice(0, 50) : []), rk, t: new Date() };
+  if (await one('SELECT id FROM business_profiles WHERE customer_id=:c', { c: customerId })) await run('UPDATE business_profiles SET category=:cat, business_name=:bn, reg_no=:rn, tax_id=:tx, country=:co, state=:st, city=:ci, address=:ad, contact_person=:cp, email=:em, phone=:ph, payment_terms=:pt, reg_key=:rk, billing=:bl, locations=:lo, deleted_at=NULL, updated_at=:t WHERE customer_id=:c', r);
+  else await run("INSERT INTO business_profiles (customer_id, category, business_name, reg_no, tax_id, country, state, city, address, contact_person, email, phone, payment_terms, reg_key, billing, locations, status, created_at, updated_at) VALUES (:c,:cat,:bn,:rn,:tx,:co,:st,:ci,:ad,:cp,:em,:ph,:pt,:rk,:bl,:lo,'Active',:t,:t)", r);
   return profileOf(customerId);
 }
 async function profileOf(customerId) { const p = await one('SELECT * FROM business_profiles WHERE customer_id=:c AND deleted_at IS NULL', { c: customerId }); return p && { ...p, billing: parse(p.billing), locations: Array.isArray(p.locations) ? p.locations : (() => { try { return JSON.parse(p.locations || '[]'); } catch (e) { return []; } })(), category_label: C.BUSINESS_TYPES[p.category] }; }
@@ -227,11 +230,11 @@ async function createTransport(customerId, b, userId, opts = {}) {
   const sd = str(b.scheduled_date); if (!okDate(sd) || sd < today()) errs.scheduled_date = ['A valid future scheduled_date (YYYY-MM-DD) is required.'];
   if (cat.quantityRequired && !(Number(b.quantity) > 0)) errs.quantity = ['The quantity must be a positive number.']; if (b.quantity !== undefined && b.quantity !== '' && !(Number(b.quantity) > 0)) errs.quantity = ['The quantity must be a positive number.'];
   const unit = str(b.unit) || (cat.fuel ? 'L' : 'ton'); if (!/^[A-Za-z0-9 ³]{1,12}$/.test(unit)) errs.unit = ['Invalid unit.'];
-  const d = {}; for (const f of cat.fields) { const v = str(b[f.n]); if (f.req && !v) errs[f.n] = [`${f.l} is required.`]; else if (v) { if (f.opts && !f.opts.includes(v)) errs[f.n] = [`${f.l} must be one of: ${f.opts.join(', ')}.`]; d[f.n] = v.slice(0, 255); } }
+  const d = {}; const extraF = prof ? await require('./BusinessExtras').orderFields(prof.category) : []; for (const f of [...cat.fields, ...extraF]) { const v = str(b[f.n]); if (f.req && !v) errs[f.n] = [`${f.l} is required.`]; else if (v) { if (f.opts && !f.opts.includes(v)) errs[f.n] = [`${f.l} must be one of: ${f.opts.join(', ')}.`]; d[f.n] = v.slice(0, 255); } }
   for (const k of ['instructions', 'contact_name', 'contact_phone']) if (str(b[k])) d[k] = str(b[k]).slice(0, 255);
   if (opts.walkIn) { if (!str(b.walk_in_name)) errs.walk_in_name = ['Customer name is required for a walk-in.']; }
   if (Object.keys(errs).length) throw E(errs);
-  const key2 = crypto.createHash('sha1').update(JSON.stringify([customerId, b])).digest('hex'); const dup = await one('SELECT ref FROM transport_orders WHERE customer_id=:c AND created_at > :t AND details LIKE :k', { c: customerId, t: new Date(Date.now() - 120000), k: `%${key2}%` });
+  const key2 = crypto.createHash('sha1').update(JSON.stringify([customerId, b])).digest('hex'); const dup = await one('SELECT ref FROM transport_orders WHERE customer_id=:c AND created_at > :t AND CAST(details AS TEXT) LIKE :k', { c: customerId, t: new Date(Date.now() - 120000), k: `%${key2}%` });
   if (dup) throw conflict(`Duplicate submission: order ${dup.ref} was just created.`); d._key = key2;
   let tradeId = null;
   if (cat.international) {
@@ -249,8 +252,8 @@ async function createTransport(customerId, b, userId, opts = {}) {
   return transportView(await one('SELECT * FROM transport_orders WHERE id=:i', { i: id }));
 }
 async function transportView(o) {
-  const cat = C.TRANSPORT_CATEGORIES[o.category]; const trips = await q('SELECT t.*, v.plate, dr.name AS driver FROM transport_trips t LEFT JOIN vehicles v ON v.id=t.vehicle_id LEFT JOIN drivers dr ON dr.id=t.driver_id WHERE t.order_id=:i ORDER BY t.id', { i: o.id });
-  const veh = o.vehicle_id ? await one('SELECT plate, type FROM vehicles WHERE id=:i', { i: o.vehicle_id }) : null; const drv = o.driver_id ? await one('SELECT name FROM drivers WHERE id=:i', { i: o.driver_id }) : null;
+  const cat = C.TRANSPORT_CATEGORIES[o.category]; const trips = await q('SELECT t.*, v.plate, dr.name AS driver, sh.number AS shipment_no, sh.status AS shipment_status FROM transport_trips t LEFT JOIN vehicles v ON v.id=t.vehicle_id LEFT JOIN drivers dr ON dr.id=t.driver_id LEFT JOIN shipments sh ON sh.id=t.shipment_id WHERE t.order_id=:i ORDER BY t.id', { i: o.id });
+  const veh = o.vehicle_id ? await one('SELECT plate, type FROM vehicles WHERE id=:i', { i: o.vehicle_id }) : null; const drv = o.driver_id ? await one('SELECT name, driver_type FROM drivers WHERE id=:i', { i: o.driver_id }) : null;
   const d = parse(o.details); delete d._key; const rc = await q('SELECT receipt_no, amount, method, received_at FROM cash_receipts WHERE order_id=:i ORDER BY id', { i: o.id });
   const trade = o.trade_order_id ? await one('SELECT id, ref, stage FROM trade_orders WHERE id=:i', { i: o.trade_order_id }) : null;
   return { id: o.id, ref: o.ref, category: o.category, category_label: cat && cat.label, stage: o.stage, stages: cat ? cat.stages : [], pickup: o.pickup, dropoff: o.dropoff, scheduled_date: o.scheduled_date, quantity: o.quantity == null ? null : num(o.quantity), unit: o.unit, delivered_qty: num(o.delivered_qty), remaining_qty: o.quantity == null ? null : Math.max(0, num(o.quantity) - num(o.delivered_qty)),
@@ -319,6 +322,7 @@ async function createTrip(o, b, user) {
   await sequelize.transaction(async (t) => {
     await run("INSERT INTO transport_trips (order_id, vehicle_id, driver_id, qty_loaded, qty_delivered, status, loaded_at, note, created_at, updated_at) VALUES (:o,:v,:d,:q,0,'Loaded',:t,:n,:t,:t)", { o: o.id, v: v.id, d: d.id, q: ql, t: new Date(), n: str(b.note).slice(0, 255) || null }, t);
     await run("UPDATE vehicles SET status='On Trip' WHERE id=:i", { i: v.id }, t); await run("UPDATE drivers SET status='On Trip' WHERE id=:i", { i: d.id }, t);
+    const tr = await one('SELECT id FROM transport_trips WHERE order_id=:o ORDER BY id DESC LIMIT 1', { o: o.id }, t); await require('./BusinessLinks').link(o, tr.id, v.id, d.id, t);
     await run('UPDATE transport_orders SET vehicle_id=COALESCE(vehicle_id,:v), driver_id=COALESCE(driver_id,:d), updated_at=:t WHERE id=:i', { v: v.id, d: d.id, t: new Date(), i: o.id }, t);
   });
   await history('TransportOrder', o.id, o.stage, o.stage, `Trip loaded: ${ql} ${o.unit || ''} (${v.plate})`, user && user.id);
@@ -334,17 +338,19 @@ async function tripStatus(o, tripId, b, user) {
     await sequelize.transaction(async (t) => {
       await run("UPDATE transport_trips SET status='Delivered', qty_delivered=:q, delivered_at=:d, receipt_ref=:r, updated_at=:d WHERE id=:i", { q: qd, d: new Date(), r: str(b.receipt_ref) || null, i: trip.id }, t);
       await run('UPDATE transport_orders SET delivered_qty = delivered_qty + :q, updated_at=:d WHERE id=:i', { q: qd, d: new Date(), i: o.id }, t);
+      await require('./BusinessLinks').sync(trip, 'Delivered', t);
       await run("UPDATE vehicles SET status='Available' WHERE id=:i AND status='On Trip'", { i: trip.vehicle_id }, t); await run("UPDATE drivers SET status='Available' WHERE id=:i AND status='On Trip'", { i: trip.driver_id }, t);
     });
     await history('TransportOrder', o.id, o.stage, o.stage, `Delivered ${qd} ${o.unit || ''}${num(o.quantity) && num(o.delivered_qty) + qd < num(o.quantity) ? ' (partial)' : ''}`, user && user.id);
     await notify(o.customer_id, 'shipment', 'Delivery recorded', `${o.ref}: ${qd} ${o.unit || ''} delivered`, { order: o.ref });
-  } else { await run('UPDATE transport_trips SET status=:s, dispatched_at=COALESCE(dispatched_at,:t), updated_at=:t WHERE id=:i', { s: to, t: new Date(), i: trip.id }); await history('TransportOrder', o.id, o.stage, o.stage, `Trip ${to}`, user && user.id); }
+  } else { await run('UPDATE transport_trips SET status=:s, dispatched_at=COALESCE(dispatched_at,:t), updated_at=:t WHERE id=:i', { s: to, t: new Date(), i: trip.id }); await require('./BusinessLinks').sync(trip, to); await history('TransportOrder', o.id, o.stage, o.stage, `Trip ${to}`, user && user.id); }
   return transportView(await one('SELECT * FROM transport_orders WHERE id=:i', { i: o.id }));
 }
 
 // ═════════════════════════ CHARGES / PAYMENTS / RECEIPTS ═════════════════════════
 async function setCharges(o, b, user) {
   const amt = Number(b.amount); if (!(amt > 0)) throw E({ amount: ['Amount must be positive.'] }); if (amt < num(o.paid_amount)) throw conflict('Charges cannot be set below the amount already paid.');
+  await require('./BusinessAccounts').assertCredit(o, amt);
   const cur = (str(b.currency) || o.currency || 'XAF').toUpperCase(); if (!/^[A-Z]{3}$/.test(cur)) throw E({ currency: ['Invalid currency.'] });
   const status = amt - num(o.paid_amount) <= 0 ? 'Paid' : num(o.paid_amount) > 0 ? 'Partial' : 'Unpaid';
   await sequelize.transaction(async (t) => {

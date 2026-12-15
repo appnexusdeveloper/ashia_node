@@ -32,14 +32,107 @@ const update = (table, id, row, t) => { const k = Object.keys(row); return run(`
 const tx = (fn) => sequelize.transaction(fn);
 const cnt = async (sql, r, t) => num((await one(sql, r, t)).n);
 const audit = (user, entity, id, action, detail, t) => run('INSERT INTO fleet_audit_logs (user_id,entity,entity_id,action,detail,created_at,updated_at) VALUES (:u,:e,:i,:a,:d,:n,:n)', { u: user ? user.id : null, e: entity, i: id, a: action, d: detail ? String(detail).slice(0, 500) : null, n: ts() }, t);
+const partnerVehicleRecord = (d, vehicleId, t) => insert('partner_records', { transporter_id: d.transporter_id, scope: 'driver', ref_id: d.id, kind: 'driver_vehicle', status: 'assigned', data: JSON.stringify({ vehicle_id: vehicleId }), created_at: ts(), updated_at: ts() }, t);
 const paged = (qs) => { const size = Math.min(100, Math.max(5, num(qs.size, 10))); const page = Math.max(1, num(qs.page, 1)); return { size, page, off: (page - 1) * size }; };
 const pages = (total, size) => Math.max(1, Math.ceil(total / size));
-
+// Partner app/Admin contract: profile_* and *_info payloads live in partner_records
+// (JSON data, latest id wins); relation/status fields stay on their canonical tables.
+const recordData = (rows) => rows.reduce((out, r) => { let d = r.data || {}; if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) { d = {}; } } out[r.kind] = { ...(out[r.kind] || {}), ...d }; return out; }, {});
+async function partnerData(id, scope) {
+  const rows = await q('SELECT kind,data FROM partner_records WHERE transporter_id=:id AND scope IS NULL ORDER BY id', { id });
+  const all = recordData(rows);
+  const sections = {};
+  for (const k of ['type', 'company', 'address', 'services', 'coverage']) sections[k] = all['profile_' + k] || {};
+  const payouts = await q("SELECT id,status,data FROM partner_records WHERE transporter_id=:id AND kind='payout_account' AND (status IS NULL OR status <> 'deleted') ORDER BY id DESC", { id });
+  const statusRows = await q("SELECT kind,status FROM partner_records WHERE transporter_id=:id AND scope IS NULL AND kind IN ('registration','kyc_submission') ORDER BY id DESC", { id });
+  const appStatus = {};
+  for (const r of statusRows) if (appStatus[r.kind] === undefined) appStatus[r.kind] = r.status;
+  const docs = await q("SELECT id,status,data FROM partner_records WHERE transporter_id=:id AND kind='document' ORDER BY id DESC", { id });
+  const appDocuments = docs.map((r) => { let d = r.data || {}; if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) { d = {}; } } return { id: r.id, type: d.type || null, status: r.status, expiry_date: d.expiry_date || null }; });
+  const payoutAccounts = payouts.map((r) => {
+    let d = r.data || {}; if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) { d = {}; } }
+    const number = String(d.account_number || d.phone || '');
+    return { id: r.id, status: r.status, type: d.type, bank: d.bank, bank_name: d.bank_name || null, provider: d.provider, account_name: d.account_name,
+      currency: d.currency, ifsc: d.ifsc || null, swift: d.swift || null, branch: d.branch || d.bank_branch || null, is_default: !!d.is_default, verification: d.verification || 'pending',
+      account_number: number ? '••••' + number.slice(-4) : null };
+  });
+  const privateRows = await q("SELECT kind,data FROM partner_records WHERE transporter_id=:id AND scope IS NULL AND kind IN ('kyc_rep','payment_prefs') ORDER BY id", { id });
+  const privateData = recordData(privateRows);
+  return { sections, payoutAccounts, appStatus, appDocuments, kycRepresentative: privateData.kyc_rep || {}, paymentPrefs: privateData.payment_prefs || {} };
+}
+async function verificationEvidence(id) {
+  const legacy = await cnt("SELECT COUNT(*) AS n FROM partner_documents WHERE owner_type='vehicle' AND owner_id=:id AND deleted_at IS NULL AND status='Verified' AND verified_by IS NOT NULL AND verified_at IS NOT NULL", { id });
+  const app = await q("SELECT data FROM partner_records WHERE kind='vehicle_document' AND scope='vehicle' AND ref_id=:id AND status='approved'", { id });
+  const reviewed = app.filter((r) => { let d = r.data || {}; if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) { d = {}; } } return !!((d.decided_by || d.verified_by) && (d.decided_at || d.verified_at)); }).length;
+  return legacy + reviewed;
+}
+async function enrichDrivers(rows) {
+  if (!rows.length) return rows;
+  const ids = rows.map((d) => Number(d.id));
+  const records = await q("SELECT id,kind,ref_id,data FROM partner_records WHERE scope='driver' AND ref_id IN (" + ids.join(',') + ") AND kind IN ('driver_info','driver_vehicle') ORDER BY id");
+  const byDriver = {};
+  for (const r of records) {
+    const d = byDriver[r.ref_id] || (byDriver[r.ref_id] = {});
+    let data = r.data || {}; if (typeof data === 'string') { try { data = JSON.parse(data); } catch (_) { data = {}; } }
+    if (r.kind === 'driver_info') d.info = { ...(d.info || {}), ...data };
+    if (r.kind === 'driver_vehicle') d.vehicle_id = data.vehicle_id == null ? null : Number(data.vehicle_id);
+  }
+  for (const d of rows) {
+    const app = byDriver[d.id] || {}; Object.assign(d, app.info || {});
+    if (Object.prototype.hasOwnProperty.call(app, 'vehicle_id')) d.vehicle_id = app.vehicle_id;
+    d.vehicle_plate = d.vehicle_id ? ((await one('SELECT plate FROM vehicles WHERE id=:id AND deleted_at IS NULL', { id: d.vehicle_id })) || {}).plate || null : null;
+  }
+  return rows;
+}
+async function effectiveVehicle(v) {
+  const evidence = await verificationEvidence(v.id);
+  const audit = evidence ? await cnt("SELECT COUNT(*) AS n FROM fleet_audit_logs WHERE entity='vehicle' AND entity_id=:id AND action='verification_verified'", { id: v.id }) : 0;
+  return { ...v, document_evidence_count: evidence, verification_audited: !!audit, verification_status: v.verification_status === 'Rejected' ? 'Rejected' : (v.verification_status === 'Verified' && evidence && audit ? 'Verified' : 'Pending') };
+}
+async function enrichVehicles(rows) {
+  if (!rows.length) return rows;
+  const vIds = rows.map((v) => Number(v.id));
+  const appRows = await q("SELECT kind,ref_id,status,data FROM partner_records WHERE scope='vehicle' AND ref_id IN (" + vIds.join(',') + ") AND kind IN ('vehicle_info','vehicle_document') ORDER BY id");
+  const details = {};
+  for (const r of appRows) {
+    let data = r.data || {}; if (typeof data === 'string') { try { data = JSON.parse(data); } catch (_) { data = {}; } }
+    const d = details[r.ref_id] || (details[r.ref_id] = { info: {}, documents: [] });
+    if (r.kind === 'vehicle_info') Object.assign(d.info, data);
+    else if (!['deleted', 'superseded'].includes(r.status)) d.documents.push({ ...data, status: r.status });
+  }
+  for (const v of rows) {
+    const d = details[v.id]; if (!d) continue;
+    for (const [key, value] of Object.entries(d.info)) if ((v[key] === undefined || v[key] === null || v[key] === '') && value !== null && value !== '') v[key === 'make' ? 'manufacturer' : key === 'chassis_number' ? 'chassis_no' : key] = value;
+    const insurance = d.documents.filter((x) => x.type === 'insurance' && x.expiry_date).sort((a, b) => String(a.expiry_date).localeCompare(String(b.expiry_date)))[0];
+    if (!v.insurance_expiry && insurance) v.insurance_expiry = insurance.expiry_date;
+    for (const [type, col] of [['fitness', 'fitness_expiry'], ['registration', 'reg_expiry'], ['permit', 'permit_expiry'], ['pollution', 'pollution_expiry']]) {
+      const x = d.documents.filter((y) => y.type === type && y.expiry_date && y.status !== 'rejected').sort((m, n) => String(n.expiry_date).localeCompare(String(m.expiry_date)))[0];
+      if (!v[col] && x) v[col] = x.expiry_date;
+    }
+    v.app_document_count = d.documents.length;
+  }
+  const trIds = [...new Set(rows.map((v) => Number(v.transporter_id)).filter(Boolean))];
+  if (!trIds.length) return rows;
+  const drivers = await q(`SELECT id,name,vehicle_id,transporter_id FROM drivers WHERE deleted_at IS NULL AND transporter_id IN (${trIds.join(',')})`);
+  const ids = drivers.map((d) => Number(d.id));
+  if (ids.length) {
+    const recs = await q(`SELECT id,ref_id,data FROM partner_records WHERE scope='driver' AND kind='driver_vehicle' AND ref_id IN (${ids.join(',')}) ORDER BY id`);
+    const latest = {};
+    for (const r of recs) { let data = r.data || {}; if (typeof data === 'string') { try { data = JSON.parse(data); } catch (_) { data = {}; } } latest[r.ref_id] = data.vehicle_id == null ? null : Number(data.vehicle_id); }
+    for (const d of drivers) if (Object.prototype.hasOwnProperty.call(latest, d.id)) d.vehicle_id = latest[d.id];
+  }
+  for (const v of rows) {
+    const d = drivers.find((x) => Number(x.vehicle_id) === Number(v.id));
+    if (d) { v.driver_id = d.id; v.driver_name = d.name; }
+  }
+  return rows;
+}
+const partnerValue = (p, section, key, legacy) => p[section] && p[section][key] != null ? p[section][key] : legacy;
 const S = {
   TYPES: ['Individual', 'Company'], STATUSES: ['Active', 'Inactive', 'Pending', 'Suspended'],
   KYC: ['Not Submitted', 'Pending Verification', 'Under Review', 'Additional Documents Required', 'Approved', 'Rejected', 'Expired'],
   VEH_STATUS: ['Available', 'On Trip', 'Maintenance', 'Inactive'], DRV_STATUS: ['Available', 'On Trip', 'On Leave', 'Inactive', 'Suspended'],
-  DOC_TYPES: { transporter: ['Business Registration Certificate', 'GST Certificate', 'PAN Document', 'Insurance Document', 'Other Supporting Document'], vehicle: ['Registration Certificate', 'Insurance', 'Fitness Certificate', 'Permit', 'Pollution Certificate', 'Other'], driver: ['Driver Photograph', 'Driving Licence', 'Medical/Fitness Certificate', 'Other'], contract: ['Signed Agreement'] },
+  DOC_TYPES: { transporter: ['Business Registration Certificate', 'RCCM (Trade Register)', 'NIU / NIF (Tax ID)', 'GST Registration Certificate', 'Udyam Registration', 'PAN Card of the Firm', 'Goods Carriage / Transport Permit', 'Partnership Deed / Incorporation Certificate', 'Insurance Document', 'Other Supporting Document'], vehicle: ['Registration Certificate', 'Insurance', 'Fitness Certificate', 'Permit', 'Pollution Certificate', 'Other'], driver: ['Driver Photograph', 'Driving Licence', 'Medical/Fitness Certificate', 'Other'], contract: ['Signed Agreement'] },
   MIME: { 'application/pdf': '.pdf', 'image/jpeg': '.jpg', 'image/png': '.png', 'application/msword': '.doc', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': '.xlsx' },
   q, one, run, audit,
 
@@ -68,13 +161,82 @@ const S = {
       (SELECT COUNT(*) FROM vehicles v WHERE v.transporter_id=t.id AND v.deleted_at IS NULL) AS vehicles, (SELECT COUNT(*) FROM drivers d WHERE d.transporter_id=t.id AND d.deleted_at IS NULL) AS drivers
       FROM transporters t WHERE ${w.join(' AND ')} ORDER BY ${sort} ${dir}, t.id DESC LIMIT ${p.size} OFFSET ${p.off}`, r);
     const kpis = await one(`SELECT COUNT(*) AS total, SUM(CASE WHEN status='Active' THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN onboarding_status='Pending' THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN kyc_status='Approved' THEN 1 ELSE 0 END) AS verified, SUM(CASE WHEN status='Suspended' THEN 1 ELSE 0 END) AS suspended FROM transporters WHERE deleted_at IS NULL AND onboarding_status<>'Draft'`);
+    await Promise.all(rows.map(async (r) => { r.progress_label = await S.appProgress(r.id); }));   // real wizard step for app partners who have not submitted
     return { rows, total, page: p.page, size: p.size, pages: pages(total, p.size), kpis };
+  },
+
+  /** Admin edit of a partner's preferred lanes (same shape as the app: [{origin_city, destination_city, both_ways}]). */
+  async saveLanes(id, lanes) {
+    if (!Array.isArray(lanes)) bad('lanes must be a list.', 422);
+    const clean = lanes.map((x) => ({ origin_city: nz(x && x.origin_city), destination_city: nz(x && x.destination_city), both_ways: !(x && (x.both_ways === false || x.both_ways === 'false')) }));
+    if (clean.some((x) => !x.origin_city || !x.destination_city || String(x.origin_city).toLowerCase() === String(x.destination_city).toLowerCase())) bad('Every lane needs two different cities.', 422);
+    const t = await one('SELECT id FROM transporters WHERE id=:id AND deleted_at IS NULL', { id }); if (!t) bad('Transporter not found.', 404);
+    const rec = await one("SELECT id, data FROM partner_records WHERE transporter_id=:id AND kind='profile_coverage' AND scope IS NULL ORDER BY id DESC LIMIT 1", { id });
+    const now = new Date();
+    if (rec) { const d = rec.data && typeof rec.data === 'object' ? rec.data : (() => { try { return JSON.parse(rec.data) || {}; } catch (e) { return {}; } })(); await run('UPDATE partner_records SET data=:d, updated_at=:t WHERE id=:i', { d: JSON.stringify({ ...d, preferred_lanes: clean }), t: now, i: rec.id }); }
+    else await run("INSERT INTO partner_records (transporter_id, kind, data, created_at, updated_at) VALUES (:id,'profile_coverage',:d,:t,:t)", { id, d: JSON.stringify({ preferred_lanes: clean }), t: now });
+    return clean;
+  },
+
+  /** 'Step 5 of 7 — KYC documents' for a partner who registered in the app and has not submitted; null when submitted / not an app partner. */
+  async appProgress(id) {
+    const recs = await q("SELECT kind, status, data FROM partner_records WHERE transporter_id=:id AND scope IS NULL", { id });
+    if (!recs.length) return null;
+    const reg = recs.filter((x) => x.kind === 'registration').pop(); if (reg && reg.status && reg.status !== 'draft') return null;
+    const has = (k) => recs.some((x) => x.kind === k && !['deleted', 'superseded'].includes(x.status));
+    const filled = (k) => recs.some((x) => x.kind === k && x.data && String(typeof x.data === 'string' ? x.data : JSON.stringify(x.data)).length > 4);
+    const steps = [['Type', filled('profile_type')], ['Company', filled('profile_company')], ['Address', filled('profile_address')], ['Services & Coverage', filled('profile_services')], ['KYC documents', has('document')], ['Representative', filled('kyc_rep')], ['Bank / payout', has('payout_account')]];
+    const i = steps.findIndex((x) => !x[1]); if (i < 0) return 'Ready to submit';
+    return 'Step ' + (i + 1) + ' of ' + steps.length + ' — ' + steps[i][0];
   },
 
   async get(id, { bank = false } = {}) {
     const t = await one('SELECT * FROM transporters WHERE id=:id AND deleted_at IS NULL', { id }); if (!t) bad('Transporter not found.', 404);
     const p = (await one('SELECT * FROM transporter_profiles WHERE transporter_id=:id', { id })) || {};
     for (const k of ['service_areas', 'transport_categories', 'vehicle_types']) p[k] = unjs(p[k]);
+    const app = await partnerData(id, bank);
+    const a = app.sections;
+    const appUser = t.user_id ? await one('SELECT name,email,phone,created_at FROM users WHERE id=:id', { id: t.user_id }) : null;
+    const refs = require('../support/PartnerReference');
+    Object.assign(t, {
+      company_name: a.company.trading_name || a.company.legal_name || a.company.name || t.company_name,
+      contact_person: a.address.contact_name || a.address.contact_person || app.kycRepresentative.name || t.contact_person,
+      email: a.address.email || (appUser && appUser.email) || t.email, account_phone: appUser && appUser.phone || t.phone, phone: a.address.phone || t.phone || (appUser && appUser.phone),
+      alt_phone: a.company.alternate_phone || a.address.alternate_phone || a.address.alt_phone || t.alt_phone, website: a.company.website || t.website,
+      address: a.address.street || a.address.address_line || a.address.address || t.address, building: a.address.building || null, landmark: a.address.landmark || null, lat: a.address.lat == null ? null : Number(a.address.lat), lng: a.address.lng == null ? null : Number(a.address.lng), city: a.address.city || t.city,
+      state: a.address.state || a.address.region || a.address.province || t.state, country: a.address.country || t.country, postal_code: a.address.postal_code || t.postal_code,
+    });
+    p.business_reg_no = a.company.registration_number || p.business_reg_no; p.business_type = a.company.business_type || a.type.business_type || a.type.type || p.business_type;
+    p.business_type_label = p.business_type ? await require('./PartnerMaster').nameOf('business_type', p.business_type) : p.business_type;
+    const taxId = String(a.company.tax_id || '').trim().toUpperCase(); const looksPan = /^[A-Z]{5}\d{4}[A-Z]$/.test(taxId); const looksGst = /^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$/.test(taxId);
+    p.gst_no = a.company.gst_number || (looksGst ? taxId : null) || p.gst_no; p.pan_no = a.company.pan_number || (looksPan ? taxId : null) || (looksGst ? taxId.slice(2, 12) : null) || p.pan_no;
+    p.tax_id = a.company.tax_id || p.tax_id; p.years_experience = a.company.years_of_experience != null ? a.company.years_of_experience : partnerValue(a, 'services', 'years_experience', p.years_experience);
+    p.capacity = a.services.capacity_tonnes != null ? a.services.capacity_tonnes : partnerValue(a, 'services', 'capacity', p.capacity); p.preferred_lanes = (a.coverage && a.coverage.preferred_lanes) || a.services.preferred_lanes || []; p.service_areas = a.services.service_areas || a.services.routes || p.service_areas || a.services.coverage;
+    p.transport_categories = a.services.transport_categories || a.services.categories || a.services.services || p.transport_categories;
+    if (a.coverage && !p.service_areas?.length) p.service_areas = a.coverage.routes || a.coverage.corridors || a.coverage.zones || a.coverage.coverage;
+    const asLabels = (value, ref) => (Array.isArray(value) ? value : value == null || value === '' ? [] : [value]).map((x) => (ref.find((o) => o.code === x) || {}).name || x);
+    p.service_areas = asLabels(p.service_areas, refs.operatingCoverage);
+    p.transport_categories = asLabels(p.transport_categories, refs.serviceTypes);
+    p.vehicle_types = asLabels(a.services.vehicle_types || p.vehicle_types, refs.vehicleTypes.types); p.fleet_size = partnerValue(a, 'services', 'fleet_size', p.fleet_size);
+    p.operating_locations = partnerValue(a, 'services', 'operating_locations', p.operating_locations);
+    const primary = app.payoutAccounts.find((a) => a.is_default) || app.payoutAccounts[0];
+    p.bank_holder = primary ? primary.account_name : p.bank_holder;
+    if (primary) { const pl = refs.banks.find((o) => o.code === primary.bank); const raw = String(primary.account_number || ''); p.bank_name = primary.bank_name || (pl && pl.name) || primary.bank || (refs.mobileMoney.find((o) => o.code === primary.provider) || {}).name || primary.provider || p.bank_name; p.bank_account = raw ? '•'.repeat(/\*/.test(raw) ? 6 : Math.max(raw.length - 4, 0)) + raw.slice(-4) : null; p.bank_code = primary.ifsc || primary.swift || null; p.bank_branch = primary.branch || null; }
+    p.payout_accounts = app.payoutAccounts.map((x) => ({ ...x, bank_label: x.bank_name || (refs.banks.find((o) => o.code === x.bank) || {}).name || x.bank || null, provider_label: (refs.mobileMoney.find((o) => o.code === x.provider) || {}).name || x.provider || null }));
+    p.payment_preferences = app.paymentPrefs;
+    const repId = String(app.kycRepresentative.id_number || '');
+    p.representative = app.kycRepresentative.name ? { name: app.kycRepresentative.name, position: app.kycRepresentative.position || null, id_type: app.kycRepresentative.id_type || null, id_number: repId ? '••••' + repId.slice(-4) : null } : null;
+    if (p.bank_account && !/^•/.test(String(p.bank_account))) { const ba = String(p.bank_account); p.bank_account = '•'.repeat(Math.max(ba.length - 4, 0)) + ba.slice(-4); }
+    p.pin_warning = require('../support/PinCheck').warning({ lat: t.lat, lng: t.lng, city: t.city, postal_code: t.postal_code, country: t.country });
+    p.signup_created_at = appUser && appUser.created_at || null;
+    p.operating_coverage = a.services.coverage || a.coverage.coverage || null;
+    p.operating_coverage = (refs.operatingCoverage.find((x) => x.code === p.operating_coverage) || {}).name || p.operating_coverage;
+    p.bank_name = (refs.banks.find((x) => x.code === p.bank_name) || {}).name || p.bank_name;
+    { const cur = await require('./PartnerMaster').types('document_type', t.country); const curMap = new Map(cur.map((x) => [x.code, x.name])); const all = new Map(refs.allDocumentTypes().map((x) => [x.code, x.name]));
+      p.app_documents = app.appDocuments.map((d) => ({ ...d, name: curMap.get(d.type) || all.get(d.type) || d.type, legacy: !!d.type && !curMap.has(d.type) })); }
+    if (app.appStatus.registration) t.onboarding_status = app.appStatus.registration === 'approved' ? 'Approved' : ['pending_review', 'under_review'].includes(app.appStatus.registration) ? 'Pending' : app.appStatus.registration === 'rejected' ? 'Rejected' : t.onboarding_status;
+    if (app.appStatus.kyc_submission) t.kyc_status = app.appStatus.kyc_submission === 'approved' ? 'Approved' : app.appStatus.kyc_submission === 'under_review' ? 'Under Review' : app.appStatus.kyc_submission === 'pending_review' ? 'Pending Verification' : app.appStatus.kyc_submission === 'rejected' ? 'Rejected' : t.kyc_status;
+    if (!bank && p.bank_account && !String(p.bank_account).startsWith('****')) p.bank_account = '****' + String(p.bank_account).slice(-4);
     if (!bank && p.bank_account) p.bank_account = '•••• ' + String(p.bank_account).slice(-4);
     return { ...t, profile: p, documents: await S.documents('transporter', id) };
   },
@@ -90,7 +252,9 @@ const S = {
       q("SELECT action, detail, created_at FROM fleet_audit_logs WHERE entity='transporter' AND entity_id=:id ORDER BY id DESC LIMIT 25", { id }),
       q('SELECT status, COUNT(*) AS n, COALESCE(SUM(commission_amount),0) AS amount FROM commission_transactions WHERE transporter_id=:id GROUP BY status', { id }),
     ]);
-    return { transporter: t, vehicles, drivers, contracts, activeContract: contracts.find((c) => c.status === 'Active') || null, kycHistory, ratings, activity, commissionSummary, performance: await S.performance(id, {}) };
+    const currentDrivers = await enrichDrivers(drivers); const currentVehicles = await Promise.all(vehicles.map(effectiveVehicle));
+    await enrichVehicles(currentVehicles);
+    return { transporter: t, vehicles: currentVehicles, drivers: currentDrivers, contracts, activeContract: contracts.find((c) => c.status === 'Active') || null, kycHistory, ratings, activity, commissionSummary, performance: await S.performance(id, {}) };
   },
 
   async _dup(table, field, value, excludeId, label) {
@@ -154,11 +318,15 @@ const S = {
     return S.get(newId, { bank: true });
   },
 
+  /** Approval and activation need a complete address: country, city and state. */
+  addressGaps(t) { return [['country', 'Country'], ['city', 'City'], ['state', 'State']].filter(([k]) => !nz(t[k])).map(([, l]) => l); },
+  assertAddress(t) { const g = S.addressGaps(t); if (g.length) bad(`Complete the address step before approving or activating this transporter. Missing: ${g.join(', ')}.`, 422); },
   async setStatus(id, to, reason, user) {
     const t = await S.get(id); const from = t.status;
     if (!S.STATUSES.includes(to)) bad('Invalid status.');
     if (t.onboarding_status === 'Draft') bad('A draft registration has no status yet. Submit the registration first.');
     if (to === 'Active' && t.onboarding_status !== 'Approved') bad('Approve the onboarding application before activating this transporter.');
+    if (to === 'Active') S.assertAddress(t);
     if ((to === 'Suspended' || to === 'Inactive') && !nz(reason)) bad(`A reason is required to ${to === 'Suspended' ? 'suspend' : 'deactivate'} a transporter.`);
     await update('transporters', id, { status: to, status_reason: nz(reason), updated_at: ts() });
     if (to === 'Suspended' || to === 'Inactive') await run("UPDATE vehicles SET status='Inactive', updated_at=:n WHERE transporter_id=:id AND status='Available' AND deleted_at IS NULL", { n: ts(), id });
@@ -169,9 +337,10 @@ const S = {
 
   async decideOnboarding(id, decision, reason, user) {
     const t = await S.get(id); if (t.onboarding_status !== 'Pending') bad('Only pending applications can be decided.', 409);
-    if (decision === 'approve') await update('transporters', id, { onboarding_status: 'Approved', status: 'Active', updated_at: ts() });
+    if (decision === 'approve') { S.assertAddress(t); const appSignup = await cnt("SELECT COUNT(*) AS n FROM partner_records WHERE transporter_id=:id AND kind IN ('registration','kyc_submission')", { id }) > 0; await update('transporters', id, { onboarding_status: 'Approved', status: appSignup && t.kyc_status !== 'Approved' ? 'Pending' : 'Active', updated_at: ts() }); }
     else if (decision === 'reject') { if (!nz(reason)) bad('A rejection reason is required.'); await update('transporters', id, { onboarding_status: 'Rejected', status: 'Inactive', status_reason: reason, updated_at: ts() }); }
     else bad('Decision must be approve or reject.');
+    await run("UPDATE partner_records SET status=:s, updated_at=:n WHERE id IN (SELECT MAX(id) FROM partner_records WHERE transporter_id=:id AND kind='registration')", { s: decision === 'approve' ? 'approved' : 'rejected', n: ts(), id });
     await audit(user, 'transporter', id, 'onboarding_' + decision, reason); return S.get(id);
   },
 
@@ -219,13 +388,15 @@ const S = {
     const t = await one('SELECT kyc_status FROM transporters WHERE id=:id AND deleted_at IS NULL', { id }); if (!t) bad('Transporter not found.', 404);
     if (onlyIfApprovedOrPending && !['Approved', 'Pending Verification', 'Under Review'].includes(t.kyc_status)) return;
     await update('transporters', id, { kyc_status: to, updated_at: ts() });
-    if (to === 'Approved') await run("UPDATE transporters SET status='Active', updated_at=:n WHERE id=:id AND status='Pending' AND onboarding_status='Approved'", { n: ts(), id });
+    const appSt = { 'Approved': 'approved', 'Rejected': 'rejected', 'Under Review': 'under_review', 'Pending Verification': 'pending_review', 'Additional Documents Required': 'rejected' }[to];
+    if (appSt) { const sub = await one("SELECT id FROM partner_records WHERE transporter_id=:id AND kind='kyc_submission' AND scope IS NULL ORDER BY id DESC LIMIT 1", { id }); if (sub) await run('UPDATE partner_records SET status=:s, updated_at=:n WHERE id=:i', { s: appSt, n: ts(), i: sub.id }); }
+    if (to === 'Approved') await run("UPDATE transporters SET status='Active', updated_at=:n WHERE id=:id AND status='Pending' AND onboarding_status='Approved' AND country IS NOT NULL AND country <> '' AND city IS NOT NULL AND city <> '' AND state IS NOT NULL AND state <> ''", { n: ts(), id });
     await insert('kyc_events', { transporter_id: id, action, from_status: t.kyc_status, to_status: to, reason: nz(reason), user_id: user ? user.id : null, created_at: ts(), updated_at: ts() });
     await audit(user, 'transporter', id, 'kyc_' + action, `${t.kyc_status} → ${to}${reason ? ': ' + reason : ''}`);
   },
   async kyc(id) {
     await S.expiryScan(); const t = await S.get(id);
-    return { transporter: { id: t.id, code: t.code, name: t.name, kyc_status: t.kyc_status, status: t.status }, documents: t.documents, history: await q('SELECT k.*, u.name AS actor FROM kyc_events k LEFT JOIN users u ON u.id=k.user_id WHERE transporter_id=:id ORDER BY k.id DESC', { id }), requiredTypes: S.DOC_TYPES.transporter };
+    return { transporter: { id: t.id, code: t.code, name: t.name, kyc_status: t.kyc_status, onboarding_status: t.onboarding_status, status: t.status }, documents: t.documents, appDocuments: t.profile.app_documents, representative: await (async () => { const r = (await partnerData(id, true)).kycRepresentative; return r && r.name ? { name: r.name, position: r.position || null, id_type: r.id_type || null, id_number: r.id_number || null, date_of_birth: r.date_of_birth || null, phone: r.phone || null } : null; })(), history: await q('SELECT k.*, COALESCE(u.name, CASE WHEN k.action IN (\'submitted\',\'resubmitted\') THEN \'Partner (app)\' END) AS actor FROM kyc_events k LEFT JOIN users u ON u.id=k.user_id WHERE transporter_id=:id ORDER BY k.id DESC', { id }), requiredTypes: (() => { const l = require('../support/PartnerReference').documentTypesFor(t.country).map((x) => x.name); return [...new Set([...l, 'Insurance Document', 'Other Supporting Document'])]; })() };
   },
   async kycAction(id, action, reason, user) {
     const t = await S.get(id); const docs = t.documents; const st = t.kyc_status;
@@ -245,17 +416,31 @@ const S = {
     return S.kyc(id);
   },
   /** Marks documents past expiry, flips Approved KYC to Expired and expires contracts past their end date. */
+  /** App KYC submissions are the source of truth while pending: never leave such a partner Active. */
+  async reconcileApp() {
+    const subs = await q("SELECT transporter_id,status FROM partner_records WHERE kind='kyc_submission' AND scope IS NULL ORDER BY id"); const latest = {}; for (const x of subs) latest[x.transporter_id] = x.status;
+    for (const [tid, st] of Object.entries(latest)) { const k = { pending_review: 'Pending Verification', under_review: 'Under Review' }[st]; if (!k) continue; await run("UPDATE transporters SET kyc_status=:k, status=CASE WHEN status='Active' THEN 'Pending' ELSE status END, updated_at=:n WHERE id=:id AND deleted_at IS NULL AND kyc_status<>'Approved' AND (kyc_status<>:k OR status='Active')", { k, n: ts(), id: tid }); }
+  },
   async expiryScan() {
-    const d = today();
-    await run("UPDATE transporters SET status='Active', updated_at=:n WHERE deleted_at IS NULL AND status='Pending' AND onboarding_status='Approved' AND kyc_status='Approved'", { n: ts() });
+    const d = today(); await S.reconcileApp();
+    await run("UPDATE transporters SET status='Active', updated_at=:n WHERE deleted_at IS NULL AND status='Pending' AND onboarding_status='Approved' AND kyc_status='Approved' AND country IS NOT NULL AND country <> '' AND city IS NOT NULL AND city <> '' AND state IS NOT NULL AND state <> ''", { n: ts() });
     await run("UPDATE partner_documents SET status='Expired', updated_at=:n WHERE deleted_at IS NULL AND expires_on IS NOT NULL AND expires_on < :d AND status IN ('Verified','Pending Verification')", { n: ts(), d });
     for (const r of await q("SELECT DISTINCT d.owner_id AS n FROM partner_documents d JOIN transporters t ON t.id=d.owner_id WHERE d.owner_type='transporter' AND d.status='Expired' AND d.deleted_at IS NULL AND t.kyc_status='Approved'")) await S.kycTransition(r.n, 'Expired', 'document_expired', 'A verified document has expired. Renewal required.', null);
     await run("UPDATE transporter_contracts SET status='Expired', updated_at=:n WHERE deleted_at IS NULL AND status='Active' AND end_date < :d", { n: ts(), d });
   },
+  async alertDocs(s) {
+    const rows = await q("SELECT d.id,d.owner_type,d.owner_id,d.doc_type,d.expires_on,d.status,t.code AS owner_code,t.name AS owner_name FROM partner_documents d LEFT JOIN transporters t ON d.owner_type='transporter' AND t.id=d.owner_id WHERE d.deleted_at IS NULL AND d.expires_on IS NOT NULL AND d.expires_on <= :s ORDER BY d.expires_on LIMIT 200", s);
+    const app = await q("SELECT r.id,r.transporter_id AS owner_id,r.kind,r.status,r.data,t.code AS owner_code,t.name AS owner_name FROM partner_records r JOIN transporters t ON t.id=r.transporter_id WHERE r.kind='document' AND r.status NOT IN ('deleted','superseded') AND t.deleted_at IS NULL");
+    const now = today(); const seen = new Set(); const out = [];
+    const push = (x) => { const key = [x.owner_type, x.owner_id, String(x.doc_type).toLowerCase(), String(x.expires_on).slice(0, 10)].join('|'); if (seen.has(key)) return; seen.add(key); out.push(x); };
+    for (const r of rows) push({ ...r, owner_label: r.owner_code ? r.owner_code + ' · ' + r.owner_name : r.owner_type + ' #' + r.owner_id });
+    for (const r of app) { let d = r.data; if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) { d = {}; } } d = d || {}; const e = d.expiry_date && String(d.expiry_date).slice(0, 10); if (!e || e > s.s) continue; push({ id: r.id, owner_type: 'transporter', owner_id: r.owner_id, doc_type: d.type || 'document', expires_on: e, status: e < now ? 'Expired' : 'Expiring', owner_code: r.owner_code, owner_name: r.owner_name, owner_label: r.owner_code + ' · ' + r.owner_name, source: 'app' }); }
+    return out.sort((a, b) => String(a.expires_on).localeCompare(String(b.expires_on))).slice(0, 100);
+  },
   async alerts() {
     await S.expiryScan(); const s = { s: inDays(30) };
     return {
-      documents: await q('SELECT id,owner_type,owner_id,doc_type,expires_on,status FROM partner_documents WHERE deleted_at IS NULL AND expires_on IS NOT NULL AND expires_on <= :s ORDER BY expires_on LIMIT 50', s),
+      documents: await S.alertDocs(s),
       contracts: await q("SELECT c.id,c.number,c.end_date,c.status,t.name FROM transporter_contracts c JOIN transporters t ON t.id=c.transporter_id WHERE c.deleted_at IS NULL AND c.status IN ('Active','Expired') AND c.end_date <= :s ORDER BY c.end_date LIMIT 50", s),
       insurance: await q('SELECT id,plate,insurance_expiry FROM vehicles WHERE deleted_at IS NULL AND insurance_expiry IS NOT NULL AND insurance_expiry <= :s ORDER BY insurance_expiry LIMIT 50', s),
       licences: await q('SELECT id,name,licence_expiry FROM drivers WHERE deleted_at IS NULL AND licence_expiry IS NOT NULL AND licence_expiry <= :s ORDER BY licence_expiry LIMIT 50', s),
@@ -263,16 +448,25 @@ const S = {
   },
   async kycList(qs) {
     const p = paged(qs); const w = ['t.deleted_at IS NULL', "t.onboarding_status<>'Draft'"]; const r = {};
-    if (qs.kyc) { w.push('t.kyc_status=:k'); r.k = qs.kyc; } if (qs.q) { w.push(L(['t.name', 't.code'])); r.s = like(qs.q); }
-    const total = await cnt(`SELECT COUNT(*) AS n FROM transporters t WHERE ${w.join(' AND ')}`, r);
-    const rows = await q(`SELECT t.id,t.code,t.name,t.kyc_status,t.status,(SELECT COUNT(*) FROM partner_documents d WHERE d.owner_type='transporter' AND d.owner_id=t.id AND d.deleted_at IS NULL) AS docs FROM transporters t WHERE ${w.join(' AND ')} ORDER BY t.id DESC LIMIT ${p.size} OFFSET ${p.off}`, r);
-    return { rows, total, page: p.page, pages: pages(total, p.size), counts: await q("SELECT kyc_status AS status, COUNT(*) AS n FROM transporters WHERE deleted_at IS NULL AND onboarding_status<>'Draft' GROUP BY kyc_status") };
+    if (qs.q) { w.push(L(['t.name', 't.code'])); r.s = like(qs.q); }
+    const all = await q(`SELECT t.id,t.code,t.name,t.kyc_status,t.status,(SELECT COUNT(*) FROM partner_documents d WHERE d.owner_type='transporter' AND d.owner_id=t.id AND d.deleted_at IS NULL) AS docs FROM transporters t WHERE ${w.join(' AND ')} ORDER BY t.id DESC`, r);
+    const statuses = await q("SELECT transporter_id,status FROM partner_records WHERE kind='kyc_submission' AND scope IS NULL ORDER BY id");
+    const docs = await q("SELECT transporter_id,COUNT(*) AS n FROM partner_records WHERE kind='document' AND status NOT IN ('deleted','superseded') GROUP BY transporter_id");
+    const latest = {}; for (const x of statuses) latest[x.transporter_id] = x.status;
+    await S.reconcileApp(); const statusName = (x) => ({ pending_review: 'Pending Verification', under_review: 'Under Review', approved: 'Approved', rejected: 'Rejected' }[x] || null);
+    const mapped = all.map((x) => ({ ...x, kyc_status: statusName(latest[x.id]) || x.kyc_status, docs: Number(x.docs || 0) + Number((docs.find((d) => Number(d.transporter_id) === Number(x.id)) || {}).n || 0) }));
+    const filtered = qs.kyc ? mapped.filter((x) => x.kyc_status === qs.kyc) : mapped;
+    const counts = {}; for (const x of mapped) counts[x.kyc_status] = (counts[x.kyc_status] || 0) + 1;
+    const rows = filtered.slice(p.off, p.off + p.size);
+    return { rows, total: filtered.length, page: p.page, pages: pages(filtered.length, p.size), counts: Object.entries(counts).map(([status, n]) => ({ status, n })) };
   },
 
   // ───────────── Fleet overview
   async fleet(qs) {
     const tid = num(qs.transporter_id); const tw = tid ? ' AND transporter_id=:tid' : ''; const r = { tid };
-    const v = await one(`SELECT COUNT(*) AS total, SUM(CASE WHEN status IN ('Available','On Trip') THEN 1 ELSE 0 END) AS active, SUM(CASE WHEN status='Inactive' THEN 1 ELSE 0 END) AS inactive, SUM(CASE WHEN status='Maintenance' THEN 1 ELSE 0 END) AS maintenance, SUM(CASE WHEN verification_status='Pending' THEN 1 ELSE 0 END) AS pending FROM vehicles WHERE deleted_at IS NULL${tw}`, r);
+    const vrows = await q(`SELECT id,status,verification_status FROM vehicles WHERE deleted_at IS NULL${tw}`, r);
+    const v = { total: vrows.length, active: 0, inactive: 0, maintenance: 0, pending: 0 };
+    for (const row of await Promise.all(vrows.map(effectiveVehicle))) { if (row.verification_status === 'Pending') v.pending++; if (row.status === 'Inactive') v.inactive++; else if (row.status === 'Maintenance') v.maintenance++; else if (row.verification_status === 'Verified' && ['Available', 'On Trip'].includes(row.status)) v.active++; }
     const d = await one(`SELECT COUNT(*) AS total, SUM(CASE WHEN status='Available' THEN 1 ELSE 0 END) AS available FROM drivers WHERE deleted_at IS NULL${tw}`, r);
     return {
       kpis: { transporters: await cnt("SELECT COUNT(*) AS n FROM transporters WHERE deleted_at IS NULL AND onboarding_status<>'Draft'"), vehicles: v.total, active: v.active || 0, inactive: v.inactive || 0, maintenance: v.maintenance || 0, pendingVerification: v.pending || 0, drivers: d.total, availableDrivers: d.available || 0 },
@@ -285,17 +479,24 @@ const S = {
   // ───────────── Vehicles
   VCOLS: ['plate', 'type', 'category', 'manufacturer', 'model', 'fuel_type', 'capacity', 'dimensions', 'engine_no', 'chassis_no', 'insurance_no', 'insurance_expiry', 'fitness_cert', 'fitness_expiry', 'permit_details', 'pollution_cert', 'pollution_expiry', 'location'],
   async vehicles(qs) {
+    await require('./PartnerAppAdmin').healVehicles();
     const w = ['v.deleted_at IS NULL']; const r = {};
     if (qs.q) { w.push(L(['v.plate', 'v.code', 'v.manufacturer', 'v.model'])); r.s = like(qs.q); }
-    for (const c of ['status', 'type', 'transporter_id', 'verification_status']) if (qs[c]) { w.push(`v.${c}=:${c}`); r[c] = qs[c]; }
+    for (const c of ['status', 'type', 'transporter_id']) if (qs[c]) { w.push(`v.${c}=:${c}`); r[c] = qs[c]; }
     if (qs.expiring) { w.push('v.insurance_expiry <= :ex'); r.ex = inDays(30); }
-    const p = paged(qs); const total = await cnt(`SELECT COUNT(*) AS n FROM vehicles v WHERE ${w.join(' AND ')}`, r);
-    const rows = await q(`SELECT v.*, t.name AS transporter_name, t.code AS transporter_code, (SELECT d.name FROM drivers d WHERE d.vehicle_id=v.id AND d.deleted_at IS NULL LIMIT 1) AS driver_name FROM vehicles v LEFT JOIN transporters t ON t.id=v.transporter_id WHERE ${w.join(' AND ')} ORDER BY v.id DESC LIMIT ${p.size} OFFSET ${p.off}`, r);
-    return { rows, total, page: p.page, pages: pages(total, p.size), kpis: (await S.fleet({})).kpis };
+    const p = paged(qs); const sql = `SELECT v.*, t.name AS transporter_name, t.code AS transporter_code, (SELECT d.name FROM drivers d WHERE d.vehicle_id=v.id AND d.deleted_at IS NULL LIMIT 1) AS driver_name FROM vehicles v LEFT JOIN transporters t ON t.id=v.transporter_id WHERE ${w.join(' AND ')} ORDER BY v.id DESC`;
+    if (qs.verification_status) {
+      const all = await q(sql, r); const mappedAll = await Promise.all(all.map(effectiveVehicle)); await enrichVehicles(mappedAll);
+      const filtered = mappedAll.filter((v) => v.verification_status === qs.verification_status);
+      return { rows: filtered.slice(p.off, p.off + p.size), total: filtered.length, page: p.page, pages: pages(filtered.length, p.size), kpis: (await S.fleet({})).kpis };
+    }
+    const total = await cnt(`SELECT COUNT(*) AS n FROM vehicles v WHERE ${w.join(' AND ')}`, r);
+    const rows = await q(`${sql} LIMIT ${p.size} OFFSET ${p.off}`, r); const mapped = await Promise.all(rows.map(effectiveVehicle)); await enrichVehicles(mapped);
+    return { rows: mapped, total, page: p.page, pages: pages(total, p.size), kpis: (await S.fleet({})).kpis };
   },
   async vehicle(id) {
     const v = await one('SELECT v.*, t.name AS transporter_name, t.code AS transporter_code FROM vehicles v LEFT JOIN transporters t ON t.id=v.transporter_id WHERE v.id=:id AND v.deleted_at IS NULL', { id }); if (!v) bad('Vehicle not found.', 404);
-    v.documents = await S.documents('vehicle', id); v.driver = await one('SELECT id,code,name,phone FROM drivers WHERE vehicle_id=:id AND deleted_at IS NULL', { id });
+    v.documents = await S.documents('vehicle', id); Object.assign(v, await effectiveVehicle(v)); await enrichVehicles([v]); v.driver = v.driver_id ? await one('SELECT id,code,name,phone FROM drivers WHERE id=:id AND deleted_at IS NULL', { id: v.driver_id }) : null;
     v.history = await q('SELECT a.*, d.name AS driver_name FROM driver_vehicle_assignments a JOIN drivers d ON d.id=a.driver_id WHERE a.vehicle_id=:id ORDER BY a.id DESC LIMIT 20', { id }); return v;
   },
   async saveVehicle(b, user, id) {
@@ -322,7 +523,7 @@ const S = {
     }
     return S.vehicle(id);
   },
-  async vehicleVerify(id, status, user) { if (!['Verified', 'Pending', 'Rejected'].includes(status)) bad('Invalid verification status.'); await S.vehicle(id); await update('vehicles', id, { verification_status: status, updated_at: ts() }); await audit(user, 'vehicle', id, 'verification_' + status.toLowerCase()); return S.vehicle(id); },
+  async vehicleVerify(id, status, user) { if (!['Verified', 'Pending', 'Rejected'].includes(status)) bad('Invalid verification status.'); await S.vehicle(id); if (status === 'Verified' && !(await verificationEvidence(id))) bad('A vehicle needs at least one verified document before it can be marked Verified.'); await update('vehicles', id, { verification_status: status, updated_at: ts() }); await audit(user, 'vehicle', id, 'verification_' + status.toLowerCase()); return S.vehicle(id); },
   async deleteVehicle(id, user) {
     const v = await S.vehicle(id);
     if (v.driver) bad(`Vehicle ${v.plate} is assigned to ${v.driver.name}. Release the driver first.`, 409);
@@ -335,15 +536,20 @@ const S = {
     const w = ['d.deleted_at IS NULL']; const r = {};
     if (qs.q) { w.push(L(['d.name', 'd.code', 'd.phone', 'd.licence'])); r.s = like(qs.q); }
     for (const c of ['status', 'transporter_id']) if (qs[c]) { w.push(`d.${c}=:${c}`); r[c] = qs[c]; }
-    if (qs.unassigned) w.push('d.vehicle_id IS NULL');
     if (qs.expiring) { w.push('d.licence_expiry <= :ex'); r.ex = inDays(30); }
-    const p = paged(qs); const total = await cnt(`SELECT COUNT(*) AS n FROM drivers d WHERE ${w.join(' AND ')}`, r);
+    const p = paged(qs);
+    if (qs.unassigned) {
+      const all = await q(`SELECT d.*, t.name AS transporter_name, v.plate AS vehicle_plate FROM drivers d LEFT JOIN transporters t ON t.id=d.transporter_id LEFT JOIN vehicles v ON v.id=d.vehicle_id WHERE ${w.join(' AND ')} ORDER BY d.id DESC`, r);
+      const filtered = (await enrichDrivers(all)).filter((d) => !d.vehicle_id);
+      return { rows: filtered.slice(p.off, p.off + p.size), total: filtered.length, page: p.page, pages: pages(filtered.length, p.size), kpis: (await S.fleet({})).kpis };
+    }
+    const total = await cnt(`SELECT COUNT(*) AS n FROM drivers d WHERE ${w.join(' AND ')}`, r);
     const rows = await q(`SELECT d.*, t.name AS transporter_name, v.plate AS vehicle_plate FROM drivers d LEFT JOIN transporters t ON t.id=d.transporter_id LEFT JOIN vehicles v ON v.id=d.vehicle_id WHERE ${w.join(' AND ')} ORDER BY d.id DESC LIMIT ${p.size} OFFSET ${p.off}`, r);
-    return { rows, total, page: p.page, pages: pages(total, p.size), kpis: (await S.fleet({})).kpis };
+    return { rows: await enrichDrivers(rows), total, page: p.page, pages: pages(total, p.size), kpis: (await S.fleet({})).kpis };
   },
   async driver(id) {
-    const d = await one('SELECT d.*, t.name AS transporter_name, v.plate AS vehicle_plate FROM drivers d LEFT JOIN transporters t ON t.id=d.transporter_id LEFT JOIN vehicles v ON v.id=d.vehicle_id WHERE d.id=:id AND d.deleted_at IS NULL', { id }); if (!d) bad('Driver not found.', 404);
-    d.documents = await S.documents('driver', id); d.history = await q('SELECT a.*, v.plate FROM driver_vehicle_assignments a JOIN vehicles v ON v.id=a.vehicle_id WHERE a.driver_id=:id ORDER BY a.id DESC LIMIT 20', { id }); return d;
+    let d = await one('SELECT d.*, t.name AS transporter_name, v.plate AS vehicle_plate FROM drivers d LEFT JOIN transporters t ON t.id=d.transporter_id LEFT JOIN vehicles v ON v.id=d.vehicle_id WHERE d.id=:id AND d.deleted_at IS NULL', { id }); if (!d) bad('Driver not found.', 404);
+    d.documents = await S.documents('driver', id); d = (await enrichDrivers([d]))[0]; d.history = await q('SELECT a.*, v.plate FROM driver_vehicle_assignments a JOIN vehicles v ON v.id=a.vehicle_id WHERE a.driver_id=:id ORDER BY a.id DESC LIMIT 20', { id }); return d;
   },
   async saveDriver(b, user, id) {
     const e = {};
@@ -392,12 +598,14 @@ const S = {
       const v = await one('SELECT * FROM vehicles WHERE id=:id AND deleted_at IS NULL', { id: vehicleId }, t); if (!v) bad('Vehicle not found.', 404);
       if (Number(v.transporter_id) !== Number(d.transporter_id)) bad('The driver and the vehicle belong to different transporters.', 409);
       if (['Maintenance', 'Inactive'].includes(v.status)) bad(`Vehicle ${v.plate} is ${v.status} and cannot be assigned.`, 409);
+      if ((await effectiveVehicle(v)).verification_status !== 'Verified') bad('Verify the vehicle and its documents before assigning it.', 409);
       if (['Inactive', 'Suspended'].includes(d.status)) bad(`Driver ${d.name} is ${d.status} and cannot be assigned.`, 409);
       const other = await one('SELECT id,name FROM drivers WHERE vehicle_id=:v AND id<>:d AND deleted_at IS NULL', { v: vehicleId, d: driverId }, t); if (other) bad(`Vehicle ${v.plate} is already assigned to ${other.name}.`, 409);
       if (Number(d.vehicle_id) === Number(vehicleId)) return;
       if (d.vehicle_id) await run('UPDATE driver_vehicle_assignments SET released_at=:n, updated_at=:n WHERE driver_id=:d AND released_at IS NULL', { n: ts(), d: driverId }, t);
       await update('drivers', driverId, { vehicle_id: vehicleId, updated_at: ts() }, t);
       await insert('driver_vehicle_assignments', { driver_id: driverId, vehicle_id: vehicleId, assigned_at: ts(), assigned_by: user ? user.id : null, created_at: ts(), updated_at: ts() }, t);
+      await partnerVehicleRecord(d, vehicleId, t);
       await audit(user, 'driver', driverId, d.vehicle_id ? 'reassigned' : 'assigned', `${d.name} → ${v.plate}`, t);
     });
     return S.driver(driverId);
@@ -405,7 +613,7 @@ const S = {
   async release(driverId, user) {
     const d = await one('SELECT * FROM drivers WHERE id=:id AND deleted_at IS NULL', { id: driverId }); if (!d) bad('Driver not found.', 404); if (!d.vehicle_id) bad('Driver has no vehicle assigned.', 409);
     if (d.status === 'On Trip') bad('Driver is on a trip. Complete the trip before releasing the vehicle.', 409);
-    await update('drivers', driverId, { vehicle_id: null, updated_at: ts() }); await run('UPDATE driver_vehicle_assignments SET released_at=:n, updated_at=:n WHERE driver_id=:d AND released_at IS NULL', { n: ts(), d: driverId }); await audit(user, 'driver', driverId, 'released', d.name); return S.driver(driverId);
+    await update('drivers', driverId, { vehicle_id: null, updated_at: ts() }); await run('UPDATE driver_vehicle_assignments SET released_at=:n, updated_at=:n WHERE driver_id=:d AND released_at IS NULL', { n: ts(), d: driverId }); await partnerVehicleRecord(d, null); await audit(user, 'driver', driverId, 'released', d.name); return S.driver(driverId);
   },
   async setDriverStatus(id, status, user) { if (!S.DRV_STATUS.includes(status)) bad('Invalid status.'); const d = await S.driver(id); if (['Inactive', 'Suspended'].includes(status) && d.vehicle_id) await S.release(id, user); await update('drivers', id, { status, updated_at: ts() }); await audit(user, 'driver', id, 'status_' + status.toLowerCase().replace(/ /g, '_')); return S.driver(id); },
   async driverVerify(id, status, user) { if (!['Verified', 'Pending', 'Rejected'].includes(status)) bad('Invalid verification status.'); await S.driver(id); await update('drivers', id, { verification_status: status, updated_at: ts() }); await audit(user, 'driver', id, 'verification_' + status.toLowerCase()); return S.driver(id); },

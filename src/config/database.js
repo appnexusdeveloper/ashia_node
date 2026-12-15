@@ -1,4 +1,6 @@
 'use strict';
+// Standalone scripts load this file without src/config: keep the process in the app timezone (UTC) so Date values are never written as local time.
+if (!process.env.TZ) process.env.TZ = process.env.APP_TIMEZONE || 'UTC';
 /**
  * Sequelize connection (port of config/database.php).
  *
@@ -20,7 +22,9 @@ const env = process.env;
 const dialect = (env.DB_DIALECT || env.DB_CONNECTION || 'postgres').trim().toLowerCase().replace(/^pgsql$/, 'postgres');
 // Prefer the provider's pooled URL for app traffic (serverless/hosted Postgres).
 // Fall back to the direct URL, then the individual DB_* settings used locally.
-const databaseUrl = env.DATABASE_URL_POOLED || env.DATABASE_URL || '';
+// In local/dev with DB_HOST set, ignore any DATABASE_URL leaked from the shell/system env so the local DB is used.
+const preferLocalDb = /^(local|dev|development|testing)$/i.test(env.APP_ENV || '') && !!env.DB_HOST;
+const databaseUrl = preferLocalDb ? '' : (env.DATABASE_URL_POOLED || env.DATABASE_URL || '');
 
 const options = { dialect };
 if (dialect === 'sqlite') {
@@ -85,5 +89,15 @@ Sequelize.useCLS(clsNamespace);
 const sequelize = options.url
   ? new Sequelize(options.url, { ...options, url: undefined })
   : new Sequelize(options);
+
+// Sequelize formats a Date given in raw-query replacements with the PROCESS offset, so a server or script running outside UTC stored local time as UTC.
+// Write such values explicitly as UTC (same text Sequelize uses for models: 'YYYY-MM-DD HH:mm:ss.SSS +00:00').
+const utcText = (d) => d.toISOString().replace('T', ' ').replace('Z', ' +00:00');
+const fixDates = (v) => (v instanceof Date ? (Number.isNaN(v.getTime()) ? v : utcText(v)) : Array.isArray(v) ? v.map(fixDates) : v);
+const rawQuery = sequelize.query.bind(sequelize);
+sequelize.query = function query(sql, opts) {
+  if (opts && opts.replacements) { const r = opts.replacements; opts = { ...opts, replacements: Array.isArray(r) ? r.map(fixDates) : Object.fromEntries(Object.entries(r).map(([k, v]) => [k, fixDates(v)])) }; }
+  return rawQuery(sql, opts);
+};
 
 module.exports = { dialect, options, sequelize, Sequelize, Op, clsNamespace };

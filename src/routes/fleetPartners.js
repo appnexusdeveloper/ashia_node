@@ -6,6 +6,7 @@ const portalAccess = require('../middleware/PortalAccess');
 const Gate = require('../policies/gate');
 const Access = require('../support/Access');
 const F = require('../services/FleetPartners');
+const PA = require('../services/PartnerAppAdmin');
 
 const r = express.Router();
 const ok = (res, data, status = 200) => res.status(status).json({ success: true, data });
@@ -29,6 +30,7 @@ r.get('/fleet', h((req) => F.fleet(req.query)));
 
 // transporters
 r.get('/transporters', h((req) => F.list(req.query)));
+r.put('/transporters/:id/lanes', W, h((req) => F.saveLanes(id(req), B(req).lanes)));
 r.post('/transporters', W, h((req) => F.save(B(req), req.user), 201));
 r.get('/transporters/export/:fmt', async (req, res) => {
   try {
@@ -56,8 +58,14 @@ r.delete('/transporters/:id', DEL, h((req) => F.remove(id(req), req.user)));
 r.get('/transporters/:id/profile', h((req) => F.profile(id(req), seesBank(req.user))));
 r.post('/transporters/:id/status', W, h((req) => F.setStatus(id(req), B(req).status, B(req).reason, req.user)));
 r.post('/transporters/:id/onboarding', W, h((req) => F.decideOnboarding(id(req), B(req).decision, B(req).reason, req.user)));
-r.get('/transporters/:id/kyc', h((req) => F.kyc(id(req))));
-r.post('/transporters/:id/kyc', W, h((req) => F.kycAction(id(req), B(req).action, B(req).reason, req.user)));
+r.get('/transporters/:id/kyc', h(async (req) => { const k = await F.kyc(id(req)); k.appDocuments = await PA.documents(id(req)); return k; }));
+r.post('/transporters/:id/kyc', W, h(async (req) => ((await PA.count(id(req))) && !['submit'].includes(B(req).action) ? (await PA.kycAction(id(req), B(req).action, B(req).reason, req.user), (await (async () => { const k = await F.kyc(id(req)); k.appDocuments = await PA.documents(id(req)); return k; })())) : F.kycAction(id(req), B(req).action, B(req).reason, req.user))));
+r.get('/transporters/:id/app-documents', h((req) => PA.documents(id(req))));
+r.patch('/transporters/:id/app-documents/:doc', W, h((req) => PA.decide(id(req), req.params.doc, B(req).status === 'Verified' ? 'approve' : B(req).decision || B(req).status, B(req).reason, req.user)));
+r.patch('/transporters/:id/payout-accounts/:acc', W, h((req) => PA.payoutDecide(id(req), req.params.acc, B(req).decision || B(req).status, B(req).reason || B(req).note, req.user)));
+r.post('/transporters/:id/payout-accounts/:acc/reveal', W, h((req) => { if (!seesBank(req.user)) { const e = new Error('Only super admin or finance can reveal account numbers.'); e.status = 403; throw e; } return PA.payoutReveal(id(req), req.params.acc, req.user, B(req).purpose); }));
+r.delete('/transporters/:id/app-documents/:doc', DEL, h((req) => PA.purge(id(req), req.params.doc, req.user)));
+r.get('/app-documents/:doc/file', async (req, res) => { try { const { f, abs } = await PA.file(Number(req.query.transporter_id), req.params.doc); res.setHeader('Content-Type', f.mime || 'application/octet-stream'); res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename="${String(f.name || 'file').replace(/"/g, '')}"`); res.sendFile(abs); } catch (e) { res.status(e.status || 500).json({ success: false, message: e.message }); } });
 r.get('/transporters/:id/fleet', h((req) => F.fleet({ transporter_id: id(req) })));
 r.get('/transporters/:id/vehicles', h((req) => F.vehicles({ ...req.query, transporter_id: id(req) })));
 r.get('/transporters/:id/drivers', h((req) => F.drivers({ ...req.query, transporter_id: id(req) })));
@@ -88,6 +96,9 @@ r.get('/documents/:id/file', async (req, res) => {
 r.get('/vehicles', h((req) => F.vehicles(req.query)));
 r.post('/vehicles', W, h((req) => F.saveVehicle(B(req), req.user), 201));
 r.get('/vehicles/:id', h((req) => F.vehicle(id(req))));
+r.get('/vehicles/:id/app-documents', h((req) => PA.vehicleDocuments(id(req))));
+r.patch('/vehicles/:id/app-documents/:doc', W, h((req) => PA.vehicleDecide(id(req), req.params.doc, B(req).decision || B(req).status, B(req).reason, req.user)));
+r.get('/vehicle-app-documents/:doc/file', async (req, res) => { try { const { f, abs } = await PA.vehicleFile(Number(req.query.vehicle_id), req.params.doc); res.setHeader('Content-Type', f.mime || 'application/octet-stream'); res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Content-Disposition', `${req.query.download ? 'attachment' : 'inline'}; filename="${String(f.name || 'file').replace(/"/g, '')}"`); res.sendFile(abs); } catch (e) { res.status(e.status || 500).json({ success: false, message: e.message }); } });
 r.put('/vehicles/:id', W, h((req) => F.saveVehicle(B(req), req.user, id(req))));
 r.post('/vehicles/:id/verification', W, h((req) => F.vehicleVerify(id(req), B(req).status, req.user)));
 r.delete('/vehicles/:id', DEL, h((req) => F.deleteVehicle(id(req), req.user)));

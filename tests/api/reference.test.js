@@ -47,16 +47,8 @@ test.before(async () => {
 test.after(async () => { server.close(); await models.sequelize.close(); });
 
 test('reference screens start empty (no demo rows) and KPIs follow user entries', async () => {
-  let page = await html('/admin/payments/wallet-admin');
-  assert.equal(kpi(page, 'Active Wallets'), '0'); assert.equal(kpi(page, 'Total Balance'), '0');
-  const before = await sql("SELECT COUNT(*) AS c FROM dataset_records WHERE dataset = 'wallets'"); assert.equal(Number(before[0].c), 0, 'no sample rows were inserted');
-
-  // wallets: [Owner, Wallet ID, Balance, Top-ups (30d), Last Activity, Status]
-  await post('/admin/data/wallets', F(['Acme Ltd', 'W-1', '1500', '400', off(0), 'Active']));
-  await post('/admin/data/wallets', F(['Beta SARL', 'W-2', '2500', '100', off(0), 'Active']));
-  await post('/admin/data/wallets', F(['Gamma', 'W-3', '999', '0', off(-5), 'Frozen']));
-  page = await html('/admin/payments/wallet-admin');
-  assert.equal(kpi(page, 'Active Wallets'), '2'); assert.equal(kpi(page, 'Total Balance'), '4,999'); assert.equal(kpi(page, 'Frozen'), '1'); assert.equal(kpi(page, 'Top-ups (30d)'), '500');
+  // wallets are real tables now (payments/wallet-admin redirects to /payments/wallets; covered by wallet_flow.test.js)
+  let page;
 
   // taxes: [Tax, Rate, Applies To, Effective, Status]; currencies; api keys
   await post('/admin/data/taxes', F(['VAT', '19.25%', 'All services', off(-100), 'Active']));
@@ -82,9 +74,9 @@ test('finance figures come from invoices, payouts and expenses', async () => {
   const c = await models.Customer.create({ code: 'R' + u, name: 'Fin Cust ' + u, phone: '+237600000999', city: 'Douala', kyc_status: 'Verified', status: 'Active' });
   const sh = await models.Shipment.create({ number: 'TRP-R' + u, customer_id: c.id, service: 'Road Freight', origin: 'A', destination: 'B', value: 1, status: 'Delivered' });
   await models.sequelize.query('INSERT INTO invoices (number, customer_id, shipment_id, issued_on, due_on, amount, paid, created_at, updated_at) VALUES (:n, :c, :s, :d, :due, 1000000, 0, :t, :t)', { replacements: { n: 'INV-R' + u, c: c.id, s: sh.id, d: off(-60), due: off(-45), t: now } });
-  const revenue = Number((await sql('SELECT COALESCE(SUM(amount), 0) AS v FROM invoices'))[0].v);
+  const revenue = Number((await sql('SELECT COALESCE(SUM(amount), 0) AS v FROM invoices WHERE deleted_at IS NULL'))[0].v);
   const page = await html('/admin/reports/revenue-reports');
-  const payouts = Number((await sql('SELECT COALESCE(SUM(gross - commission), 0) AS v FROM transporter_payouts'))[0].v) + Number((await sql('SELECT COALESCE(SUM(allowance + bonus), 0) AS v FROM driver_payouts'))[0].v);
+  const payouts = Number((await sql('SELECT COALESCE(SUM(gross - commission), 0) AS v FROM transporter_payouts WHERE deleted_at IS NULL'))[0].v) + Number((await sql('SELECT COALESCE(SUM(allowance + bonus), 0) AS v FROM driver_payouts WHERE deleted_at IS NULL'))[0].v);
   assert.equal(Number(kpi(page, 'Gross Profit').replace(/,/g, '')), Math.round(revenue - payouts), 'currency KPIs display rounded whole-unit XAF amounts');
   const rp = await html('/admin/finance/receivables-payables');
   assert.ok(/\d+(\.\d)? d/.test(kpi(rp, 'DSO')), 'DSO computed from receivables and recent revenue');

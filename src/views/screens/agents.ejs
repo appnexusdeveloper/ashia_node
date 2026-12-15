@@ -1,0 +1,10 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1 id="ia-title"><%= screen.title %></h1><p><%= screen.desc %></p></div><div class="ph-actions" id="ia-actions"></div></div>
+<link rel="stylesheet" href="/ia/ia.css?v=1">
+<div id="ia-root" data-slug="<%= slug %>" data-id="<%= sid || '' %>" data-mode="<%= mode || 'list' %>" data-base="/admin/api/international-agents" data-token="<%= csrf_token() %>"><div class="ia-empty">Loading…</div></div>
+<div class="ia-toast" id="ia-toast"></div>
+<script src="/ia/ia.js?v=5"></script>
+<% __output = end(__output) %>

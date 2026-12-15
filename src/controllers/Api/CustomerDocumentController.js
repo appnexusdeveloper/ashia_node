@@ -167,10 +167,19 @@ module.exports = {
   // ── shipment documents / downloads ──
   shipmentDocuments: wrap(async (req, res, c) => {
     const s = await one('SELECT * FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idOf(req), c: c.id }); if (!s) throw new ApiError(404, 'Shipment not found.');
-    const docs = []; if (s.pod_path) docs.push({ id: `pod-${s.id}`, name: 'Proof of delivery', type: 'pod' });
-    if (s.booking_id) { const b = await one('SELECT id, number FROM bookings WHERE id=:i', { i: s.booking_id }); if (b) docs.push({ id: `booking-${b.id}`, name: `Booking ${b.number}`, type: 'booking_pdf' }); }
-    const inv = await one('SELECT id, number FROM invoices WHERE shipment_id=:i AND customer_id=:c AND deleted_at IS NULL', { i: s.id, c: c.id }); if (inv) docs.push({ id: `invoice-${inv.id}`, name: `Invoice ${inv.number}`, type: 'invoice_pdf' });
-    if (s.booking_id) for (const f of await q('SELECT f.id, f.original_name, f.doc_type, f.kind FROM draft_files f JOIN booking_drafts d ON d.id=f.draft_id WHERE d.booking_id=:b', { b: s.booking_id })) docs.push({ id: `file-${f.id}`, name: f.original_name, type: f.doc_type || f.kind });
+    // every item has the same keys (null when unknown): id, name, type, file_name, mime_type, size, created_at; the proof of delivery also carries who received it and when
+    const item = (o) => ({ file_name: null, mime_type: null, size: null, created_at: null, ...o });
+    const iso = (v) => { if (!v) return null; const d = new Date(v); return Number.isNaN(d.getTime()) ? null : d.toISOString(); };
+    const docs = [];
+    if (s.pod_path) {
+      const f = await one("SELECT original_name, mime, size, created_at FROM shipment_documents WHERE shipment_id=:i AND doc_type='Proof of Delivery' ORDER BY id DESC", { i: s.id }).catch(() => null);
+      const p = await one('SELECT receiver_name, receiver_phone, delivered_at FROM shipment_proof_of_deliveries WHERE shipment_id=:i ORDER BY id DESC', { i: s.id }).catch(() => null);
+      docs.push(item({ id: `pod-${s.id}`, name: 'Proof of delivery', type: 'pod', file_name: f ? f.original_name : null, mime_type: f ? f.mime : (/\.pdf$/i.test(s.pod_path) ? 'application/pdf' : null), size: f && f.size != null ? Number(f.size) : null, created_at: iso(f ? f.created_at : s.delivered_at),
+        receiver_name: s.receiver_name || (p && p.receiver_name) || null, receiver_phone: s.receiver_phone || (p && p.receiver_phone) || null, delivered_at: iso(s.delivered_at || (p && p.delivered_at)) }));
+    }
+    if (s.booking_id) { const b = await one('SELECT id, number, created_at FROM bookings WHERE id=:i', { i: s.booking_id }); if (b) docs.push(item({ id: `booking-${b.id}`, name: `Booking ${b.number}`, type: 'booking_pdf', mime_type: 'application/pdf', created_at: iso(b.created_at) })); }
+    const inv = await one('SELECT id, number, created_at FROM invoices WHERE shipment_id=:i AND customer_id=:c AND deleted_at IS NULL', { i: s.id, c: c.id }); if (inv) docs.push(item({ id: `invoice-${inv.id}`, name: `Invoice ${inv.number}`, type: 'invoice_pdf', mime_type: 'application/pdf', created_at: iso(inv.created_at) }));
+    if (s.booking_id) for (const f of await q('SELECT f.* FROM draft_files f JOIN booking_drafts d ON d.id=f.draft_id WHERE d.booking_id=:b', { b: s.booking_id })) docs.push(item({ id: `file-${f.id}`, name: f.original_name, type: f.doc_type || f.kind, file_name: f.original_name, mime_type: f.mime || f.mime_type || null, size: f.size != null ? Number(f.size) : null, created_at: iso(f.created_at) }));
     ok(res, docs);
   }),
 

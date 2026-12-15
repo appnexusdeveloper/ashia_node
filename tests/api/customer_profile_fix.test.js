@@ -76,7 +76,7 @@ test('verification submit: replaces note, status Pending', async () => {
   r = await api('GET', '/customer/verification/submit', { token: A }); assert.equal(r.body.data.status, 'Pending'); assert.equal(r.body.data.note, null);
 });
 test('addresses: aliases in, address_lines out, E.164, instructions, geo', async () => {
-  let r = await api('POST', '/customer/addresses', { token: A, body: { label: 'Karan', type: 'pickup', country_code: 'IN', city: 'Nagpur', address_lines: 'Plot 4, MIDC Road', line1: 'Plot 4, MIDC Road', address: 'Plot 4, MIDC Road', contact_name: 'Karan', contact_phone: '916617789745', instructions: 'Gate 2' } });
+  let r = await api('POST', '/customer/addresses', { token: A, body: { label: 'Karan', type: 'pickup', country_code: 'IN', city: 'Nagpur', address_lines: 'Plot 4, MIDC Road', line1: 'Plot 4, MIDC Road', address: 'Plot 4, MIDC Road', contact_name: 'Karan', contact_phone: '+916617789745', instructions: 'Gate 2' } });
   assert.equal(r.status, 201, JSON.stringify(r.body)); const id = r.body.data.id; assert.equal(r.body.data.address_lines, 'Plot 4, MIDC Road');
   r = await api('GET', '/customer/addresses', { token: A }); const a = r.body.data.find((x) => x.id === id);
   assert.equal(a.address_lines, 'Plot 4, MIDC Road'); assert.equal(a.contact_phone, '+916617789745'); assert.equal(a.instructions, 'Gate 2'); assert.equal(a.country_code, 'IN'); assert.equal(a.type, 'pickup');

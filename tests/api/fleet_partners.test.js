@@ -82,16 +82,48 @@ test('onboarding approval does not verify KYC; KYC reject needs reason; approve 
 test('vehicles and drivers link to the transporter; assignment conflicts blocked', async () => {
   let r = await api('POST', '/vehicles', { transporter_id: tid, plate: `LT ${stamp} FP`, type: 'Flatbed', insurance_expiry: '2030-01-01' }); assert.equal(r.s, 201); vid = r.d.id;
   r = await api('POST', '/vehicles', { transporter_id: tid, plate: `lt ${stamp} fp`, type: 'Flatbed' }); assert.equal(r.s, 409, 'duplicate plate');
-  r = await api('POST', '/drivers', { transporter_id: tid, name: 'Drv One', phone: `+2377${stamp}`, licence: `DL${stamp}`, licence_expiry: '2030-01-01', vehicle_id: vid }); assert.equal(r.s, 201); did = r.d.id; assert.equal(r.d.vehicle_id, vid);
+  r = await api('POST', '/drivers', { transporter_id: tid, name: 'Drv One', phone: `+2377${stamp}`, licence: `DL${stamp}`, licence_expiry: '2030-01-01' }); assert.equal(r.s, 201); did = r.d.id;
   r = await api('POST', '/drivers', { transporter_id: tid, name: 'Drv Two', phone: `+2378${stamp}`, licence: `DM${stamp}`, licence_expiry: '2030-01-01' }); const d2 = r.d.id;
-  r = await api('POST', `/drivers/${d2}/assign`, { vehicle_id: vid }); assert.equal(r.s, 409, 'vehicle already assigned');
-  r = await api('DELETE', `/vehicles/${vid}`); assert.equal(r.s, 409, 'cannot delete assigned vehicle');
+  r = await api('POST', `/drivers/${did}/assign`, { vehicle_id: vid }); assert.equal(r.s, 409, 'unverified vehicle cannot be assigned');
   const p = (await api('GET', `/transporters/${tid}/profile`)).d; assert.equal(p.vehicles.length, 1); assert.equal(p.drivers.length, 2);
   const f = (await api('GET', `/transporters/${tid}/fleet`)).d; assert.equal(f.kpis.vehicles, 1); assert.equal(f.kpis.drivers, 2);
+  r = await api('POST', `/vehicles/${vid}/verification`, { status: 'Verified' }); assert.equal(r.s, 422, 'verification requires verified document evidence');
+  await upload('vehicle', vid, 'Registration Certificate'); const vehicleDoc = (await api('GET', `/vehicles/${vid}`)).d.documents[0];
+  await api('PATCH', `/documents/${vehicleDoc.id}`, { status: 'Verified' });
   r = await api('POST', `/vehicles/${vid}/verification`, { status: 'Verified' }); assert.equal(r.s, 200);
+  r = await api('POST', `/drivers/${did}/assign`, { vehicle_id: vid }); assert.equal(r.s, 200);
+  r = await api('POST', `/drivers/${d2}/assign`, { vehicle_id: vid }); assert.equal(r.s, 409, 'vehicle already assigned');
+  r = await api('DELETE', `/vehicles/${vid}`); assert.equal(r.s, 409, 'cannot delete assigned vehicle');
   r = await api('POST', `/drivers/${did}/release`); assert.equal(r.s, 200); r = await api('POST', `/drivers/${d2}/assign`, { vehicle_id: vid }); assert.equal(r.s, 200, 'reassign after release');
   r = await api('PUT', `/vehicles/${vid}`, { transporter_id: tid, plate: `LT ${stamp} FP`, type: 'Flatbed', status: 'Maintenance' }); assert.equal(r.s, 200);
   assert.equal((await api('GET', `/transporters/${tid}/fleet`)).d.kpis.maintenance, 1, 'fleet overview updates');
+});
+
+test('Admin contract reads app profile, payout, driver detail and assignment records safely', async () => {
+  const P = models.PartnerRecord;
+  await P.create({ transporter_id: tid, kind: 'profile_company', data: { name: 'App Test Company', registration_number: 'APP-REG-1', business_type: 'sarl', tax_id: 'APP-TAX' } });
+  await P.create({ transporter_id: tid, kind: 'profile_address', data: { address: 'App Road', city: 'Douala', country: 'CM', phone: '+237600000000' } });
+  await P.create({ transporter_id: tid, kind: 'profile_services', data: { services: ['general_cargo'], coverage: 'domestic', fleet_size: 2 } });
+  await P.create({ transporter_id: tid, kind: 'payout_account', status: 'active', data: { type: 'bank', bank: 'afriland', account_name: 'Test Account', account_number: '998877665544', is_default: true } });
+  await P.create({ transporter_id: tid, kind: 'kyc_submission', status: 'pending_review', data: {} });
+  await P.create({ transporter_id: tid, kind: 'document', status: 'pending_review', data: { type: 'business_registration', expiry_date: '2032-01-01' } });
+  await P.create({ transporter_id: tid, kind: 'driver_info', scope: 'driver', ref_id: did, data: { licence_expiry: '2031-04-05' } });
+  await P.create({ transporter_id: tid, kind: 'driver_vehicle', scope: 'driver', ref_id: did, status: 'assigned', data: { vehicle_id: vid } });
+  const F = require('../../src/services/FleetPartners');
+  const profile = await F.profile(tid, false); const T = profile.transporter;
+  assert.equal(T.company_name, 'App Test Company'); assert.equal(T.profile.business_reg_no, 'APP-REG-1'); assert.equal(T.address, 'App Road'); assert.equal(T.profile.bank_name, 'Afriland First Bank');
+  assert.equal(T.profile.bank_account, '•••• 5544'); assert.equal(T.profile.payout_accounts[0].account_number, '****5544');
+  assert.equal(T.kyc_status, 'Pending Verification'); assert.equal(T.profile.app_documents[0].type, 'business_registration');
+  assert.ok((await F.kycList({ kyc: 'Pending Verification' })).rows.some((x) => x.id === tid));
+  assert.equal(profile.drivers.find((d) => d.id === did).licence_expiry, '2031-04-05');
+  assert.equal(profile.drivers.find((d) => d.id === did).vehicle_id, vid);
+  assert.equal((await F.drivers({ transporter_id: tid })).rows.find((d) => d.id === did).vehicle_plate, `LT ${stamp} FP`);
+  assert.equal((await F.vehicles({ transporter_id: tid })).rows.find((v) => v.id === vid).verification_status, 'Verified');
+  const vd = await P.create({ transporter_id: tid, kind: 'vehicle_document', scope: 'vehicle', ref_id: vid, status: 'pending_review', data: { type: 'insurance', expiry_date: '2032-01-01', files: [] } });
+  assert.ok((await api('GET', `/vehicles/${vid}/app-documents`)).d.some((x) => x.id === vd.id), 'Admin vehicle view receives app documents');
+  assert.equal((await api('PATCH', `/vehicles/${vid}/app-documents/${vd.id}`, { decision: 'verify' })).s, 200);
+  assert.equal((await P.findByPk(vd.id)).status, 'approved', 'Admin verification is persisted on the app document');
+  assert.equal((await api('POST', `/vehicles/${vid}/verification`, { status: 'Verified' })).s, 200, 'verified app document is accepted as evidence');
 });
 
 test('contracts, commissions, performance and rating', async () => {
@@ -140,4 +172,19 @@ test('delivery event creates the commission and feeds performance (real event pa
   let r = await api('POST', `/commissions/${c[0].id}/status`, { status: 'Paid' }); assert.equal(r.s, 409, 'must be approved first');
   r = await api('POST', `/commissions/${c[0].id}/status`, { status: 'Approved' }); assert.equal(r.s, 200); r = await api('POST', `/commissions/${c[0].id}/status`, { status: 'Paid' }); assert.equal(r.d.status, 'Paid');
   r = await api('POST', `/transporters/${tid}/ratings`, { rating: 5, shipment_id: ship.id }); assert.equal(r.s, 201); r = await api('POST', `/transporters/${tid}/ratings`, { rating: 5, shipment_id: ship.id }); assert.equal(r.s, 409, 'shipment rated once');
+});
+
+test('onboarding approval: admin-created partner goes Active, app sign-up waits for KYC approval', async () => {
+  const mk = async (suffix) => {
+    let r = await api('POST', '/transporters', { ...base1, name: `OB ${suffix} ${stamp}`, company_name: `OB Co ${suffix} ${stamp}`, email: `ob${suffix}${stamp}@example.com`, phone: `+2376${stamp.slice(1)}${suffix}`, business_reg_no: `RC-OB${suffix}-${stamp}`, reg_step: 2 });
+    assert.equal(r.s, 201, JSON.stringify(r.j)); const id = r.d.id;
+    assert.equal((await upload('transporter', id, 'Business Registration Certificate', '2030-01-01')).s, 201);
+    r = await api('PUT', `/transporters/${id}`, { ...base1, name: `OB ${suffix} ${stamp}`, company_name: `OB Co ${suffix} ${stamp}`, email: `ob${suffix}${stamp}@example.com`, phone: `+2376${stamp.slice(1)}${suffix}`, business_reg_no: `RC-OB${suffix}-${stamp}`, submit: true });
+    assert.equal(r.s, 200, JSON.stringify(r.j)); return id;
+  };
+  const adminId = await mk(1); let r = await api('POST', `/transporters/${adminId}/onboarding`, { decision: 'approve' });
+  assert.equal(r.d.onboarding_status, 'Approved'); assert.equal(r.d.status, 'Active', 'admin-created partner keeps current behaviour');
+  const appId = await mk(2); await models.PartnerRecord.create({ transporter_id: appId, kind: 'registration', status: 'pending_review', data: {} });
+  r = await api('POST', `/transporters/${appId}/onboarding`, { decision: 'approve' });
+  assert.equal(r.d.onboarding_status, 'Approved'); assert.equal(r.d.status, 'Pending', 'app sign-up is not Active before KYC approval');
 });

@@ -174,6 +174,24 @@ test('tracking: manual events are stored, validated and update current location'
   assert.equal((await api('POST', `/${ids.a}/tracking`, { location: 'X' })).s, 409, 'delivered shipments take no tracking');
 });
 
+test('maps: status update takes coordinates, QA position simulator, live cutoff setting', async () => {
+  let r = await api('GET', '/tracking-settings'); assert.equal(r.s, 200); assert.equal(r.d.live_seconds, 120);
+  assert.equal((await api('PUT', '/tracking-settings', { live_seconds: 5 })).s, 422); assert.equal((await api('PUT', '/tracking-settings', { live_seconds: 'x' })).s, 422);
+  r = await api('PUT', '/tracking-settings', { live_seconds: 90 }); assert.equal(r.s, 200); assert.equal((await api('GET', '/tracking-settings')).d.live_seconds, 90);
+  // status update: both or neither coordinate, within range
+  r = await api('PATCH', `/${ids.b}/status`, fd({ status: 'In Transit', latitude: '95', longitude: '9' }), true); assert.equal(r.s, 422); assert.ok(r.j.errors.latitude);
+  r = await api('PATCH', `/${ids.b}/status`, fd({ status: 'In Transit', latitude: '4.05' }), true); assert.equal(r.s, 422); assert.ok(r.j.errors.longitude);
+  // simulator validation
+  assert.equal((await api('POST', `/${ids.b}/simulate-position`, {})).s, 422);
+  assert.equal((await api('POST', `/${ids.b}/simulate-position`, { latitude: 4, longitude: 9, recorded_at: new Date(Date.now() + 36e5).toISOString() })).s, 422);
+  r = await api('POST', `/${ids.b}/simulate-position`, { latitude: 4.05, longitude: 9.7 });
+  if (r.s === 201) {
+    assert.equal(r.d.freshness, 'live'); assert.equal(r.d.live_seconds, 90);
+    r = await api('POST', `/${ids.b}/simulate-position`, { latitude: 4.06, longitude: 9.71, recorded_at: new Date(Date.now() - 600e3).toISOString() }); assert.equal(r.s, 201); assert.equal(r.d.freshness, 'stale');
+    const t = (await api('GET', `/${ids.b}/tracking`)).d; assert.ok(t.events.some((e) => e.event_type === 'GPS Position' && Number(e.latitude) === 4.05));
+  } else assert.equal(r.s, 409, 'no dispatch yet: clear error, not a 500');
+  assert.equal((await api('POST', `/${ids.a}/simulate-position`, { latitude: 4, longitude: 9 })).s, 409, 'delivered shipment takes no position');
+});
 test('cancellation: reasons, approval workflow, refund flag, reopen authorisation', async () => {
   const mk = async () => (await api('POST', '', body())).d.id;
   const c1 = await mk(); let r = await api('POST', `/${c1}/cancel`, fd({ reason: 'Bogus' }), true); assert.equal(r.s, 422);

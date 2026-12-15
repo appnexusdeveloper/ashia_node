@@ -22,10 +22,10 @@ function verifyAccess(token) {
   try { const c = JSON.parse(Buffer.from(p[1], 'base64url').toString()); return c.exp > Date.now() / 1000 ? c : null; } catch (_) { return null; }
 }
 const newRefresh = () => crypto.randomBytes(40).toString('base64url');
-// TESTING: all OTPs (email/phone verify, reset, 2FA, delivery) are the fixed code below.
-// Set STATIC_OTP=off in .env to restore random codes before going live.
-const STATIC_OTP = '123456';
-const newOtp = () => process.env.STATIC_OTP === 'off' ? String(crypto.randomInt(0, 1000000)).padStart(6, '0') : STATIC_OTP;
+// Random 6-digit OTPs; OTP_STATIC=true (dev/test, never production) makes them the fixed code from support/StaticOtp.
+
+const StaticOtp = require('../support/StaticOtp');
+const newOtp = () => (StaticOtp.enabled() ? StaticOtp.CODE : String(crypto.randomInt(0, 1000000)).padStart(6, '0'));
 const _randomOtp = () => String(crypto.randomInt(0, 1000000)).padStart(6, '0');
 
 module.exports = { ACCESS_TTL, REFRESH_TTL, signAccess, verifyAccess, newRefresh, newOtp, sha };

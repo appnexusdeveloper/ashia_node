@@ -48,6 +48,7 @@ test('fixed pricing: no quote, requires_quote false', async () => {
 test('manual pricing: quote request is created, priced by staff, accepted, paid -> booking Confirmed', async () => {
   const r = await submitDraft(A, false); assert.equal(r.status, 201, JSON.stringify(r.body)); const bk = r.body.data;
   assert.equal(bk.requires_quote, true); assert.ok(bk.quote_id); assert.equal(bk.quote.status, 'Under Review');
+  assert.equal(Number((await models.sequelize.query('SELECT COUNT(*) n FROM invoices WHERE booking_id=:b AND deleted_at IS NULL', { replacements: { b: bk.id }, type: 'SELECT' }))[0].n), 0, 'quotation-required bookings do not receive an invoice until priced and accepted');
   const list = await api('GET', '/quotes', { token: A }); const qt = list.body.data.items.find((x) => x.id === bk.quote_id); assert.ok(qt, 'quote is in GET /quotes');
   assert.equal(qt.status, 'Under Review'); assert.equal(qt.booking_id, bk.id); assert.equal(qt.booking_no, bk.number); assert.equal(qt.origin, 'Douala'); assert.equal(qt.destination, 'Yaoundé'); assert.equal(qt.cargo.description, 'Rice bags'); assert.equal(qt.currency, 'XAF');
   assert.equal((await api('GET', '/quotes', { token: B })).body.data.items.length, 0, 'other customers do not see it');

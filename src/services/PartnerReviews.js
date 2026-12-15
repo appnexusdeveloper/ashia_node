@@ -33,7 +33,7 @@ async function decide(id, decision, reason, actor) {
   const meta = { decided_by: actor ? actor.id : null, decided_at: new Date().toISOString(), ...(approve ? {} : { rejection_reason: reason }) };
   let status = approve ? cfg.ok : 'rejected'; const patch = { ...data, ...meta };
 
-  if (r.kind === 'registration' && approve) { await t.update({ status: 'Active' }); if (t.user_id) await User.update({ partner_status: 'approved' }, { where: { id: t.user_id } }); }
+  if (r.kind === 'registration' && approve) { const gaps = require('./FleetPartners').addressGaps(t); if (gaps.length) throw fail(`Complete the address step before approving or activating this transporter. Missing: ${gaps.join(', ')}.`, 422); await t.update({ status: 'Active', onboarding_status: 'Approved' }); if (t.user_id) await User.update({ partner_status: 'approved' }, { where: { id: t.user_id } }); }
   if (r.kind === 'kyc_submission') for (const d of await P.findAll({ where: { transporter_id: t.id, kind: 'document', status: 'pending_review' } })) await d.update({ status: approve ? 'approved' : 'rejected', data: { ...J(d.data), ...(approve ? {} : { rejection_reason: reason }) } });
   if (cfg.verify) { status = r.status; patch.verification = approve ? 'verified' : 'failed'; patch.verification_note = approve ? null : reason; }
   if (r.kind === 'deactivation' && approve) {

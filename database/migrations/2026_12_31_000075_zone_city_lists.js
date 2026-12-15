@@ -1,0 +1,14 @@
+'use strict';
+
+/** Operational zones carry the full list of cities they cover (comma-separated in operational_zones.city). */
+const Z = {"Cameroon":{"Adamawa":"Ngaoundéré, Meiganga, Tibati, Banyo, Tignère, Bélel, Mbé, Ngaoundal","Centre":"Yaoundé, Mbalmayo, Bafia, Obala, Mbandjock, Nanga-Eboko, Akonolinga, Eseka, Monatélé, Ntui, Mfou, Saa","East":"Bertoua, Batouri, Abong-Mbang, Yokadouma, Belabo, Garoua-Boulaï, Lomié, Doumé","Far North":"Maroua, Kousséri, Mokolo, Yagoua, Mora, Kaélé, Bogo, Guidiguis, Maga, Tokombéré","Littoral":"Douala, Nkongsamba, Edéa, Loum, Yabassi, Mbanga, Manjo, Dibombari, Penja, Melong","North":"Garoua, Guider, Poli, Tcholliré, Figuil, Rey-Bouba, Pitoa, Lagdo, Touboro","North-West":"Bamenda, Kumbo, Wum, Mbengwi, Ndop, Nkambé, Fundong, Bafut, Batibo","South":"Ebolowa, Kribi, Sangmélima, Ambam, Campo, Lolodorf, Djoum, Mvangan, Zoétélé","South-West":"Buea, Limbe, Kumba, Tiko, Mamfe, Muyuka, Mundemba, Bangem, Idenau, Fontem","West":"Bafoussam, Dschang, Foumban, Mbouda, Bafang, Bangangté, Foumbot, Bandjoun, Bazou, Baham"},"Central African Republic":{"Bangui":"Bangui, Bégoua, Bimbo-Gare","Ombella-M'Poko":"Bimbo, Boali, Bossembélé, Damara, Yaloké, Bogangolo","Lobaye":"Mbaïki, Boda, Mongoumba, Boganangone","Mambéré-Kadéï":"Berbérati, Carnot, Gamboula, Amada-Gaza","Nana-Mambéré":"Bouar, Baoro, Abba, Baboua","Sangha-Mbaéré":"Nola, Bayanga, Salo","Ouham":"Bossangoa, Batangafo, Bouca","Ouham-Pendé":"Bozoum, Paoua, Bocaranga, Koui","Kémo":"Sibut, Dekoa","Nana-Grébizi":"Kaga-Bandoro, Mbrès","Ouaka":"Bambari, Grimari, Bakala","Basse-Kotto":"Mobaye, Alindao, Kembé","Haute-Kotto":"Bria, Yalinga","Mbomou":"Bangassou, Rafaï, Bakouma","Haut-Mbomou":"Obo, Zémio, Mboki","Vakaga":"Birao, Ouanda-Djallé","Bamingui-Bangoran":"Ndélé, Bamingui"},"Gabon":{"Estuaire":"Libreville, Owendo, Akanda, Ntoum, Cocobeach, Kango","Haut-Ogooué":"Franceville, Moanda, Mounana, Okondja, Léconi, Bongoville","Moyen-Ogooué":"Lambaréné, Ndjolé, Ntoum-Ogooué","Ngounié":"Mouila, Fougamou, Ndendé, Mimongo, Lebamba","Nyanga":"Tchibanga, Mayumba, Moabi, Mbigou","Ogooué-Ivindo":"Makokou, Booué, Mékambo, Ovan","Ogooué-Lolo":"Koulamoutou, Lastoursville, Pana","Ogooué-Maritime":"Port-Gentil, Gamba, Omboué, Mandji","Woleu-Ntem":"Oyem, Bitam, Mitzic, Minvoul, Médouneu"}};
+
+module.exports = {
+  async up({ context: qi }) {
+    const q = qi.sequelize;
+    if (q.getDialect() === 'postgres') await q.query('ALTER TABLE operational_zones ALTER COLUMN city TYPE TEXT');
+    const [regions] = await q.query('SELECT id, country FROM regions WHERE deleted_at IS NULL');
+    for (const r of regions) for (const [st, cities] of Object.entries(Z[r.country] || {})) await q.query('UPDATE operational_zones SET city = :c, updated_at = :n WHERE region_id = :r AND state = :s', { replacements: { c: cities, n: new Date(), r: r.id, s: st } });
+  },
+  async down() {},
+};

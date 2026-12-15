@@ -1,0 +1,16 @@
+    <% const __gk = process.env.GOOGLE_MAPS_API_KEY || ''; if (__gk && locals.pins != null) { %>
+    <div class="gmap" data-key="<%= __gk %>" data-pins="<%= JSON.stringify(locals.pins.map((p) => ({ city: p.city, lat: p.lat, lng: p.lng, name: p.name, color: p.color, total: p.total, active: p.active, delayed: p.delayed }))) %>" style="display:none;min-height:420px;height:420px;border-radius:12px"></div>
+    <script>
+    (function(){var el=document.currentScript.previousElementSibling;if(!el||!el.dataset.key)return;
+    var C={douala:[4.0511,9.7679],yaounde:[3.848,11.5021],'yaoundé':[3.848,11.5021],libreville:[0.4162,9.4673],bangui:[4.3947,18.5582],ndjamena:[12.1348,15.0557],"n'djamena":[12.1348,15.0557],brazzaville:[-4.2634,15.2429],kinshasa:[-4.4419,15.2663],luanda:[-8.839,13.2894],lagos:[6.5244,3.3792],abuja:[9.0765,7.3986],garoua:[9.3265,13.3978],bafoussam:[5.4737,10.4179]};
+    window.__gmInit=window.__gmInit||function(){document.querySelectorAll('.gmap').forEach(function(g){
+      var pins=JSON.parse(g.dataset.pins),m=new google.maps.Map(g,{center:{lat:4.5,lng:13},zoom:5,mapTypeControl:false,streetViewControl:false}),b=new google.maps.LatLngBounds(),n=0;
+      pins.forEach(function(p){var c=(p.lat!=null&&p.lng!=null)?[p.lat,p.lng]:C[String(p.city||'').toLowerCase()];if(!c)return;n++;var pos={lat:c[0],lng:c[1]};b.extend(pos);
+        var mk=new google.maps.Marker({position:pos,map:m,title:p.name,icon:{path:google.maps.SymbolPath.CIRCLE,scale:9,fillColor:p.color,fillOpacity:1,strokeColor:'#fff',strokeWeight:2}});
+        var iw=new google.maps.InfoWindow({content:'<b>'+p.name+'</b><br>'+p.total+' shipments, '+p.active+' active, '+p.delayed+' delayed'});mk.addListener('click',function(){iw.open(m,mk)});});
+      if(n){m.setOptions({minZoom:5});g.style.display='block';var w=g.clientWidth||600;m.setCenter(b.getCenter());m.setZoom(w>900?6:5);m.fitBounds(b,40);google.maps.event.addListenerOnce(m,'idle',function(){if(m.getZoom()<5)m.setZoom(5);if(m.getZoom()>7)m.setZoom(7);});g.style.display='block';var s=g.previousElementSibling;if(s&&s.classList.contains('map'))s.style.display='none';}});};
+    window.gm_authFailure=function(){console.error('Google Maps rejected the key: enable "Maps JavaScript API", billing, and allow this URL in the key referrer restrictions.');document.querySelectorAll('.gmap').forEach(function(g){g.style.display='none';var s=g.previousElementSibling;if(s)s.style.display='';});};
+    if(!document.getElementById('gmaps-js')){var s=document.createElement('script');s.id='gmaps-js';s.async=true;s.onerror=function(){console.error('Google Maps script failed to load (network/blocked)');};s.src='https://maps.googleapis.com/maps/api/js?key='+encodeURIComponent(el.dataset.key)+'&callback=__gmInit';document.head.appendChild(s);}
+    else if(window.google&&google.maps)window.__gmInit();})();
+    </script>
+    <% } %>

@@ -3,6 +3,8 @@
 const { sequelize } = require('../../models');
 const { ApiError, ok } = require('../../utils/apiResponse');
 const { customerOf } = require('./CustomerAppController');
+const Desk = require('../../services/support/tickets'); const Cases = require('../../services/support/cases');
+const { run, ownFile, sendFile, fileView } = require('../../services/support/appKit');
 
 const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
 const one = async (sql, r) => (await q(sql, r))[0];
@@ -29,15 +31,11 @@ function entityOf(r, data) {
 const noteView = (r) => { const data = parse(r.data); return { id: r.id, type: r.type, title: r.title, body: r.body, data, entity: entityOf(r, data), read: !!r.read_at, created_at: r.created_at }; };
 
 const PRIORITIES = { low: 'Low', medium: 'Medium', high: 'High' };
+const who = (c) => ({ type: 'customer', id: c.id, name: c.name });
+const fileOf = fileView('/api/v1/customer/support/files');
+const ticketView = (t) => ({ id: t.id, number: t.number, subject: t.subject, priority: t.priority, status: t.status, category: t.category, shipment_id: t.shipment_id || null, booking_id: t.booking_id || null, invoice_id: t.invoice_id || null, escalated: Number(t.escalation_level) > 1, rating: t.csat == null ? null : Number(t.csat), resolved_at: t.resolved_at || null, created_at: t.created_at, updated_at: t.updated_at });
 const CLAIM_TYPES = { damage: 'Damage', loss: 'Loss', theft: 'Theft', delay_penalty: 'Delay penalty' };
 
-async function myTicket(req, c) {
-  const t = await one('SELECT * FROM tickets WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idOf(req), c: c.id });
-  if (!t) throw new ApiError(404, 'Ticket not found.');
-  return t;
-}
-const ticketView = (t) => ({ id: t.id, number: t.number, subject: t.subject, priority: t.priority, status: t.status, shipment_id: t.shipment_id || null, created_at: t.created_at });
-const addMessage = (id, sender, body) => sequelize.query('INSERT INTO ticket_messages (ticket_id, sender, body, created_at, updated_at) VALUES (:t,:s,:b,:n,:n)', { replacements: { t: id, s: sender, b: body.slice(0, 1000), n: new Date() } });
 
 const FAQ = [
   { q: 'How do I book a shipment?', a: 'Open Book a Shipment, pick a service, enter the route, cargo, vehicle and pickup time, then review the price and submit. Our team approves it and you are notified.' },
@@ -67,68 +65,55 @@ module.exports = {
     const b = req.body || {}; const token = str(b.token); const platform = str(b.platform).toLowerCase();
     if (token.length < 8 || token.length > 255) throw E('token', 'A valid push token is required.');
     if (platform && !['android', 'ios', 'web'].includes(platform)) throw E('platform', 'The platform must be android, ios or web.');
-    const t = new Date(); const row = await one('SELECT id FROM device_tokens WHERE token=:k', { k: token });
-    if (row) await sequelize.query('UPDATE device_tokens SET customer_id=:c, platform=:p, updated_at=:t WHERE id=:i', { replacements: { c: c.id, p: platform || null, t, i: row.id } });   // a device moving to another account is re-assigned
-    else await sequelize.query('INSERT INTO device_tokens (customer_id, token, platform, created_at, updated_at) VALUES (:c,:k,:p,:t,:t)', { replacements: { c: c.id, k: token, p: platform || null, t } });
-    ok(res, { registered: true }, 'Device registered.', row ? 200 : 201);
+    const dev = str(b.device_id || req.get('X-Device-Id')) || null;
+    const created = await require('../../services/Push').register(c.id, token, platform || null, dev);   // upsert: no duplicates, refreshed token replaces the old, row (re)activated
+    ok(res, { registered: true, device_id: dev }, 'Device registered.', created ? 201 : 200);
+  }),
+  /** DELETE /customer/devices {token?, device_id?}: stop pushes to this device (also done on logout). */
+  unregisterDevice: wrap(async (req, res, c) => {
+    const b = req.body || {}; await require('../../services/Push').deactivate(c.id, { token: str(b.token || req.query.token), deviceId: str(b.device_id || req.get('X-Device-Id') || req.query.device_id) });
+    ok(res, { registered: false }, 'Device unregistered.');
   }),
 
-  // ── tickets ────────────────────────────────────────────────────────────────────────
-  tickets: wrap(async (req, res, c) => {
-    const p = pageOf(req); const [{ n }] = await q('SELECT COUNT(*) n FROM tickets WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id });
-    const rows = await q(`SELECT * FROM tickets WHERE customer_id=:c AND deleted_at IS NULL ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, { c: c.id });
-    ok(res, { items: rows.map(ticketView), meta: { page: p.pg, per_page: p.per, total: Number(n), last_page: Math.max(1, Math.ceil(Number(n) / p.per)) } });
-  }),
+  // ── tickets (central support_tickets: the same record the admin portal works on; internal notes are never returned) ──
+  tickets: wrap(async (req, res, c) => { const r = await run(() => Desk.appList('customer', c, req.query)); ok(res, { items: r.items.map(ticketView), meta: r.meta }); }),
   createTicket: wrap(async (req, res, c) => {
     const b = req.body || {}; const subject = str(b.subject); const message = str(b.message); const errs = {};
     if (subject.length < 3) errs.subject = ['The subject must be at least 3 characters.'];
     if (!message) errs.message = ['The message field is required.'];
     const pr = PRIORITIES[str(b.priority).toLowerCase() || 'medium']; if (!pr) errs.priority = ['The priority must be low, medium or high.'];
-    let shipmentId = null;
-    if (b.shipment_id !== undefined && b.shipment_id !== null && b.shipment_id !== '') {
-      const s = await one('SELECT id FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: parseInt(b.shipment_id, 10) || 0, c: c.id });
-      if (!s) errs.shipment_id = ['Shipment not found.']; else shipmentId = s.id;
-    }
     if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
-    const t = new Date();
-    await sequelize.query("INSERT INTO tickets (number, subject, requester, priority, status, customer_id, shipment_id, channel, created_at, updated_at) VALUES (:n,:s,:r,:p,'Open',:c,:sh,'App',:t,:t)",
-      { replacements: { n: code('TKT'), s: subject.slice(0, 255), r: c.name.slice(0, 120), p: pr, c: c.id, sh: shipmentId, t } });
-    const row = await one('SELECT * FROM tickets WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id });
-    await addMessage(row.id, 'customer', message);
-    ok(res, ticketView(row), 'Ticket created.', 201);
+    const d = await run(() => Desk.create('customer', { subject, description: message, priority: pr, category: b.category, subcategory: b.subcategory, shipment_id: b.shipment_id, booking_id: b.booking_id, invoice_id: b.invoice_id, contact_method: b.contact_method }, who(c), { partyRow: c, app: true, channel: 'App', status: 'Open', firstMessage: message, files: req.files }));
+    ok(res, ticketView(d.ticket), 'Ticket created.', 201);
   }),
   getTicket: wrap(async (req, res, c) => {
-    const t = await myTicket(req, c);
-    ok(res, { ...ticketView(t), messages: await q('SELECT id, sender, body, created_at FROM ticket_messages WHERE ticket_id=:i ORDER BY id', { i: t.id }) });
+    const d = await run(() => Desk.appGet('customer', c, idOf(req)));
+    ok(res, { ...ticketView(d.ticket), description: d.ticket.description, resolution: ['Resolved', 'Closed'].includes(d.ticket.status) ? d.ticket.resolution_notes : null, messages: d.messages, attachments: d.attachments.map(fileOf), timeline: d.activities.map((x) => ({ action: x.action, status: x.to_status, detail: x.detail, at: x.created_at })) });
   }),
   replyTicket: wrap(async (req, res, c) => {
-    const t = await myTicket(req, c); const body = str((req.body || {}).message);
-    if (!body) throw E('message', 'The message field is required.');
-    if (['Closed', 'Resolved'].includes(t.status)) throw conflict(`This ticket is ${t.status.toLowerCase()}; open a new ticket.`);
-    await addMessage(t.id, 'customer', body);
-    ok(res, { ticket_id: t.id, sender: 'customer', body: body.slice(0, 1000) }, 'Reply sent.', 201);
+    const body = str((req.body || {}).message || (req.body || {}).body); if (!body && !(req.files || []).length) throw E('message', 'The message field is required.');
+    const r = await run(() => Desk.appReply('customer', c, idOf(req), { message: body }, req.files)); ok(res, r, 'Reply sent.', 201);
   }),
+  attachTicket: wrap(async (req, res, c) => { const r = await run(() => Desk.appAttach('customer', c, idOf(req), req.files, str((req.body || {}).kind) || 'evidence')); ok(res, { attachments: r }, 'Files attached.', 201); }),
+  reopenTicket: wrap(async (req, res, c) => { await run(() => Desk.reopen(idOf(req), req.body || {}, who(c), { party: 'customer', P: c })); const d = await run(() => Desk.appGet('customer', c, idOf(req))); ok(res, ticketView(d.ticket), 'Ticket reopened.'); }),
+  feedbackTicket: wrap(async (req, res, c) => { await run(() => Desk.feedback(idOf(req), req.body || {}, who(c), 'customer', c)); ok(res, {}, 'Thank you for your feedback.'); }),
+  ticketCategories: (req, res) => ok(res, { categories: Desk.CATS.customer, priorities: Object.values(PRIORITIES) }),
+  supportFile: wrap(async (req, res, c) => sendFile(res, await ownFile('customer', c, req.params.id))),
 
-  // ── claims ─────────────────────────────────────────────────────────────────────────
-  submitClaim: wrap(async (req, res, c) => {
-    const b = req.body || {}; const errs = {}; const type = CLAIM_TYPES[str(b.type).toLowerCase()];
-    const sh = await one('SELECT id, number, status FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: parseInt(b.shipment_id, 10) || 0, c: c.id });
-    if (!sh) errs.shipment_id = ['Shipment not found.'];
-    if (!type) errs.type = [`The type must be one of: ${Object.keys(CLAIM_TYPES).join(', ')}.`];
-    if (!(Number(b.claimed_amount) > 0)) errs.claimed_amount = ['The claimed amount must be a positive number.'];
-    if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
-    if (sh.status === 'Pending') throw conflict('A claim can be filed only after the shipment has been dispatched.');
-    if (await one("SELECT id FROM claims WHERE shipment_id=:s AND type=:t AND status NOT IN ('Rejected','Closed') AND deleted_at IS NULL", { s: sh.id, t: type })) throw conflict('A claim of this type is already open for this shipment.');
-    const t = new Date();
-    await sequelize.query("INSERT INTO claims (number, shipment_id, customer_id, type, claimed, description, status, created_at, updated_at) VALUES (:n,:s,:c,:ty,:a,:d,'Pending',:t,:t)",
-      { replacements: { n: code('CLM'), s: sh.id, c: c.id, ty: type, a: Number(b.claimed_amount), d: str(b.description).slice(0, 500) || null, t } });
-    ok(res, claimView(await one('SELECT * FROM claims WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id })), 'Claim submitted.', 201);
-  }),
-  getClaim: wrap(async (req, res, c) => {
-    const r = await one('SELECT * FROM claims WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idOf(req), c: c.id });
-    if (!r) throw new ApiError(404, 'Claim not found.');
-    ok(res, claimView(r));
-  }),
+  // ── shipment complaints ──
+  complaints: wrap(async (req, res, c) => ok(res, await run(() => Cases.complaints.appList(c, req.query)))),
+  createComplaint: wrap(async (req, res, c) => ok(res, await run(() => Cases.complaints.create(req.body || {}, who(c), { customer: c, app: true, source: 'App', files: req.files })), 'Complaint submitted.', 201)),
+  getComplaint: wrap(async (req, res, c) => ok(res, await run(() => Cases.complaints.appGet(c, idOf(req))))),
+  respondComplaint: wrap(async (req, res, c) => ok(res, await run(() => Cases.complaints.appRespond(c, idOf(req), req.body || {}, req.files)), 'Response sent.', 201)),
+
+  // ── claims (damage / loss) ──
+  claims: wrap(async (req, res, c) => ok(res, await run(() => Cases.claims.appList(c, req.query)))),
+  claimEvidence: wrap(async (req, res, c) => ok(res, await run(() => Cases.claims.appEvidence(c, idOf(req), req.files, str((req.body || {}).kind) || 'evidence', str((req.body || {}).note))), 'Evidence received.', 201)),
+  refunds: wrap(async (req, res, c) => ok(res, await run(() => Cases.refunds.appList(c, req.query)))),
+  getRefund: wrap(async (req, res, c) => ok(res, await run(() => Cases.refunds.appGet(c, idOf(req))))),
+
+  submitClaim: wrap(async (req, res, c) => ok(res, await run(() => Cases.claims.create(req.body || {}, who(c), { customer: c, app: true, source: 'App', files: req.files })), 'Claim submitted.', 201)),
+  getClaim: wrap(async (req, res, c) => ok(res, await run(() => Cases.claims.appGet(c, idOf(req))))),
 
   // ── help ───────────────────────────────────────────────────────────────────────────
   faq(req, res) { ok(res, FAQ); },
@@ -138,6 +123,3 @@ module.exports = {
   },
 };
 
-function claimView(r) {
-  return { id: r.id, number: r.number, shipment_id: r.shipment_id, type: r.type, claimed_amount: Number(r.claimed), assessed_amount: r.assessed == null ? null : Number(r.assessed), description: r.description || null, status: r.status, created_at: r.created_at };
-}

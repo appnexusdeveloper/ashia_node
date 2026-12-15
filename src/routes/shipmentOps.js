@@ -28,10 +28,16 @@ r.param('id', (req, res, next, id) => (/^\d+$/.test(id) ? next() : res.status(40
 // ── static paths first
 r.get('/dashboard/statistics', h(() => Ship.stats()));
 r.get('/reference', h(() => Ship.reference()));
+r.get('/booking-prefill/:bid', h((req) => Ship.bookingPrefill(req.params.bid)));
+r.get('/tracking-settings', h(() => Ship.trackingSettings()));
+r.put('/tracking-settings', approver, h((req) => Ship.setLiveSeconds(B(req).live_seconds)));
 r.get('/cancelled', h((req) => Ship.cfList(req.query, 'cancelled')));
 r.get('/failed', h((req) => Ship.cfList(req.query, 'failed')));
 r.get('/cancelled-failed', h(async (req) => ({ stats: await Ship.cfStats(), ...(await Ship.cfList(req.query)) })));
 r.get('/activity', h(async (req) => ({ stats: await Ship.activityStats(), ...(await Ship.activity(req.query)) })));
+r.get('/export', async (req, res) => {
+  try { const csv = await Ship.listCsv(req.query); res.setHeader('Content-Type', 'text/csv; charset=utf-8'); res.setHeader('Content-Disposition', 'attachment; filename="shipments.csv"'); res.send(csv); } catch (e) { res.status(e.status || 500).json({ success: false, message: e.message }); }
+});
 r.get('/activity/export', async (req, res) => {
   try { const csv = await Ship.activityCsv(req.query); res.setHeader('Content-Type', 'text/csv; charset=utf-8'); res.setHeader('Content-Disposition', 'attachment; filename="shipment-activity.csv"'); res.send(csv); } catch (e) { res.status(e.status || 500).json({ success: false, message: e.message }); }
 });
@@ -57,6 +63,7 @@ r.post('/:id/status', up, h((req) => Ship.changeStatus(req.params.id, B(req), c(
 r.post('/:id/assign-transporter', h((req) => Ship.assign(req.params.id, 'Transporter', B(req).transporter_id, c(req))));
 r.post('/:id/assign-vehicle', h((req) => Ship.assign(req.params.id, 'Vehicle', B(req).vehicle_id, c(req))));
 r.post('/:id/assign-driver', h((req) => Ship.assign(req.params.id, 'Driver', B(req).driver_id, c(req))));
+r.post('/:id/simulate-position', approver, h((req) => Ship.simulatePosition(req.params.id, B(req), c(req)), 201));
 r.get('/:id/tracking', h((req) => Ship.tracking(req.params.id)));
 r.post('/:id/tracking', h((req) => Ship.addTracking(req.params.id, B(req), c(req)), 201));
 r.get('/:id/documents', h((req) => Ship.documents(req.params.id)));

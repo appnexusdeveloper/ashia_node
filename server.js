@@ -4,6 +4,7 @@ const http = require('node:http');
 const config = require('./src/config');
 
 async function main() {
+  try { require('./src/support/StaticOtp').assertSafe(); } catch (e) { console.error('[server] ' + e.message); process.exit(1); }
   // Database connectivity (graceful message instead of a stack trace when it is not ready).
   try {
     const models = require('./src/models');
@@ -20,16 +21,12 @@ async function main() {
   try { require('./src/integrations/wms').startMqtt(); require('./src/integrations/wms').startPolling(); require('./src/services/wms/billing').startScheduler(); } catch (err) { console.warn('[wms] integrations:', err.message); }
   const app = require('./src/app');
   const server = http.createServer(app);
+  server.on('clientError', (err, socket) => { console.warn('[http] clientError', err.code || err.message); if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); });
   server.keepAliveTimeout = 65000; server.headersTimeout = 66000;   // Node's 5s default drops idle keep-alive sockets, so mobile clients fail their first request
   const startListening = (port, fallback = false) => {
     const onError = (err) => {
       server.removeListener('listening', onListening);
-      if (err.code === 'EADDRINUSE' && port < config.app.port + 10) {
-        const nextPort = port + 1;
-        console.warn(`[server] port ${port} is already in use; trying ${nextPort} (set PORT in .env to choose a port).`);
-        startListening(nextPort, true);
-        return;
-      }
+      if (err.code === 'EADDRINUSE') console.error(`[server] port ${port} is already in use - stop the other process (no fallback port is used).`);
       console.error(`[server] could not listen on ${config.app.host}:${port}: ${err.message}`);
       process.exitCode = 1;
     };
@@ -38,12 +35,20 @@ async function main() {
       const actualPort = server.address().port;
       if (!process.env.DISABLE_HEARTBEAT) { const tick = () => require('./src/services/MarketplaceHub').refresh(true).catch(() => {}); tick(); setInterval(tick, 60000).unref(); } // marketplace lifecycle: deadlines, expiry, reminders
       if (!process.env.DISABLE_HEARTBEAT) { const dsweep = () => require('./src/services/driver/core').sweep({ id: null, name: 'System' }).then((r) => console.log('[driver-sweep] done', JSON.stringify(r || {}))).catch((e) => console.error('[driver-sweep] failed', e && e.message)); setTimeout(dsweep, Number(process.env.DRIVER_SWEEP_FIRST_MS) || 45000).unref(); setInterval(dsweep, Number(process.env.DRIVER_SWEEP_INTERVAL_MS) || 6 * 3600 * 1000).unref(); } // driver licence/document expiry + renewal alerts
+      if (!process.env.DISABLE_HEARTBEAT && String(process.env.MAPS_BACKFILL || 'on').toLowerCase() !== 'off') { const geo = () => require('./src/services/FleetGeo').backfill().catch(() => {}); setTimeout(geo, 45000).unref(); setInterval(geo, 30 * 60 * 1000).unref(); }   // pickup/delivery coordinates for loads
+      if (!process.env.DISABLE_HEARTBEAT) { const remind = () => require('./src/services/BusinessExtras').dailyReminders().catch(() => {}); setTimeout(remind, 60000); setInterval(remind, 60 * 60 * 1000).unref?.(); }
+      if (!process.env.DISABLE_HEARTBEAT) { const fin = () => require('./src/finance/Sync').run({}).then(() => require('./src/finance/Invoices').dueNotices()).catch((e) => console.error('[finance-sync] failed', e && e.message)); setTimeout(fin, 20000).unref(); setInterval(fin, 15 * 60 * 1000).unref(); } // finance: post legacy payments/payouts/expenses to the ledger, due/overdue notices
+      try { require('./src/services/support/cases').startSweeper(); } catch (e) { console.error('[support-sla] not started', e && e.message); }
+      if (!process.env.DISABLE_HEARTBEAT) { const crm = () => require('./src/services/Crm').tick().catch((e) => console.error('[crm-tick]', e && e.message)); setTimeout(crm, 15000).unref(); setInterval(crm, 60 * 1000).unref(); } // CRM: scheduled campaigns, offer expiry
       if (!process.env.DISABLE_HEARTBEAT) { const sweep = () => require('./src/services/CustomerMgmt').sweep().catch(() => {}); setTimeout(sweep, 30000).unref(); setInterval(sweep, 6 * 3600 * 1000).unref(); } // customer document/KYC expiry + payment-due alerts
+      // Warm-up: open the DB pool and load the app/partner route code now so the first mobile request is not the slow one.
+      setImmediate(() => { const { sequelize } = require('./src/models'); sequelize.query('SELECT 1').then(() => require('./src/models').User.findOne({ attributes: ['id'] })).then(() => fetch(`http://127.0.0.1:${actualPort}/api/v1/app/config`)).then(() => fetch(`http://127.0.0.1:${actualPort}/api/v1/partner/dashboard`)).catch(() => {}); });
       console.log(`ASHIA Logistics portal listening on http://127.0.0.1:${actualPort} (${config.app.env})${fallback ? ' [fallback port]' : ''}`);
     };
     server.once('error', onError);
     server.once('listening', onListening);
     server.listen(port, config.app.host);
+    setTimeout(() => { require('./src/services/driver/PartnerDriverSync').syncAll().catch(() => {}); }, 3000).unref();   // backfill app-added drivers + documents
   };
   startListening(config.app.port);
   const stop = (sig) => {
@@ -59,4 +64,5 @@ async function main() {
 }
 
 process.on('unhandledRejection', (e) => console.error('[unhandledRejection]', e));
+process.on('uncaughtException', (e) => console.error('[uncaughtException]', e));   // log and stay up: a crash here resets every client connection
 main().catch((err) => { console.error(err); process.exit(1); });

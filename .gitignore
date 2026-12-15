@@ -13,3 +13,7 @@
 Thumbs.db
 /.idea
 /.vscode
+
+# Push service-account keys must never be committed
+*service-account*.json
+*firebase-adminsdk*.json

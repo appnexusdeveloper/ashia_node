@@ -34,6 +34,8 @@ class AuthController {
       await req.regenerateSession();
       req.login(user, req.boolean('remember'));
       await req.regenerateSession();
+      // 2FA is off: go straight to the dashboard after login. Set ADMIN_2FA_ENABLED=true to bring the email-code step back.
+      if (String(process.env.ADMIN_2FA_ENABLED || '').toLowerCase() !== 'true') { req.session['2fa_ok'] = true; return res.redirect(route(req, 'dashboard')); }
       // DEV ONLY: ADMIN_2FA_BYPASS=true skips the email code, and only when APP_ENV is local / dev / development / testing (ignored in production)
       if (String(process.env.ADMIN_2FA_BYPASS || '').toLowerCase() === 'true' && ['local', 'dev', 'development', 'testing'].includes(String(config.app.env))) { req.session['2fa_ok'] = true; return res.redirect(route(req, 'dashboard')); }
       await AuthController.issueCode(req, user);
@@ -70,7 +72,7 @@ class AuthController {
     Cache.put('2fa:' + user.id, { hash: await Hash.make(code), tries: 0 }, 10 * 60);
     req.session['2fa_ok'] = false;
     // Local dev with the "log" mailer: no real email is sent, so show the code on the 2FA page.
-    if (config.app.env === 'local' && config.mail.default === 'log') req.flash('dev_code', code);
+    if (config.app.env === 'local' && config.mail.default === 'log' && process.env.NODE_ENV !== 'production') req.flash('dev_code', code);
     await Mail.raw(`Your ASHIA Logistics verification code is ${code}. It expires in 10 minutes.`, { to: user.email, subject: 'Your verification code' });
   }
 

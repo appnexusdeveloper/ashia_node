@@ -20,6 +20,8 @@ r.use((req, res, next) => (req.method === 'GET' || Access.canWrite(req.user) ? n
 r.param('id', (req, res, next, id) => (/^\d+$/.test(id) ? next() : res.status(404).json({ success: false, message: 'Record not found.' })));
 const b = (req) => req.body || {}; const U = (req) => req.user; const file = (req) => (req.files || [])[0];
 const base = '/';
+// International Agents integration: eligible import/export/customs agents by country, mode and service
+r.get('/eligible-agents', wrap((req) => require('../services/IntlAgents').eligibleFor(req.query)));
 r.get('/dashboard', wrap(() => S.dashboard()));
 r.get('/audit-logs', wrap((req) => S.auditLog(req.query)));
 r.get('/orders', wrap((req) => S.listOrders(req.query)));

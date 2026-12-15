@@ -28,7 +28,8 @@ class Billing {
     const rows = [];
     const ids = [];
     for (const p of await Domain.rows(models.Payment, { include: [{ association: 'invoice', paranoid: false }, { association: 'customer', paranoid: false }], order: [['id', 'DESC']] })) {
-      rows.push([p.number, p.invoice.number, p.customer.name, p.method, p.amount, p.fee, k.fmtMdY(p.paid_on), p.status]);
+      const [bk] = await models.sequelize.query('SELECT COALESCE(b.currency, \'XAF\') AS currency FROM invoices i LEFT JOIN shipments s ON s.id=i.shipment_id LEFT JOIN bookings b ON b.id=COALESCE(i.booking_id,s.booking_id) WHERE i.id=:id', { replacements: { id: p.invoice_id }, type: 'SELECT' }).catch(() => [{ currency: 'XAF' }]);
+      rows.push([p.number, p.invoice.number, p.customer.name, p.method, p.amount, p.fee, bk.currency || 'XAF', k.fmtMdY(p.paid_on), p.status]);
       ids.push(p.id);
     }
     return { rows, ids };
@@ -84,6 +85,13 @@ class Billing {
         const [tot] = await sq.query('SELECT COALESCE(SUM(i.amount),0) a, COALESCE(SUM(i.paid),0) p FROM invoices i LEFT JOIN shipments s ON s.id = i.shipment_id WHERE (i.booking_id = :b OR s.booking_id = :b) AND i.deleted_at IS NULL', { replacements: { b: lk.bid }, type: 'SELECT', transaction: t });
         const a = Number(tot.a); const p = Number(tot.p); const ps = a > 0 && p >= a ? 'Paid' : p > 0 ? 'Partially Paid' : 'Unpaid';
         await sq.query("UPDATE bookings SET payment_status = :ps WHERE id = :b AND COALESCE(payment_status,'') NOT IN ('Refund Pending','Refunded')", { replacements: { ps, b: lk.bid }, transaction: t });
+        if (ps === 'Paid') {
+          const [bk] = await sq.query('SELECT status FROM bookings WHERE id=:b', { replacements: { b: lk.bid }, type: 'SELECT', transaction: t });
+          if (bk && ['Pending', 'Submitted', 'Under Review'].includes(bk.status)) {
+            await sq.query("UPDATE bookings SET status='Pending Approval', approval_status='Pending', approval_level=COALESCE(approval_level,1), updated_at=:n WHERE id=:b", { replacements: { b: lk.bid, n: new Date() }, transaction: t });
+            await sq.query("INSERT INTO booking_status_history (booking_id,kind,from_status,to_status,action,remarks,performed_by,user_name,user_role,created_at) VALUES (:b,'status',:f,'Pending Approval','Payment received; awaiting approval',NULL,NULL,'Customer / system','system',:n)", { replacements: { b: lk.bid, f: bk.status, n: new Date() }, transaction: t });
+          }
+        }
       }
       if (row && row.booking_id && sum > 0 && sum >= Number(inv.amount)) await sq.query("UPDATE bookings SET status = 'Confirmed', updated_at = :n WHERE id = :b AND status = 'Approved'", { replacements: { b: row.booking_id, n: new Date() }, transaction: t });
     } catch (e) { /* the booking link is optional */ }

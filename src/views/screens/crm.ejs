@@ -1,0 +1,21 @@
+<% layout('layouts/admin') %>
+<% section('title', (screen && (screen.title || screen.name)) || 'CRM') %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= (screen && (screen.title || screen.name)) || slug %></b></div>
+<style>
+  .cr-kpis{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin-bottom:14px}.cr-kpi{display:block;text-decoration:none;color:var(--ink);padding:12px;border-radius:12px;background:#EAF1FA;border:1px solid #d6e3f5}.cr-kpi:hover{border-color:var(--blue)}.cr-kpi b{display:block;font-size:22px;color:#123B78}.cr-kpi small{color:#55657f}
+  .cr-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}.cr-bar{display:flex;align-items:center;gap:8px;margin:4px 0;font-size:12.5px}.cr-bar i{display:block;height:12px;border-radius:6px;background:linear-gradient(90deg,#1765C0,#2874C8);min-width:3px}.cr-bar .l{width:130px;flex:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .cr-tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}.cr-tools input,.cr-tools select,.cr-f input,.cr-f select,.cr-f textarea{padding:8px 10px;border:1px solid var(--line);border-radius:8px;font:inherit;background:#fff}
+  .cr-f{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px 14px}.cr-f label{display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;color:#55657f}.cr-f label.full{grid-column:1/-1}.cr-err{color:#c0262c;font-size:11.5px}
+  .cr-msg{padding:8px 12px;border-radius:8px;margin-bottom:10px;font-size:13px}.cr-msg.ok{background:#e6f6ec;color:#146c3a}.cr-msg.err{background:#fdeaea;color:#a02020}
+  .cr-t td,.cr-t th{padding:7px 9px;text-align:left;border-bottom:1px solid #edf1f7;font-size:13px}.cr-pill{padding:2px 9px;border-radius:99px;font-size:11.5px;background:#eef;color:#123B78}.cr-pill.g{background:#e6f6ec;color:#146c3a}.cr-pill.r{background:#fdeaea;color:#a02020}.cr-pill.a{background:#fff4d6;color:#7a5a00}
+  .cr-board{display:flex;gap:10px;overflow-x:auto;padding-bottom:8px}.cr-col{min-width:210px;background:#f4f7fb;border-radius:10px;padding:8px}.cr-col h4{margin:0 0 6px;font-size:12.5px;color:#123B78}.cr-card{background:#fff;border:1px solid #dfe7f2;border-radius:8px;padding:8px;margin-bottom:6px;font-size:12.5px;cursor:pointer}
+  #cr-modal .modal-box{max-width:980px}
+</style>
+<div class="page-head"><div><h1><%= (screen && (screen.title || screen.name)) || slug %></h1><p class="muted"><%= screen && screen.desc %></p></div><div id="cr-actions" style="display:flex;gap:8px;flex-wrap:wrap"></div></div>
+<div id="cr-msg"></div>
+<div id="cr-body"><div class="card"><div class="card-b">Loading…</div></div></div>
+<div class="modal" id="cr-modal" hidden><div class="modal-box"><div class="card-h" style="display:flex;justify-content:space-between;align-items:center;padding:14px 18px"><h3 id="cr-mt" style="margin:0"></h3><button class="btn" type="button" id="cr-mx">Close</button></div><div class="card-b" id="cr-mb" style="padding:16px 18px"></div></div></div>
+<div id="cr-root" hidden data-token="<%= csrf_token() %>" data-cfg="<%= JSON.stringify(cfg) %>"></div>
+<script src="/crm/crm.js?v=8"></script>
+<% __output = end(__output) %>

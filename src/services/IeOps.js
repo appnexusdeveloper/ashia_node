@@ -108,10 +108,10 @@ async function saveReq(id, b, user) {
   validateReq(b); const v = reqVals(b); const t = now();
   if (id) {
     const cur = await reqOne(id);
-    await run("UPDATE document_rules SET jurisdiction=:j, origin_country=:oc, destination_country=:dc, direction=:d, category=:cat, method=:m, doc_type=:ty, action=:a, note=:n, hs_prefix=:hs, product_category=:pc, level=:lv, issuing_authority=:ia, effective_from=:ef, effective_until=:eu, validity_days=:vd, verification_rules=:vr, instructions=:ins, source_ref=:src, req_status='Draft', active=0, updated_at=:t WHERE id=:i", { ...v, t, i: cur.id });
+    await run("UPDATE document_rules SET jurisdiction=:j, origin_country=:oc, destination_country=:dc, direction=:d, category=:cat, method=:m, doc_type=:ty, action=:a, note=:n, hs_prefix=:hs, product_category=:pc, level=:lv, issuing_authority=:ia, effective_from=:ef, effective_until=:eu, validity_days=:vd, verification_rules=:vr, instructions=:ins, source_ref=:src, req_status='Draft', active=:off, updated_at=:t WHERE id=:i", { ...v, off: false, t, i: cur.id });
     await audit('requirement', cur.id, 'updated (returned to Draft for review)', { before: cur, after: v }, user); return reqOne(cur.id);
   }
-  await run("INSERT INTO document_rules (jurisdiction, origin_country, destination_country, direction, category, method, doc_type, action, note, hs_prefix, product_category, level, issuing_authority, effective_from, effective_until, validity_days, verification_rules, instructions, source_ref, req_status, active, created_by, created_at, updated_at) VALUES (:j,:oc,:dc,:d,:cat,:m,:ty,:a,:n,:hs,:pc,:lv,:ia,:ef,:eu,:vd,:vr,:ins,:src,'Draft',0,:u,:t,:t)", { ...v, u: uid(user), t });
+  await run("INSERT INTO document_rules (jurisdiction, origin_country, destination_country, direction, category, method, doc_type, action, note, hs_prefix, product_category, level, issuing_authority, effective_from, effective_until, validity_days, verification_rules, instructions, source_ref, req_status, active, created_by, created_at, updated_at) VALUES (:j,:oc,:dc,:d,:cat,:m,:ty,:a,:n,:hs,:pc,:lv,:ia,:ef,:eu,:vd,:vr,:ins,:src,'Draft',:active,:u,:t,:t)", { ...v, active: false, u: uid(user), t });
   const r = await one('SELECT id FROM document_rules ORDER BY id DESC LIMIT 1'); await audit('requirement', r.id, 'created', v, user); return reqOne(r.id);
 }
 /** A rule is only used in checklists once an administrator activates it, and activation requires a cited regulatory source. */
@@ -134,7 +134,7 @@ async function checklist(p) {
   const oc = str(p.origin_country).toLowerCase(); const dc = str(p.destination_country).toLowerCase(); const hs = (p.hs_codes || []).map(hsDigits).filter(Boolean); const today = new Date().toISOString().slice(0, 10);
   const map = new Map(); const base = await X.docsFor(dir, str(p.category) || 'general_cargo', str(p.method) || 'sea', [p.origin_country, p.destination_country]).catch(() => []);
   for (const d of base) map.set(d, { doc_type: d, level: 'mandatory', source: 'Platform default - confirm with customs advisers' });
-  const rules = await q("SELECT * FROM document_rules WHERE active=1");
+  const rules = await q("SELECT * FROM document_rules WHERE active IS TRUE");
   const eq = (a, b) => !a || a === '*' || str(a).toLowerCase() === b;
   for (const r of rules) {
     if (!eq(r.origin_country, oc) || !eq(r.destination_country, dc)) continue; if (r.direction && r.direction !== dir) continue;
@@ -160,13 +160,19 @@ const CL_NEXT = { 'Not Started': ['Documents Pending', 'Submitted', 'On Hold'], 
   'Under Review': ['Inspection Pending', 'Duty/Tax Pending', 'Additional Information Required', 'Cleared', 'Rejected', 'On Hold'], 'Inspection Pending': ['Inspection Completed', 'On Hold'], 'Inspection Completed': ['Duty/Tax Pending', 'Additional Information Required', 'Cleared', 'Rejected'],
   'Duty/Tax Pending': ['Cleared', 'Additional Information Required', 'Rejected', 'On Hold'], 'Additional Information Required': ['Submitted', 'Under Review', 'Rejected', 'On Hold'], 'On Hold': ['Documents Pending', 'Submitted', 'Under Review'], Cleared: [], Rejected: [] };
 const clEvent = (id, event, from, to, note, user, t) => run('INSERT INTO ie_clearance_events (clearance_id, event, from_status, to_status, note, user_id, created_at, updated_at) VALUES (:c,:e,:f,:to,:n,:u,:t,:t)', { c: id, e: event, f: from, to, n: note || null, u: uid(user), t: now() }, t);
+async function bkCurrency(bookingId) {
+  if (!bookingId) return null;
+  const qt = await one('SELECT currency FROM quotations WHERE booking_id=:b AND amount > 0 AND currency IS NOT NULL ORDER BY id DESC', { b: bookingId });
+  if (qt && qt.currency) return String(qt.currency).toUpperCase();
+  const b = await one('SELECT currency FROM bookings WHERE id=:b', { b: bookingId }); return b && b.currency ? String(b.currency).toUpperCase() : null;
+}
 async function createClearance(b, user) {
   const d = await one('SELECT * FROM customs_declarations WHERE id=:i AND deleted_at IS NULL', { i: id0(b.declaration_id) }); if (!d) throw E({ declaration_id: ['Declaration not found.'] });
   if (await one('SELECT id FROM ie_clearances WHERE declaration_id=:d', { d: d.id })) throw conflict('A clearance already exists for this declaration.');
   const o = d.booking_id ? await one('SELECT id FROM trade_orders WHERE booking_id=:b AND deleted_at IS NULL', { b: d.booking_id }) : null;
   const sh = d.booking_id ? await one('SELECT id FROM shipments WHERE booking_id=:b', { b: d.booking_id }) : null; const r = newRef('CLR');
   await run('INSERT INTO ie_clearances (ref, declaration_id, order_id, shipment_id, authority, submitted_on, currency, status, created_by, created_at, updated_at) VALUES (:r,:d,:o,:s,:a,:so,:c,:st,:u,:t,:t)',
-    { r, d: d.id, o: o ? o.id : null, s: sh ? sh.id : (d.shipment_id || null), a: str(b.authority) || d.border || null, so: d.submitted_on || null, c: d.currency || null, st: d.status && !['Requested', 'Draft'].includes(d.status) ? 'Submitted' : 'Not Started', u: uid(user), t: now() });
+    { r, d: d.id, o: o ? o.id : null, s: sh ? sh.id : (d.shipment_id || null), a: str(b.authority) || d.border || null, so: d.submitted_on || null, c: d.currency || await bkCurrency(d.booking_id), st: d.status && !['Requested', 'Draft'].includes(d.status) ? 'Submitted' : 'Not Started', u: uid(user), t: now() });
   const c = await one('SELECT * FROM ie_clearances WHERE ref=:r', { r }); await clEvent(c.id, 'created', null, c.status, 'Clearance record opened', user); await audit('clearance', c.id, 'created', { declaration: d.number }, user); return clearanceDetail(c.id);
 }
 async function clearanceDetail(id) {
@@ -191,7 +197,13 @@ async function uploadFor(owner, o, ownerId, customerId, b, file, allowedTypes, d
 }
 async function uploadClearanceDoc(id, b, file, user) {
   const c = await one('SELECT * FROM ie_clearances WHERE id=:i', { i: id0(id) }); if (!c) throw NF('Clearance not found.');
-  const cust = c.order_id ? (await one('SELECT customer_id FROM trade_orders WHERE id=:i', { i: c.order_id })).customer_id : null;
+  // freight_documents.customer_id is NOT NULL: resolve the owner from the order, else the declaration (or its booking / the shipment)
+  const dec = await one('SELECT customer_id, booking_id FROM customs_declarations WHERE id=:i', { i: c.declaration_id });
+  const ord = c.order_id ? await one('SELECT customer_id FROM trade_orders WHERE id=:i', { i: c.order_id }) : null;
+  const bk = dec && dec.booking_id ? await one('SELECT customer_id FROM bookings WHERE id=:i', { i: dec.booking_id }) : null;
+  const sh = c.shipment_id ? await one('SELECT customer_id FROM shipments WHERE id=:i', { i: c.shipment_id }) : null;
+  const cust = (ord && ord.customer_id) || (dec && dec.customer_id) || (bk && bk.customer_id) || (sh && sh.customer_id) || null;
+  if (!cust) throw E({ clearance: ['This clearance is not linked to a customer (via order, declaration, booking or shipment), so documents cannot be attached. Link the declaration to a customer first.'] });
   const type = await uploadFor('clearance', null, c.id, cust, b, file, CL_DOCS, 'clearance_certificate'); await clEvent(c.id, 'document.uploaded', c.status, c.status, type, user); await audit('clearance', c.id, 'document.uploaded', { type }, user); return clearanceDetail(c.id);
 }
 async function docFile(owner, docId) {
@@ -224,7 +236,7 @@ async function updateClearance(id, b, user) {
   if (str(b.payment_ref)) set.payment_ref = str(b.payment_ref); if (str(b.remarks)) set.remarks = str(b.remarks).slice(0, 500); if (str(b.authority)) set.authority = str(b.authority);
   if (to === 'Submitted' && !c.submitted_on) set.submitted_on = new Date().toISOString().slice(0, 10);
   if (to === 'Inspection Pending') set.inspection_status = 'Pending'; if (to === 'Inspection Completed') set.inspection_status = 'Completed';
-  if (['Rejected', 'On Hold', 'Additional Information Required'].includes(to) && !str(b.remarks) && !str(c.remarks)) throw E({ remarks: ['Remarks are required for this status.'] });
+  if (['Rejected', 'On Hold', 'Additional Information Required'].includes(to) && !str(b.remarks)) throw E({ remarks: [`Enter the "remarks" field: it is required when setting the status to "${to}" (say what is wrong or what information is needed).`] });
   const m = { ...c, ...set };
   if (to === 'Cleared') { // never cleared by status change alone: official reference + verified certificate + settled duty/tax + finished inspection
     const miss = []; if (!str(m.customs_ref)) miss.push('official customs reference');
@@ -242,7 +254,16 @@ async function updateClearance(id, b, user) {
   });
   await audit('clearance', c.id, 'updated', { set }, user);
   const T = { Submitted: 'Customs declaration submitted', 'Inspection Pending': 'Customs inspection', 'Duty/Tax Pending': 'Duty/tax pending', Cleared: 'Customs clearance' };
-  if (c.order_id && T[to]) { const o = await one('SELECT customer_id, ref FROM trade_orders WHERE id=:i', { i: c.order_id }); await X.notify(o.customer_id, 'shipment', T[to], `${o.ref}: ${to}`, { order: o.ref }); }
+  if (to && to !== c.status) {
+    try {   // customer: trade order, else the declaration (customer_id / booking), else its shipment
+      const o = c.order_id ? await one('SELECT customer_id, ref FROM trade_orders WHERE id=:i', { i: c.order_id }) : null;
+      const dc = c.declaration_id ? await one('SELECT d.customer_id, d.booking_id, d.number, b.customer_id AS bk_customer FROM customs_declarations d LEFT JOIN bookings b ON b.id = d.booking_id WHERE d.id=:i', { i: c.declaration_id }) : null;
+      const sh = c.shipment_id ? await one('SELECT customer_id FROM shipments WHERE id=:i', { i: c.shipment_id }) : null;
+      const cust = (o && o.customer_id) || (dc && (dc.customer_id || dc.bk_customer)) || (sh && sh.customer_id) || null;
+      const ref = (o && o.ref) || (dc && dc.number) || c.customs_ref || `CL-${c.id}`;
+      if (cust) await X.notify(cust, 'customs', T[to] || 'Customs clearance update', `${ref}: ${to}${str(b.remarks) ? ' - ' + str(b.remarks).slice(0, 150) : ''}`, { customs: ref, status: to, booking_id: dc && dc.booking_id });
+    } catch (e) { /* notification is best effort */ }
+  }
   return clearanceDetail(c.id);
 }
 
@@ -339,7 +360,7 @@ async function dashboard() {
   const c = async (sql) => num((await one(sql)).n);
   return { import_orders: await c("SELECT COUNT(*) n FROM trade_orders WHERE direction='import' AND deleted_at IS NULL"), export_orders: await c("SELECT COUNT(*) n FROM trade_orders WHERE direction='export' AND deleted_at IS NULL"),
     clearances_open: await c("SELECT COUNT(*) n FROM ie_clearances WHERE status NOT IN ('Cleared','Rejected')"), cleared: await c("SELECT COUNT(*) n FROM ie_clearances WHERE status='Cleared'"),
-    transits_active: await c("SELECT COUNT(*) n FROM ie_transits WHERE status<>'Completed'"), active_requirements: await c("SELECT COUNT(*) n FROM document_rules WHERE active=1") };
+    transits_active: await c("SELECT COUNT(*) n FROM ie_transits WHERE status<>'Completed'"), active_requirements: await c("SELECT COUNT(*) n FROM document_rules WHERE active IS TRUE") };
 }
 async function auditLog(f) { const pg = page(f); return q(`SELECT a.*, u.name by_user FROM ie_audit_logs a LEFT JOIN users u ON u.id=a.user_id ${str(f.entity) ? 'WHERE a.entity=:e' : ''} ORDER BY a.id DESC LIMIT ${pg.per} OFFSET ${pg.off}`, { e: str(f.entity) }); }
 module.exports = { saveItems, orderDetail, listOrders, checklist, saveReq, reqOne, setReqActive, listReqs, createClearance, clearanceDetail, listClearances, updateClearance, uploadClearanceDoc, verifyClearanceDoc, docFile,

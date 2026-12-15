@@ -113,7 +113,7 @@ test('TEST 6-7: admin review (info/reject/approve), quotation, customer accepts'
   assert.equal((await api('POST', `/quotes/${bk.quotations[0].id}/accept`, { tok: A, body: {} })).status, 409, 'cannot accept twice');
   // Quote acceptance is the customer's confirmation in this legacy customer-freight flow.
   for (const freightBooking of [sea, imp]) {
-    r = await admin(`/admin/workflow/bookings/${freightBooking.id}/quotation`, { lines: { freight: 100000, pickup: 5000, packaging: 3000, handling: 2000, customs: 0, insurance: 4000, additional: 1000, taxes: 15000 }, currency: 'XAF', valid_until: day(10), terms: 'Net 7' });
+    r = await admin(`/admin/workflow/bookings/${freightBooking.id}/quotation`, { lines: { freight: 100000, pickup: 5000, packaging: 3000, handling: 2000, customs: 0, insurance: 4000, additional: 1000, taxes: 15000 }, currency: 'USD', valid_until: day(10), terms: 'Net 7' });
     assert.equal(r.status, 201, JSON.stringify(await j(r)));
     const [quote] = await models.sequelize.query("SELECT id FROM quotations WHERE booking_id=:b AND status='Approved' ORDER BY id DESC", { replacements: { b: freightBooking.id }, type: 'SELECT' }); assert.ok(quote);
     assert.equal((await api('POST', `/quotes/${quote.id}/accept`, { tok: A, body: {} })).status, 200);

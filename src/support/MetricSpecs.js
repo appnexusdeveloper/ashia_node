@@ -56,7 +56,12 @@ async function transitDays(where = '1=1') {
   return r.length ? r.reduce((a, x) => a + days(x.dispatched_at, x.delivered_at), 0) / r.length : null;
 }
 const INTL = "service IN ('International', 'Air Freight', 'Sea Freight')";
-const atRisk = () => count('shipments', "status IN ('Pending', 'In Transit', 'Dispatched', 'Arrived at Hub', 'Out for Delivery', 'Confirmed', 'Pending Pickup', 'Picked Up') AND eta <= :d", { d: dayjs().add(1, 'day').format('YYYY-MM-DD') });
+// A shipment is "active" until it is delivered, cancelled, failed, returned or still a draft.
+const ACTIVE = "'Created', 'Confirmed', 'Pending', 'Pending Pickup', 'Picked Up', 'Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'On Hold', 'Delivery Attempted', 'Delayed'";
+// Delayed = flagged Delayed by an operator, or still active after its expected delivery date. At risk = active, not yet late, due today or tomorrow.
+const delayedWhere = () => ({ w: `status IN (${ACTIVE}) AND (status = 'Delayed' OR eta < :t)`, p: { t: dayjs().format('YYYY-MM-DD') } });
+const delayedCount = () => { const d = delayedWhere(); return count('shipments', d.w, d.p); };
+const atRisk = () => count('shipments', `status IN (${ACTIVE}) AND status <> 'Delayed' AND eta >= :t AND eta <= :d`, { t: dayjs().format('YYYY-MM-DD'), d: dayjs().add(1, 'day').format('YYYY-MM-DD') });
 const units = async (type) => sum('stock_movements', 'quantity', "type = :t AND status = 'Completed'", { t: type });
 
 const SPECS = {
@@ -74,17 +79,15 @@ const SPECS = {
   },
   'global-ops/global-overview': { 'At Risk': async () => N(await atRisk()) },
   'global-ops/delayed-at-risk': {
-    Delayed: async () => N(await count('shipments', "status = 'Delayed'")),
+    Delayed: async () => N(await delayedCount()),
     'At Risk': async () => N(await atRisk()),
     'Avg. Delay': async () => {
-      const r = await rows('shipments', "status = 'Delayed' AND eta IS NOT NULL", {}, 'eta');
+      const dw = delayedWhere(); const r = await rows('shipments', `${dw.w} AND eta IS NOT NULL`, dw.p, 'eta');
       return r.length ? D1(r.reduce((a, x) => a + Math.max(0, days(x.eta, now())), 0) / r.length) + ' d' : '—';
     },
     'Penalty Exposure': async () => N(await sum('claims', 'claimed', "type = 'Delay penalty' AND status IN ('Pending', 'Under Review')")),
   },
   'global-ops/exceptions': {
-    'Open Exceptions': async () => N((await count('complaints', "status <> 'Resolved'")) + (await count('claims', "status IN ('Pending', 'Under Review')"))),
-    'Resolved (7d)': async () => N(await count('complaints', "status = 'Resolved' AND updated_at >= :d", { d: ago(7) })),
   },
   'shipments/all-shipments': { 'Pending Pickup': async () => N(await count('shipments', "status = 'Pending'")) },
   'shipments/cancelled-failed': {

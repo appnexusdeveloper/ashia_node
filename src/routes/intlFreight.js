@@ -20,6 +20,8 @@ r.param('shipmentId', (req, res, next, id) => (/^\d+$/.test(id) ? next() : res.s
 const U = (req) => req.user;
 const file = (req) => (req.files || []).find((f) => f.fieldname === 'file') || (req.files || [])[0];
 
+// International Agents integration: active, verified agents with matching coverage/route/service (origin_country_id, destination_country_id, mode, service)
+r.get('/eligible-agents', wrap((req) => require('../services/IntlAgents').eligibleFor(req.query)));
 r.get('/meta', wrap(async (req) => { await S.ensureReference(); return S.meta(U(req)); }));
 r.get('/options/:src', wrap((req) => S.options(req.params.src, req.query)));
 r.get('/dashboard/statistics', wrap((req) => S.dashboard(req.query, U(req))));

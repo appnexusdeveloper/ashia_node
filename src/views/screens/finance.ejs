@@ -1,0 +1,25 @@
+<% layout('layouts/admin') %>
+<% section('title', screen && screen.title ? screen.title : 'Finance') %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen && screen.title ? screen.title : 'Finance' %></b></div>
+<div class="page-head"><div><h1><%= screen && screen.title ? screen.title : 'Finance' %></h1><p id="f-sub" class="muted"></p></div><div id="f-actions" style="display:flex;gap:8px;flex-wrap:wrap"></div></div>
+<div id="f-msg" role="status" style="display:none;margin-bottom:10px;padding:8px 12px;border-radius:8px"></div>
+<div id="f-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:14px"></div>
+<div id="f-tabs" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px"></div>
+<div class="card"><div class="card-b">
+  <div id="f-filters" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px"></div>
+  <div style="overflow:auto"><table class="tbl" style="width:100%"><thead id="f-head"></thead><tbody id="f-rows"><tr><td>Loading…</td></tr></tbody></table></div>
+  <div id="f-pager" style="display:flex;gap:8px;align-items:center;margin-top:10px"></div>
+</div></div>
+<div class="card" id="f-detail" style="margin-top:14px" hidden><div class="card-h"><h3 id="f-dtitle"></h3></div><div class="card-b" id="f-dbody"></div></div>
+<% if (screen && screen.blocks && screen.blocks.length && mode === 'list') { %>
+<h3 style="margin:18px 0 8px">Operational data views</h3>
+<div class="grid12">
+<% for (const b of screen['blocks'].filter((x) => x && x['t'])) { %>
+  <div class="span-<%= b['span'] ?? 12 %>" style="min-width:0"><%- await include('blocks/' + b['t'], {b: b}) %></div>
+<% } %>
+</div>
+<% } %>
+<div id="f-root" data-token="<%= csrf_token() %>" data-page="<%= page %>" data-mode="<%= mode %>" data-rid="<%= rid %>" data-perms="<%= JSON.stringify(perms || []) %>" data-role="<%= user_role %>" hidden></div>
+<script src="/finance/finance.js?v=2"></script>
+<% __output = end(__output) %>

@@ -84,7 +84,7 @@ class Part1 extends Presets {
                 B.kpis('In Transit|4,762|+9.1%|truck|blue', 'Delivered|3,612|+14.2%|check-circle|green', 'Delayed|184|−8.0%|alert-triangle|pink', 'At Risk|96|+4|clock|yellow', 'Countries Active|9|0|globe|purple'),
                 B.map('Live Operations Map', 8),
                 B.chart('Shipments by Country', 'hbar', 4, {'items' : Part1.donut({'Cameroon' : 5210, 'Gabon' : 1120, 'Chad' : 880, 'CAR' : 620, 'Congo' : 540}), 'h' : 330}),
-                B.table('Active Shipments', 'shipments', 12, {'n' : 8}),
+                B.table('Active Shipments', 'shipments', 12),
             ], 'Worldwide view of every shipment in motion', ['Refresh|refresh-cw', 'Export|download|primary']),
             'live-tracking' : Part1.s('Live Shipment Tracking Map', [
                 B.map('Live Fleet Map', 9, {'h' : 560, 'live' : true}),

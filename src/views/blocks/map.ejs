@@ -14,5 +14,7 @@
         </div>
     </div>
     <div class="card-b"><div class="map" style="height:<%= b['h'] %>px"><%- await include('partials/map-svg', {live: b['live'] ?? false, ...(b['pins'] != null ? {pins: b['pins'], routes: b['routes']} : {})}) %>
-        <div class="map-zoom"><button>+</button><button>−</button></div></div></div>
+        <div class="map-zoom"><button>+</button><button>−</button></div></div>
+    <%- await include('partials/gmap', {pins: b['pins'], h: b['h']}) %>
+</div>
 </div>

@@ -1,0 +1,62 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<% const base = cur.base; const act = cur.rows.filter((r) => r.status === 'Active').length; %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p>One rule for every app: a domestic job is priced in its country's own currency; an international job in <%= cur.international.join(' / ') %>. Rates are "<%= base ? base.code : 'USD' %> per 1 unit", dated, and copied onto each invoice when it is issued.</p></div></div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin:14px 0">
+  <div class="card" style="padding:14px"><small>Base (reporting) currency</small><div style="font-size:24px;font-weight:800"><%= base ? base.code : '—' %></div><small><%= base ? base.name : 'Not set' %></small></div>
+  <div class="card" style="padding:14px"><small>Active currencies</small><div style="font-size:24px;font-weight:800"><%= act %></div></div>
+  <div class="card" style="padding:14px"><small>Last rate update</small><div style="font-size:20px;font-weight:800"><%= cur.last || '—' %></div></div>
+  <div class="card" style="padding:14px"><small>International pricing</small><div style="font-size:20px;font-weight:800"><%= cur.international.join(' · ') %></div></div>
+</div>
+
+<div class="card" style="overflow:auto;margin-bottom:14px"><table class="tbl" style="width:100%">
+  <thead><tr><th>Code</th><th>Currency</th><th>Symbol</th><th>Decimals</th><th>Rate to <%= base ? base.code : 'USD' %></th><th>Rate date</th><th>Source</th><th>Status</th><th></th></tr></thead>
+  <tbody>
+  <% for (const r of cur.rows) { %>
+    <tr>
+      <td><b><%= r.code %></b><% if (r.is_base) { %> <span class="pill" style="background:#EAF1FA;color:#123B78">Base</span><% } %></td>
+      <td><%= r.name %></td><td><%= r.symbol || '' %></td><td><%= r.decimals %></td>
+      <td><%= r.rate_to_usd.toLocaleString('en', { maximumFractionDigits: 8 }) %></td>
+      <td><%= String(r.rate_date).slice(0, 10) %></td><td><%= r.source || '' %></td>
+      <td><span class="pill" style="background:<%= r.status === 'Active' ? '#E6F6EC' : '#FDECEC' %>;color:<%= r.status === 'Active' ? '#1a7f37' : '#c0392b' %>"><%= r.status %></span></td>
+      <td style="white-space:nowrap">
+        <button class="btn" type="button" data-edit='<%= JSON.stringify({ code: r.code, name: r.name, symbol: r.symbol, rate_to_usd: r.rate_to_usd, source: r.source, status: r.status, base: !!r.is_base }) %>'>Edit rate</button>
+        <% if (!r.is_base && r.status === 'Active') { %><button class="btn" type="button" data-base="<%= r.code %>">Make base</button><% } %>
+      </td>
+    </tr>
+  <% } %>
+  </tbody></table></div>
+
+<div class="card" style="padding:16px;margin-bottom:14px">
+  <h3 style="margin:0 0 6px">Add or update a currency / rate</h3>
+  <form id="cur-form" action="/admin/master/currencies/save" style="display:grid;grid-template-columns:90px 1.4fr 80px 1fr 150px 1fr 120px auto;gap:8px;align-items:end"><%- csrf_field() %>
+    <label>Code<input name="code" maxlength="3" required style="text-transform:uppercase"></label>
+    <label>Name<input name="name" required></label>
+    <label>Symbol<input name="symbol" maxlength="8"></label>
+    <label>Rate to <%= base ? base.code : 'USD' %><input name="rate_to_usd" type="number" step="any" min="0" required></label>
+    <label>Rate date<input name="rate_date" type="date" value="<%= new Date().toISOString().slice(0, 10) %>" required></label>
+    <label>Source<input name="source" required placeholder="e.g. BEAC, ECB, Manual"></label>
+    <label>Status<select name="status"><option>Active</option><option>Disabled</option></select></label>
+    <button class="btn primary" type="submit">Save</button>
+  </form>
+  <div data-out style="margin-top:8px;font-size:13px"></div>
+</div>
+<script>
+(function () {
+  var f = document.getElementById('cur-form'); var out = document.querySelector('[data-out]');
+  function post(url, body) {
+    return fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(body).toString() }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); });
+  }
+  f.addEventListener('submit', function (e) { e.preventDefault(); out.style.color = '#555'; out.textContent = 'Saving…';
+    post(f.action, new FormData(f)).then(function (x) { if (!x.ok) { out.style.color = '#c0392b'; out.textContent = x.j.message || 'Failed'; return; } location.reload(); }); });
+  document.querySelectorAll('[data-edit]').forEach(function (b) { b.addEventListener('click', function () {
+    var d = JSON.parse(b.getAttribute('data-edit')); ['code', 'name', 'symbol', 'rate_to_usd', 'source', 'status'].forEach(function (k) { f.elements[k].value = d[k] == null ? '' : d[k]; });
+    f.elements.code.readOnly = true; f.scrollIntoView({ behavior: 'smooth' }); }); });
+  document.querySelectorAll('[data-base]').forEach(function (b) { b.addEventListener('click', function () {
+    if (!confirm('Make ' + b.getAttribute('data-base') + ' the base currency? All rates are re-expressed against it.')) return;
+    var fd = new FormData(f); post('/admin/master/currencies/base', { code: b.getAttribute('data-base'), _token: fd.get('_token') }).then(function (x) { if (!x.ok) { out.style.color = '#c0392b'; out.textContent = x.j.message || 'Failed'; return; } location.reload(); }); }); });
+})();
+</script>
+<% __output = end(__output) %>

@@ -14,7 +14,7 @@ module.exports = (sequelize) => {
     ref_id: { type: D.BIGINT },
     kind: { type: D.STRING(40) },
     status: { type: D.STRING(30) },
-    ref: { type: D.STRING(80) },
+    ref: { type: D.STRING(512) },
     data: { type: D.JSON },
   }, { sequelize, modelName: 'PartnerRecord', tableName: 'partner_records' });
   return PartnerRecord;

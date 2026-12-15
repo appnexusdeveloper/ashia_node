@@ -185,7 +185,13 @@ class DataController {
       }
       const row = await Store.clean(ds, toArray(input(req, 'f', [])));
       const vals = Array.isArray(row) ? row : Object.values(row);
-      abort_if(vals.filter((v) => v !== '' && v !== null && v !== undefined).length === 0, 422, 'Empty record');
+      if (vals.filter((v) => v !== '' && v !== null && v !== undefined).length === 0) {
+        // Same behaviour as every other validation failure: redirect back with a flashed message
+        // instead of leaving the user on a bare "422 Unprocessable Content" page.
+        throw new ValidationError({ f: ['Please fill in at least one field before saving.'] });
+      }
+      const problems = await Store.validate(ds, row);
+      if (problems.length) throw new ValidationError({ f: problems });
       const rec = await db.transaction(async () => Store.add(ds, row, req.user.id));
       await DataController.audit(req, 'create', ds, rec.id);
       req.flash('ok', 'Record added successfully.');
@@ -220,7 +226,14 @@ class DataController {
       }
       const rec = await DatasetRecord.findOne({ where: { dataset: ds, id } });
       abort_unless(rec, 404);
-      await rec.update({ data: await Store.clean(ds, toArray(input(req, 'f', []))), updated_by: req.user.id });
+      const cleaned = await Store.clean(ds, toArray(input(req, 'f', [])));
+      const problems = await Store.validate(ds, cleaned, rec.id);
+      if (problems.length) throw new ValidationError({ f: problems });
+      if (ds === 'recon' && rec.data && rec.data[5] === 'Reconciled' && cleaned[5] === 'Reconciled' && (rec.data[3] !== cleaned[3] || rec.data[2] !== cleaned[2])) {
+        throw new ValidationError({ f: ['A reconciled item cannot change its amount or reference. Set it back to Pending first.'] });
+      }
+      if (ds === 'exceptions' && rec.data && rec.data[5] === 'Resolved' && cleaned[5] !== 'Resolved') throw new ValidationError({ f: ['A resolved exception cannot be reopened. Log a new exception instead.'] });
+      await rec.update({ data: cleaned, updated_by: req.user.id });
       await DataController.audit(req, 'update', ds, id);
       req.flash('ok', 'Record updated successfully.');
       return back(req, res);
@@ -251,6 +264,7 @@ class DataController {
       }
       const rec = await DatasetRecord.findOne({ where: { dataset: ds, id } });
       abort_unless(rec, 404);
+      if (ds === 'recon' && rec.data && rec.data[5] === 'Reconciled') throw new ValidationError({ f: ['A reconciled item cannot be deleted. Set it back to Pending first.'] });
       await rec.destroy(); // soft delete keeps history
       await DataController.audit(req, 'delete', ds, id);
       req.flash('ok', 'Record deleted.');

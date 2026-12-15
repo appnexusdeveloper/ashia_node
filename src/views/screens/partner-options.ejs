@@ -1,0 +1,41 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p>What the transporter app offers at registration. Use <b>*</b> as the country for the default list; a country list (e.g. IN) replaces the default for that country.</p></div></div>
+<div style="display:flex;gap:8px;margin:12px 0">
+  <a class="btn <%= opt.kind === 'business_type' ? 'primary' : '' %>" href="?kind=business_type">Business types</a>
+  <a class="btn <%= opt.kind === 'document_type' ? 'primary' : '' %>" href="?kind=document_type">KYC document types</a>
+  <form method="get" style="margin-left:auto;display:flex;gap:6px"><input type="hidden" name="kind" value="<%= opt.kind %>"><input name="country" value="<%= opt.country %>" placeholder="Country (IN, CM, *)" style="width:140px"><button class="btn" type="submit">Filter</button></form>
+</div>
+<div class="card" style="overflow:auto;margin-bottom:14px"><table class="tbl" style="width:100%">
+  <thead><tr><th>Country</th><th>Code</th><th>Name</th><% if (opt.kind === 'document_type') { %><th>Required</th><% } %><th>Status</th><th></th></tr></thead><tbody>
+  <% for (const r of opt.rows) { %><tr><td><b><%= r.country %></b></td><td><code><%= r.code %></code></td><td><%= r.name %></td>
+    <% if (opt.kind === 'document_type') { %><td><%= (r.required === true || r.required === 1 || r.required === '1') ? 'Yes' : 'No' %></td><% } %>
+    <td><%= r.status %></td>
+    <td style="white-space:nowrap"><button class="btn" type="button" data-edit='<%= JSON.stringify({ country: r.country, code: r.code, name: r.name, required: (r.required === true || r.required === 1 || r.required === '1'), status: r.status }) %>'>Edit</button>
+    <% if (r.status === 'Active') { %><button class="btn" type="button" data-del="<%= r.id %>">Disable</button><% } %></td></tr><% } %>
+  <% if (!opt.rows.length) { %><tr><td colspan="6" style="text-align:center;padding:16px;color:#6b7a90">Nothing here yet.</td></tr><% } %>
+  </tbody></table></div>
+<div class="card" style="padding:16px">
+  <h3 style="margin:0 0 6px">Add / update</h3>
+  <form id="po-form" action="/admin/master/partner-options/save" style="display:grid;grid-template-columns:100px 1fr 2fr 110px 110px auto;gap:8px;align-items:end"><%- csrf_field() %>
+    <input type="hidden" name="kind" value="<%= opt.kind %>">
+    <label>Country<input name="country" value="<%= opt.country || '*' %>" required></label>
+    <label>Code<input name="code" required placeholder="e.g. llp"></label>
+    <label>Name<input name="name" required></label>
+    <label>Required<select name="required"><option value="false">No</option><option value="true">Yes</option></select></label>
+    <label>Status<select name="status"><option>Active</option><option>Disabled</option></select></label>
+    <button class="btn primary" type="submit">Save</button>
+  </form><div data-out style="margin-top:8px;font-size:13px"></div>
+</div>
+<script>
+(function () {
+  var f = document.getElementById('po-form'); var out = document.querySelector('[data-out]');
+  function post(url, body) { return fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(body).toString() }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); }); }
+  f.addEventListener('submit', function (e) { e.preventDefault(); post(f.action, new FormData(f)).then(function (x) { if (!x.ok) { out.style.color = '#c0392b'; out.textContent = x.j.message || 'Failed'; return; } location.reload(); }); });
+  document.querySelectorAll('[data-edit]').forEach(function (b) { b.addEventListener('click', function () { var d = JSON.parse(b.getAttribute('data-edit')); f.elements.country.value = d.country; f.elements.code.value = d.code; f.elements.name.value = d.name; f.elements.required.value = d.required ? 'true' : 'false'; f.elements.status.value = d.status; f.scrollIntoView({ behavior: 'smooth' }); }); });
+  document.querySelectorAll('[data-del]').forEach(function (b) { b.addEventListener('click', function () { if (!confirm('Disable this option?')) return; post('/admin/master/partner-options/' + b.getAttribute('data-del') + '/disable', { _token: new FormData(f).get('_token') }).then(function () { location.reload(); }); }); });
+})();
+</script>
+<% __output = end(__output) %>

@@ -18,7 +18,7 @@ const h = (fn, status) => async (req, res) => {
 };
 const P = (perm) => (req, res, next) => (K.can(req.user, perm) ? next() : res.status(403).json({ success: false, message: 'You do not have permission to do this.' }));
 const view = (req, res, next) => (Access.can(req.user, 'drivers') && K.can(req.user, 'directory.view') ? next() : res.status(403).json({ success: false, message: 'You do not have access to Driver Administration.' }));
-const id = (req) => Number(req.params.id); const B = (req) => req.body || {}; const F = (req) => req.files || [];
+const id = (req) => { const n = Number(req.params.id); if (!Number.isInteger(n) || n < 1) { const e = new Error('Driver not found.'); e.status = 404; throw e; } return n; }; const B = (req) => req.body || {}; const F = (req) => req.files || [];
 const send = (res, file, name, mime, download) => { res.setHeader('X-Content-Type-Options', 'nosniff'); if (mime) res.setHeader('Content-Type', mime); res.setHeader('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${String(name || 'file').replace(/"/g, '')}"`); res.setHeader('Cache-Control', 'private, no-store'); res.sendFile(file); };
 const csv = (res, name, columns, rows) => { const qt = (v) => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"'; res.setHeader('Content-Type', 'text/csv; charset=utf-8'); res.setHeader('Content-Disposition', `attachment; filename="${name}.csv"`); res.send('﻿' + [columns.map((c) => qt(c[1])), ...rows.map((x) => columns.map((c) => qt(x[c[0]])))].map((l) => l.join(',')).join('\r\n')); };
 const fileRoute = (fn) => async (req, res) => { try { req.user.ip = req.ip; await fn(req, res); } catch (e) { res.status(e.status || 500).json({ success: false, message: e.status ? e.message : 'Unexpected server error.' }); } };
@@ -54,6 +54,7 @@ r.post('/drivers/:id/safety-incidents', P('safety.manage'), h((req) => O.addInci
 r.post('/drivers/:id/training', P('safety.manage'), h((req) => O.addTraining(id(req), B(req), req.user), 201));
 r.post('/drivers/:id/improvement-plans', P('safety.manage'), h((req) => O.addPlan(id(req), B(req), req.user), 201));
 r.post('/drivers/:id/improvement-plans/:pid/close', P('safety.manage'), h((req) => O.closePlan(id(req), Number(req.params.pid), req.user)));
+r.post('/drivers/:id/sync-app', P('driver.edit'), h(async (req) => { const AS = require('../services/driver/AppSync'); await AS.syncDriver(id(req)); return C.get(id(req), req.user); }));   // pull the driver's app uploads/profile into this record
 r.get('/drivers/:id/employment', h((req) => C.employment(id(req), req.user)));
 r.post('/drivers/:id/employment', P('employment.manage'), h((req) => C.addEmployment(id(req), B(req), req.user, F(req)), 201));
 r.put('/drivers/:id/employment/:eid', P('employment.manage'), h((req) => C.updateEmployment(id(req), Number(req.params.eid), B(req), req.user, F(req))));
@@ -74,6 +75,10 @@ r.post('/drivers/:id/restrict', P('suspend'), h((req) => O.suspend(id(req), B(re
 r.post('/drivers/:id/reactivate', P('reactivate'), h((req) => O.reactivateDriver(id(req), B(req), req.user)));
 
 // applications
+const PQ = require('../services/driver/PartnerQueue');   // verification queue for drivers created by transporters
+r.get('/partner-queue', h((req) => PQ.list(req.query)));
+r.post('/partner-queue/:id/approve', P('driver.edit'), h((req) => PQ.decide(id(req), 'approve', B(req), req.user)));
+r.post('/partner-queue/:id/reject', P('driver.edit'), h((req) => PQ.decide(id(req), 'reject', B(req), req.user)));
 r.get('/applications', h((req) => C.appList(req.query)));
 r.post('/applications', P('driver.create'), h((req) => C.appCreate(B(req), F(req), req.user, 'Web Portal'), 201));
 r.get('/applications/:id', h((req) => C.appGet(id(req), req.user)));

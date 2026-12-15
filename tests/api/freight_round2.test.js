@@ -74,7 +74,7 @@ test('Price & send keeps the breakdown, links the quotation, defaults VAT to 0% 
   let d = (await staff('GET', `/${bk.id}`)).d; quote = { id: d.booking.quotation_id }; assert.ok(quote.id);
   const page = await (await req('/admin/quotes/quote-requests', { headers: { accept: 'text/html' } })).text();
   const m = /data-qp-open="(\d+)"[\s\S]*?name="vat_rate"[^>]*value="([\d.]+)"/.exec(page); if (m) assert.equal(m[2], '0', 'VAT pre-filled from the international service (0%)');
-  let r = await admin(`/admin/quotes/${quote.id}/price`, { base: 500000, fuel: 50000, handling: 25000, vat_rate: 0, currency: 'XAF' }); assert.equal(r.status, 200, JSON.stringify(await j(r)));
+  let r = await admin(`/admin/quotes/${quote.id}/price`, { base: 500000, fuel: 50000, handling: 25000, vat_rate: 0, currency: 'USD' }); assert.equal(r.status, 200, JSON.stringify(await j(r)));
   d = (await staff('GET', `/${bk.id}`)).d; const cur = d.pricing.find((x) => x.is_current);
   assert.equal(Number(cur.freight), 500000); assert.equal(Number(cur.additional), 50000); assert.equal(Number(cur.handling), 25000); assert.equal(Number(cur.tax_rate), 0); assert.equal(Number(cur.total), 575000);
   assert.equal(Number(cur.quotation_id), quote.id); assert.deepEqual(cur.line_items.map((x) => [x.code, x.amount]), [['base', 500000], ['fuel', 50000], ['handling', 25000], ['tax', 0]]);
@@ -112,7 +112,7 @@ test('payments: mode flag, mobile-money payer validation, card / bank responses'
   const inv = await models.sequelize.query('SELECT id FROM invoices WHERE booking_id=:b', { replacements: { b: bk.id }, type: 'SELECT' });
   // approve the booking so an invoice exists
   await models.sequelize.query("UPDATE bookings SET status='Approved' WHERE id=:b", { replacements: { b: bk.id } }); await require('../../src/services/FreightAdminSync').raiseInvoiceIfReady(bk.id); void inv;
-  let r = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'mobile_money', phone: '12', operator: 'orange' } });
+  let r = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'mobile_money', phone: '12', operator: 'bogus' } });
   assert.equal(r.status, 422); assert.ok(r.body.error.field_errors.phone && r.body.error.field_errors.operator, JSON.stringify(r.body));
   r = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'bank_transfer' } });
   assert.equal(r.status, 201, JSON.stringify(r.body)); assert.equal(r.body.data.mode, 'live'); assert.ok(r.body.data.reference); assert.ok('bank_details' in r.body.data); assert.equal(r.body.data.checkout_url, null);

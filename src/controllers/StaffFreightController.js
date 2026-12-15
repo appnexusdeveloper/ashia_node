@@ -69,9 +69,10 @@ module.exports = {
     const lines = {}; let total = 0; const errs = {};
     for (const k of LINES) { const v = Number((req.body.lines || {})[k] || 0); if (!(v >= 0)) errs[`lines.${k}`] = ['Must be zero or more.']; lines[k] = v; total += v; }
     if (!(lines.freight > 0)) errs['lines.freight'] = ['Freight charges are required.'];
-    const cur = (str(req.body.currency) || 'XAF').toUpperCase(); if (!/^[A-Z]{3}$/.test(cur)) errs.currency = ['3-letter currency code required.'];
+    let cur = (str(req.body.currency) || '').toUpperCase(); try { cur = require('../support/CurrencyRule').forBooking(b, cur).currency; } catch (e) { if (e.fieldErrors) Object.assign(errs, e.fieldErrors); else throw e; }
     const vu = str(req.body.valid_until); if (!/^\d{4}-\d{2}-\d{2}$/.test(vu) || vu < new Date().toISOString().slice(0, 10)) errs.valid_until = ['A future valid_until date (YYYY-MM-DD) is required.'];
     if (Object.keys(errs).length) return bad(res, errs);
+    await run("UPDATE quotations SET deleted_at=:t, updated_at=:t WHERE booking_id=:b AND status='Under Review' AND (amount IS NULL OR amount=0)", { t: new Date(), b: b.id });   // the auto-created placeholder is replaced by this priced quotation
     await run("UPDATE quotations SET status='Superseded', updated_at=:t WHERE booking_id=:b AND status='Approved'", { t: new Date(), b: b.id });
     const [{ n }] = await q('SELECT COUNT(*) n FROM quotations'); const num = `QT-${String(7000 + Number(n) + 1)}`; const t = new Date();
     await run("INSERT INTO quotations (number, customer_id, service, route, amount, valid_until, status, booking_id, lines, currency, terms, created_at, updated_at) VALUES (:n,:c,:s,:r,:a,:v,'Approved',:b,:l,:cu,:te,:t,:t)",

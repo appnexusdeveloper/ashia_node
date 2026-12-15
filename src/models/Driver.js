@@ -17,6 +17,11 @@ module.exports = (sequelize) => {
     user_id: { type: D.BIGINT },
     transporter_id: { type: D.BIGINT },
     branch_id: { type: D.BIGINT },
+    vehicle_id: { type: D.BIGINT },
+    verification_status: { type: D.STRING(20) },
+    driver_type: { type: D.STRING(20) },
+    main_driver_id: { type: D.BIGINT },
+    driver_type_locked: { type: D.BOOLEAN, defaultValue: false },
   }, { sequelize, modelName: 'Driver', tableName: 'drivers', paranoid: true });
   return Driver;
 };

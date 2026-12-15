@@ -6,7 +6,10 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js",
+    "predev": "node scripts/free-port.js",
+    "invoices:backfill": "node scripts/raise-missing-invoices.js",
+    "geo:backfill": "node scripts/backfill-geo.js",
+    "dev": "node server.js",
     "build": "vite build",
     "build:watch": "vite build --watch",
     "migrate": "node database/scripts/migrate.js up",
@@ -26,6 +29,7 @@
     "connect-pg-simple": "^10.0.0",
     "cookie-parser": "^1.4.7",
     "country-list-with-dial-code-and-flag": "^5.1.2",
+    "country-state-city": "^3.2.1",
     "dayjs": "^1.11.23",
     "dotenv": "^18.0.10",
     "ejs": "^7.0.2",
@@ -53,3 +57,4 @@
     "vite": "^7.0.7"
   }
 }
+

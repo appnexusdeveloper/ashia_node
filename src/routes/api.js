@@ -21,6 +21,7 @@ const EX = require('../controllers/Api/CustomerExtrasController');
 const D = require('../controllers/Api/MobileDeviceController');
 const FR = require('../controllers/Api/CustomerFreightController');
 const OR = require('../controllers/OrdersController').customer;
+const CP = require('../controllers/Api/CustomerPricingController');
 
 const router = express.Router();
 const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -37,7 +38,7 @@ router.use((req, res, next) => {            // CORS + headers the mobile/web cli
   req.expectsJson = () => true;
   next();
 });
-router.use(express.json({ limit: '1mb' }));
+router.use(express.json({ limit: '1mb', verify: (req, res, buf) => { req.rawBody = buf; } }));   // raw bytes are kept for webhook signature checks
 router.use(express.urlencoded({ extended: true, limit: '1mb' }));   // form-urlencoded
 router.use(require('../middleware/bodyParsers').multipart());        // form-data (Postman default)
 router.use((req, res, next) => { if (!req.body || typeof req.body !== 'object') req.body = {}; next(); });
@@ -84,6 +85,8 @@ v1.patch('/mobile/device/preferences', wrap(D.save));
 // Customer freight application (air/sea/import/export bookings, customs, delivery) - registered before the generic /customer/bookings/:id patterns.
 v1.get('/freight/config', wrap(FR.config));
 v1.get('/seaports', wrap(FR.seaports));
+v1.get('/freight/seaports', wrap(FR.seaports));
+v1.get('/freight/required-fields', wrap(FR.requiredFields));
 v1.get('/airports/by-country', wrap(FR.airportsByCountry));
 v1.get('/freight/airports', wrap(FR.airports));
 v1.get('/cargo-categories', wrap(FR.cargoCategories));
@@ -99,6 +102,7 @@ v1.get('/customer/customs', authApi, wrap(FR.listCustoms));
 v1.post('/customer/customs', authApi, wrap(FR.requestCustoms));
 v1.get('/customer/customs/:id', authApi, wrap(FR.getCustoms));
 v1.post('/customer/customs/:id/documents', authApi, wrap(FR.uploadCustomsDoc));
+v1.post('/customer/customs/:id/info-response', authApi, wrap(FR.customsInfoResponse));
 v1.get('/customer/deliveries', authApi, wrap(FR.listDeliveries));
 v1.get('/customer/deliveries/:id', authApi, wrap(FR.getDelivery));
 v1.post('/customer/shipments/:id/delivery-schedule', authApi, wrap(FR.scheduleDelivery));
@@ -247,6 +251,10 @@ v1.put('/customer/bookings/drafts/:id/additional-services', authApi, wrap(BF.sav
 v1.get('/customer/bookings/drafts/:id/review', authApi, wrap(BF.review));
 v1.post('/customer/bookings/drafts/:id/submit', authApi, wrap(BF.submit));
 // Quotes, booking change requests, payments.
+// Pricing engine (customer): estimate, compare, formal quotations (own only), PDF, accept / decline, convert to booking
+v1.get('/pricing/meta', authApi, wrap(CP.meta)); v1.post('/pricing/estimate', authApi, wrap(CP.estimate)); v1.post('/pricing/compare', authApi, wrap(CP.compare));
+v1.post('/pricing/quotations', authApi, wrap(CP.requestQuote)); v1.get('/pricing/quotations', authApi, wrap(CP.list)); v1.get('/pricing/quotations/:id', authApi, wrap(CP.get)); v1.get('/pricing/quotations/:id/pdf', authApi, wrap(CP.pdf));
+v1.post('/pricing/quotations/:id/accept', authApi, wrap(CP.accept)); v1.post('/pricing/quotations/:id/decline', authApi, wrap(CP.decline)); v1.post('/pricing/quotations/:id/convert-to-booking', authApi, wrap(CP.convert));
 v1.post('/quotes', authApi, wrap(QP.requestQuote));
 v1.get('/quotes', authApi, wrap(QP.listQuotes)); v1.get('/customer/quotes', authApi, wrap(QP.listQuotes));
 v1.get('/quotes/:id', authApi, wrap(QP.getQuote));
@@ -267,6 +275,7 @@ v1.get('/customer/wallet/transactions', authApi, wrap(WC.customer.transactions))
 v1.get('/payments/mode', wrap(QP.mode));
 v1.post('/payments/intents', authApi, wrap(QP.createIntent));
 v1.post('/customer/bookings/:id/declarations', authApi, wrap(QP.declarations));
+v1.post('/customer/bookings/:id/info-response', authApi, wrap(QP.infoResponse));
 v1.get('/customer/bookings/:id/confirmation', authApi, wrap(QP.confirmation));
 v1.get('/payments/:id', authApi, wrap(QP.getPayment));
 v1.post('/payments/:id/retry', authApi, wrap(QP.retryPayment));
@@ -277,14 +286,22 @@ v1.get('/customer/notifications/unread-count', authApi, wrap(CS.unreadCount));
 v1.patch('/customer/notifications/read-all', authApi, wrap(CS.markAllRead));
 v1.patch('/notifications/:id/read', authApi, wrap(CS.markRead));
 v1.post('/customer/devices', authApi, wrap(CS.registerDevice));
+v1.delete('/customer/devices', authApi, wrap(CS.unregisterDevice));   // device from X-Device-Id / body / ?token=
+v1.delete('/customer/devices/:deviceId', authApi, wrap((req, res) => { req.body = { ...(req.body || {}), device_id: req.params.deviceId }; return CS.unregisterDevice(req, res); }));
 v1.get('/customer/tickets', authApi, wrap(CS.tickets));
 v1.post('/customer/tickets', authApi, wrap(CS.createTicket));
 v1.get('/customer/tickets/:id', authApi, wrap(CS.getTicket));
 v1.post('/customer/tickets/:id/messages', authApi, wrap(CS.replyTicket));
 v1.post('/customer/claims', authApi, wrap(CS.submitClaim));
 v1.get('/customer/claims/:id', authApi, wrap(CS.getClaim));
+v1.get('/customer/claims', authApi, wrap(CS.claims)); v1.post('/customer/claims/:id/evidence', authApi, wrap(CS.claimEvidence));
+v1.post('/customer/tickets/:id/attachments', authApi, wrap(CS.attachTicket)); v1.post('/customer/tickets/:id/reopen', authApi, wrap(CS.reopenTicket)); v1.post('/customer/tickets/:id/feedback', authApi, wrap(CS.feedbackTicket));
+v1.get('/customer/support/categories', authApi, CS.ticketCategories); v1.get('/customer/support/files/:id', authApi, wrap(CS.supportFile));
+v1.get('/customer/complaints', authApi, wrap(CS.complaints)); v1.post('/customer/complaints', authApi, wrap(CS.createComplaint)); v1.get('/customer/complaints/:id', authApi, wrap(CS.getComplaint)); v1.post('/customer/complaints/:id/respond', authApi, wrap(CS.respondComplaint));
+v1.get('/customer/refunds', authApi, wrap(CS.refunds)); v1.get('/customer/refunds/:id', authApi, wrap(CS.getRefund));
 v1.get('/support/faq', wrap(CS.faq));
 v1.get('/support/contact', wrap(CS.contact));
+v1.use('/support', require('./supportDesk').api);   // staff Support & Claims API (bearer token, support permissions)
 v1.get('/countries', wrap(IN.countries));
 v1.get('/countries/transit-options', wrap(IN.transit));
 v1.get('/countries/:code/cities', wrap(IN.cities));
@@ -319,7 +336,7 @@ v1.put('/customer/company/registration', authApi, wrap(AC.saveRegistration));
 v1.get('/customer/addresses', authApi, wrap(AC.addresses));
 v1.post('/customer/addresses', authApi, wrap(AC.createAddress));
 v1.get('/customer/addresses/:id', authApi, wrap(AC.getAddress));
-v1.patch('/customer/addresses/:id', authApi, wrap(AC.updateAddress));
+v1.patch('/customer/addresses/:id', authApi, wrap(AC.updateAddress)); v1.put('/customer/addresses/:id', authApi, wrap(AC.updateAddress));
 v1.delete('/customer/addresses/:id', authApi, wrap(AC.deleteAddress));
 v1.get('/customer/payment-methods', authApi, wrap(AC.paymentMethods));
 v1.post('/customer/payment-methods', authApi, wrap(AC.addPaymentMethod));
@@ -362,11 +379,31 @@ v1.get('/locations/search', wrap(EX.locationSearch));
 v1.get('/locations/reverse-geocode', wrap(EX.reverseGeocode));
 v1.post('/routes/international', wrap(EX.international));
 v1.post('/service-availability', wrap(BF.availability));
+// Finance & Accounting: own-records endpoints for the three apps + payment webhook (same database as the admin portal)
+const FM = require('./financeMobile');
+v1.use('/customer/finance', FM.customer(authApi)); v1.use('/driver/finance', FM.driver(authApi)); v1.use('/partner/finance', FM.partner(authApi)); v1.use('/finance/webhooks', FM.webhook());
 v1.use('/driver', require('./driver')(authApi, limit));
 v1.use(require('./partner')(authApi, limit));
 // Bare base paths return an API index instead of 404.
 const apiIndex = (req, res) => res.json({ success: true, data: { name: 'ASHIA Logistics API', version: 'v1', apps: { driver: '/api/v1/driver', customer: '/api/v1/customer', partner: '/api/v1/partner' } }, message: 'OK' });
 router.all(['/', '/v1', '/v1/', '/v1/customer', '/v1/transporter', '/v1/partner'], apiIndex);
+// ── CRM & Marketing (customer app + provider webhooks). Customers only ever see their own records; internal pipeline/audience data is never exposed.
+const CRM = require('../services/Crm');
+const { customerOf } = require('../controllers/Api/CustomerAppController');
+const crmC = (fn) => wrap(async (req, res) => { const c = await customerOf(req.apiUser); try { return ok(res, await fn(req, c)); } catch (e) { if (e.status) throw new ApiError(e.status, e.message, e.errors || {}); throw e; } });
+v1.post('/crm/enquiries', authApi, crmC((req, c) => CRM.enquiry(c, req.apiUser, req.body || {})));
+v1.get('/crm/customer/enquiries', authApi, crmC((req, c) => CRM.customerEnquiries(c.id)));
+v1.get('/crm/customer/promotional-offers', authApi, crmC((req, c) => CRM.customerOffers(c.id)));
+v1.post('/crm/customer/promo/validate', authApi, crmC((req, c) => CRM.validateCode(req.body.code, { customer_id: c.id, amount: req.body.amount, service: req.body.service, scope: req.body.scope, origin: req.body.origin, destination: req.body.destination }))); // amount is the price being quoted; the discount is always computed on the server
+v1.post('/crm/customer/promo/apply', authApi, crmC((req, c) => CRM.redeem(req.body.code, c.id, { type: req.body.type === 'quotation' ? 'quotation' : 'booking', id: Number(req.body.id) })));
+v1.get('/crm/customer/communication-preferences', authApi, crmC((req, c) => CRM.prefsGet(c.id)));
+v1.put('/crm/customer/communication-preferences', authApi, crmC((req, c) => CRM.prefsSet(c.id, req.body || {})));
+v1.get('/crm/customer/communication-history', authApi, crmC((req, c) => CRM.customerHistory(c.id)));
+v1.post('/crm/webhooks/:channel', wrap(async (req, res) => { // provider delivery callbacks; shared secret required
+  const secret = process.env.CRM_WEBHOOK_SECRET; if (!secret || req.get('X-Webhook-Secret') !== secret) throw new ApiError(401, 'Invalid webhook signature.');
+  const ch = { email: 'Email', sms: 'SMS', push: 'Push' }[req.params.channel]; if (!ch) throw new ApiError(404, 'Unknown channel.');
+  try { return ok(res, await CRM.Comm.callback(ch, req.body || {})); } catch (e) { if (e.status) throw new ApiError(e.status, e.message); throw e; }
+}));
 router.use('/v1', v1);
 
 router.use((req, res) => fail(req, res, 404, 'Route not found.', {}, 'NOT_FOUND'));
@@ -376,6 +413,7 @@ router.use((err, req, res, next) => {
   if (err instanceof ApiError) return fail(req, res, err.status, err.message, err.fieldErrors, err.code);
   if (err.code === 'LIMIT_FILE_SIZE') return fail(req, res, 413, 'The file is too large (max 10 MB).', {}, 'PAYLOAD_TOO_LARGE');
   if (err.type === 'entity.parse.failed') return fail(req, res, 400, 'Malformed JSON body.', {}, 'BAD_REQUEST');
+  if (err && /^Sequelize(UniqueConstraint|Validation)Error$/.test(err.name)) { const fe = {}; for (const x of err.errors || []) (fe[x.path || 'base'] = fe[x.path || 'base'] || []).push(err.name === 'SequelizeUniqueConstraintError' ? 'This value is already in use.' : x.message); console.error('[api error] ' + requestId(req) + ' ' + req.method + ' ' + req.originalUrl + ' :: ' + err.name + ' ' + Object.keys(fe).join(',')); return fail(req, res, 422, 'The given data was invalid.', fe, 'VALIDATION_ERROR'); }
   const status = err.status || err.statusCode || 500;
   if (status >= 500) console.error(`[api error] ${requestId(req)} ${req.method} ${req.originalUrl} :: ${err && err.message}`, err);
   return fail(req, res, status, status >= 500 ? 'Server Error' : err.message, {});

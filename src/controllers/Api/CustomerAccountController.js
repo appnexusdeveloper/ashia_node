@@ -1,7 +1,9 @@
 'use strict';
+const StaticOtp = require('../../support/StaticOtp');
 /** Customer app account: auth extras, settings, contact, company, addresses, saved payment methods, sessions, closure, wallet. */
 const crypto = require('node:crypto');
 const { sequelize, User } = require('../../models');
+const GP = require('../../services/GeoPoints');
 const T = require('../../services/ApiTokens');
 const config = require('../../config');
 const { ApiError, ok } = require('../../utils/apiResponse');
@@ -84,8 +86,8 @@ module.exports = {
   async emailSend(req, res) {
     const u = req.apiUser; if (u.email_verified_at) return ok(res, { sent: false, already_verified: true }, 'Your email is already verified.');   // idempotent, not a 409
     if (!u.email || /@phone\.ashia\.local$/.test(u.email)) throw E('email', 'Add an email address to your profile first.');
-    // TESTING: static token so the app can confirm with 123456 (STATIC_OTP=off restores random links).
-    const token = process.env.STATIC_OTP === 'off' ? crypto.randomBytes(24).toString('hex') : '123456'; const t = new Date();
+    // OTP_STATIC (dev/test only): fixed token.
+    const token = StaticOtp.enabled() ? StaticOtp.CODE : crypto.randomBytes(24).toString('hex'); const t = new Date();
     await run("UPDATE api_otps SET consumed_at=:n WHERE login=:l AND purpose='email_verify' AND consumed_at IS NULL", { n: t, l: u.email.toLowerCase() });
     await run("INSERT INTO api_otps (login, purpose, code_hash, attempts, expires_at, created_at, updated_at) VALUES (:l,'email_verify',:h,0,:e,:t,:t)", { l: u.email.toLowerCase(), h: T.sha(token), e: new Date(Date.now() + 86400000), t });
     const link = `${config.app.url || ''}/api/v1/auth/email/verify/${token}`;
@@ -100,8 +102,8 @@ If you did not create an account you can ignore this message.` }).catch(() => {}
   },
 
   async emailConfirm(req, res) {
-    // TESTING: the static code confirms the email even when no link was issued (phone OTP may already have verified it).
-    if (process.env.STATIC_OTP !== 'off' && str(req.params.token) === '123456') {
+    // OTP_STATIC (dev/test only): the fixed code confirms the email even when no link was issued.
+    if (StaticOtp.enabled() && str(req.params.token) === StaticOtp.CODE) {
       const u = req.apiUser; if (u && !u.email_verified_at) await u.update({ email_verified_at: new Date() });
       return ok(res, { verified: true }, 'Email verified.');
     }
@@ -293,8 +295,10 @@ If you did not create an account you can ignore this message.` }).catch(() => {}
     const v = addressFields(req.body || {}, true); const t = new Date();
     const first = !(await one('SELECT id FROM customer_addresses WHERE customer_id=:c AND deleted_at IS NULL', { c: c.id }));
     if (v.is_default || first) await run('UPDATE customer_addresses SET is_default=:f WHERE customer_id=:c', { f: false, c: c.id });
-    await run('INSERT INTO customer_addresses (customer_id, label, kind, line1, city, country, contact_name, contact_phone, instructions, lat, lon, is_default, created_at, updated_at) VALUES (:c,:label,:kind,:line1,:city,:country,:contact_name,:contact_phone,:instructions,:lat,:lon,:def,:t,:t)', { c: c.id, ...v, def: !!(v.is_default || first), t });
-    ok(res, addrView(await one('SELECT * FROM customer_addresses WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id })), 'Address added.', 201);
+    await run('INSERT INTO customer_addresses (customer_id, label, kind, line1, city, country, contact_name, contact_phone, instructions, lat, lon, geo_source, is_default, created_at, updated_at) VALUES (:c,:label,:kind,:line1,:city,:country,:contact_name,:contact_phone,:instructions,:lat,:lon,:gs,:def,:t,:t)', { c: c.id, ...v, gs: v.lat == null ? null : 'device', def: !!(v.is_default || first), t });
+    const created = await one('SELECT id FROM customer_addresses WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id });
+    await run('UPDATE customer_addresses SET building=:b, landmark=:l, postal_code=:p, state=:s WHERE id=:i', { b: v.building || null, l: v.landmark || null, p: v.postal_code || null, s: v.state || null, i: created.id });
+    ok(res, addrView(await one('SELECT * FROM customer_addresses WHERE id=:i', { i: created.id })), 'Address added.', 201);
   }),
   updateAddress: wrap(async (req, res, c) => {
     const a = await ownAddress(req, c); const v = addressFields(req.body || {}, false);
@@ -376,7 +380,7 @@ async function ownAddress(req, c) {
 function addrView(a) {
   const ph = a.contact_phone ? String(a.contact_phone).replace(/[^\d+]/g, '') : '';
   const lat = a.lat == null ? null : Number(a.lat); const lon = a.lon == null ? null : Number(a.lon);
-  return { id: a.id, label: a.label, type: a.kind, kind: a.kind, country_code: a.country, country: a.country, city: a.city, address_lines: a.line1, line1: a.line1, address: a.line1, instructions: a.instructions || null, contact_name: a.contact_name, contact_phone: ph ? (ph.startsWith('+') ? ph : `+${ph}`) : null, is_default: !!a.is_default, lat, lon, geo_point: lat == null || lon == null ? null : { lat, lng: lon } };
+  return { id: a.id, label: a.label, type: a.kind, kind: a.kind, country_code: a.country, country: a.country, city: a.city, address_lines: a.line1, line1: a.line1, address: a.line1, instructions: a.instructions || null, address_line: a.line1, building: a.building || null, landmark: a.landmark || null, state: a.state || null, postal_code: a.postal_code || null, contact_name: a.contact_name, contact_phone: ph ? (ph.startsWith('+') ? ph : `+${ph}`) : null, is_default: !!a.is_default, lat, lon, geo_point: lat == null || lon == null ? null : { lat, lng: lon }, geo_source: a.geo_source || null, in_service_area: lat == null || lon == null ? null : GP.inServiceArea(lat, lon) };
 }
 function addressFields(b0, full) {
   const b = { ...b0 }; const gp = b.geo_point || {};
@@ -396,9 +400,13 @@ function addressFields(b0, full) {
   if (has('contact_phone')) { const x = b.contact_phone ? H.normPhone(b.contact_phone) : ''; if (x && !H.validPhone(x)) errs.contact_phone = ['A valid phone number is required.']; v.contact_phone = x || null; }
   if (has('lat') || has('lon')) {
     const la = Number(b.lat); const lo = Number(b.lon);
-    if (b.lat == null || b.lon == null) { v.lat = null; v.lon = null; } else if (!(la >= -90 && la <= 90)) errs.lat = ['The latitude must be between -90 and 90.']; else if (!(lo >= -180 && lo <= 180)) errs.lon = ['The longitude must be between -180 and 180.']; else { v.lat = la; v.lon = lo; }
+    if (b.lat == null || b.lon == null) { v.lat = null; v.lon = null; } else if (!(la >= -90 && la <= 90)) errs.lat = ['The latitude must be between -90 and 90.']; else if (!(lo >= -180 && lo <= 180)) errs.lon = ['The longitude must be between -180 and 180.']; else { v.lat = la; v.lon = lo; v.geo_source = 'device'; }
   }
   if (has('instructions')) v.instructions = str(b.instructions).slice(0, 500) || null;
+  if (has('building')) v.building = str(b.building).slice(0, 160) || null;
+  if (has('landmark')) v.landmark = str(b.landmark).slice(0, 160) || null;
+  if (has('state') || has('region')) v.state = str(b.state || b.region).slice(0, 80) || null;
+  if (has('postal_code') || has('pincode')) { const x = str(b.postal_code || b.pincode); if (x && String(v.country || b.country || '').toUpperCase() === 'IN' && !/^\d{6}$/.test(x)) errs.postal_code = ['An Indian PIN code has 6 digits.']; v.postal_code = x.slice(0, 20) || null; }
   if (has('is_default')) v.is_default = b.is_default === true;
   if (Object.keys(errs).length) throw multi(errs);
   if (full) { v.contact_name = v.contact_name || null; v.contact_phone = v.contact_phone || null; v.instructions = v.instructions || null; v.lat = v.lat ?? null; v.lon = v.lon ?? null; v.is_default = v.is_default === true; }

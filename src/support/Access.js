@@ -22,10 +22,15 @@ class Access {
 
 Access.ROLES = {
   super_admin: { label: 'Super Admin', modules: '*' },
-  operations_manager: { label: 'Operations Manager', modules: ['trade', 'business', 'global-ops', 'shipments', 'bookings', 'dispatch', 'marketplace', 'international', 'warehouse', 'smart-wms', 'customers', 'transporters', 'drivers', 'fleet', 'branches', 'support', 'reports'] },
+  operations_manager: { label: 'Operations Manager', modules: ['trade', 'business', 'global-ops', 'shipments', 'bookings', 'pricing', 'dispatch', 'marketplace', 'international', 'warehouse', 'smart-wms', 'customers', 'transporters', 'drivers', 'fleet', 'branches', 'agents', 'vendors', 'support', 'reports'] },
   dispatcher: { label: 'Dispatcher', modules: ['business', 'global-ops', 'shipments', 'bookings', 'dispatch', 'drivers', 'fleet'] },
-  finance_manager: { label: 'Finance Manager', modules: ['business', 'smart-wms', 'finance', 'payments', 'pricing', 'customers', 'branches', 'reports'] },
+  finance_manager: { label: 'Finance Manager', modules: ['support', 'business', 'smart-wms', 'finance', 'payments', 'pricing', 'customers', 'branches', 'agents', 'vendors', 'reports'] },
+  viewer: { label: 'Viewer', modules: ['global-ops', 'shipments', 'reports', 'vendors'] },
+  auditor: { label: 'Auditor', modules: ['support', 'reports', 'finance', 'users', 'monitoring', 'branches', 'agents', 'vendors'] },
   support_lead: { label: 'Support Lead', modules: ['support', 'customers', 'shipments', 'crm'] },
+  support_agent: { label: 'Support Agent', modules: ['support', 'customers', 'shipments'] },
+  sales_executive: { label: 'Sales Executive', modules: ['crm', 'customers', 'pricing'] },
+  marketing_executive: { label: 'Marketing Executive', modules: ['crm'] },
   hr_manager: { label: 'HR Manager', modules: ['hr', 'drivers', 'branches'] },
   branch_manager: { label: 'Branch Manager', modules: ['global-ops', 'shipments', 'bookings', 'customers', 'branches', 'warehouse', 'smart-wms', 'reports'] },
   warehouse_admin: { label: 'Warehouse Administrator', modules: ['smart-wms', 'warehouse', 'reports'] },
@@ -38,8 +43,6 @@ Access.ROLES = {
   finance_billing: { label: 'Finance/Billing Staff', modules: ['smart-wms', 'finance', 'payments'] },
   shipper: { label: 'Shipper (Customer)', modules: ['marketplace'] },
   transporter: { label: 'Transporter Partner', modules: ['marketplace'] },
-  viewer: { label: 'Viewer', modules: ['global-ops', 'shipments', 'reports'] },
-  auditor: { label: 'Auditor', modules: ['reports', 'finance', 'users', 'monitoring', 'branches'] },
 };
 
 /** Roles that may only view; every create/edit/delete is refused. */

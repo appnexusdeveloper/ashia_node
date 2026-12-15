@@ -14,6 +14,7 @@ const R = {
     fields: [F('name', 'Country Name', 'text', { req: 1, list: 1 }), F('iso2', 'ISO Alpha-2', 'text', { req: 1, uniq: 1, list: 1 }), F('iso3', 'ISO Alpha-3', 'text', { req: 1, uniq: 1 }),
       F('dial_code', 'Dialling Code'), F('currency', 'Currency'), F('currency_code', 'Currency Code'), F('languages', 'Official Languages'), F('timezone', 'Time Zone'),
       F('trade_region', 'Trade Region', 'select', { o: ['Central Africa (CEMAC)', 'Africa (other)', 'West Africa (ECOWAS)', 'East Africa (EAC)', 'Southern Africa (SADC)', 'North Africa', 'Europe', 'Asia', 'Middle East', 'North America', 'South America', 'Oceania'], list: 1 }),
+      F('operating_registration', 'Operating for transporter registration', 'bool', { def: 0 }), F('landlocked', 'Landlocked (no seaport)', 'bool', { def: 0 }), F('gateway_countries', 'Gateway Countries for Sea Freight (ISO2, comma-separated, e.g. CM,NG)'),
       F('status', 'Status', 'select', { o: ACTIVE, def: 'Active', list: 1 }), F('customs_authority', 'Customs Authority Information', 'textarea'),
       F('import_requirements', 'Import Documentation Requirements', 'textarea'), F('export_requirements', 'Export Documentation Requirements', 'textarea'),
       F('restricted_goods', 'Restricted Goods Information', 'textarea'), F('compliance_notes', 'Special Compliance Requirements', 'textarea')],

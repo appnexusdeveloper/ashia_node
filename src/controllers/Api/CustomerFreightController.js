@@ -4,6 +4,7 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const { sequelize } = require('../../models');
+const GP = require('../../services/GeoPoints');
 const { ApiError, ok } = require('../../utils/apiResponse');
 const { customerOf } = require('./CustomerAppController');
 const DC = require('./CustomerDocumentController');
@@ -33,7 +34,6 @@ function validateBooking(b) {
   else if (trade !== 'none' && scope === 'domestic') errs.trade_type = ['Import/export bookings must be international.'];
   else if (scope === 'international' && trade === 'none') errs.trade_type = ['Choose import or export for an international booking.'];
   if (!F.CATEGORIES[cat]) errs.category = [`category must be one of: ${Object.keys(F.CATEGORIES).join(', ')}.`];
-  if (scope === 'domestic' && mode === 'sea') errs.mode = ['Sea freight is available for international bookings only.'];
   need('origin'); need('destination'); need('cargo_description');
   if (str(b.origin) && str(b.origin).toLowerCase() === str(b.destination).toLowerCase()) errs.destination = ['Destination must differ from origin.'];
   const pick = str(b.pickup_date); if (!validDate(pick)) errs.pickup_date = ['A valid pickup_date (YYYY-MM-DD) is required.']; else if (pick < today()) errs.pickup_date = ['The pickup date cannot be in the past.'];
@@ -43,8 +43,30 @@ function validateBooking(b) {
   if (mode === 'sea') {
     const load = str(b.load_type).toUpperCase(); if (!['FCL', 'LCL'].includes(load)) errs.load_type = ['load_type must be FCL or LCL.'];
     if (load === 'FCL') { if (!F.CONTAINERS.includes(str(b.container_size))) errs.container_size = [`container_size must be one of: ${F.CONTAINERS.join(', ')}.`]; d.container_size = str(b.container_size); }
-    if (!(Number(b.volume_cbm) > 0)) errs.volume_cbm = ['Cargo volume (CBM) must be a positive number.'];
-    need('port_of_loading'); need('port_of_discharge'); Object.assign(d, { load_type: load, volume_cbm: Number(b.volume_cbm), port_of_loading: str(b.port_of_loading), port_of_discharge: str(b.port_of_discharge) });
+    if ((load === 'LCL' || str(b.volume_cbm) !== '') && !(Number(b.volume_cbm) > 0)) errs.volume_cbm = ['Cargo volume (CBM) must be a positive number.'];
+    need('port_of_loading'); need('port_of_discharge');
+    const R0 = require('../../support/MobileReference'); const cc0 = (v) => { const x = str(v).toLowerCase(); const c = R0.COUNTRIES.find((y) => y.code.toLowerCase() === x || y.name.toLowerCase() === x); return c ? c.code : null; };
+    const pol = F.portByInput(b.port_of_loading); const pod = F.portByInput(b.port_of_discharge);
+    if (str(b.port_of_loading) && !pol) errs.port_of_loading = [`${str(b.port_of_loading)} is not a recognised seaport.`];
+    if (str(b.port_of_discharge) && !pod) errs.port_of_discharge = [`${str(b.port_of_discharge)} is not a recognised seaport.`];
+    if (pol && pod) {
+      if (pol.code === pod.code) errs.port_of_discharge = ['Port of discharge must differ from the port of loading.'];
+      else if (scope === 'domestic' && pol.country !== pod.country) errs.port_of_discharge = ['Both ports of a domestic booking must be in the same country.'];
+      if (scope === 'international') {
+        let oc = cc0(b.origin_country) || cc0(b.origin); let dc = cc0(b.destination_country) || cc0(b.destination);   // derive from the free-text place when the country field is missing
+        const gw = (c) => Object.values(F.LANDLOCKED || {}).some((l) => l.includes(c));
+        if (!dc && gw(pod.country) && !errs.port_of_discharge) errs.destination_country = [`${pod.name} is a gateway port. Send destination_country (the final destination country, e.g. a landlocked country served through it).`];
+        if (!oc && gw(pol.country) && !errs.port_of_loading) errs.origin_country = [`${pol.name} is a gateway port. Send origin_country (the country the cargo starts in).`];
+        // Landlocked countries are served through gateway ports (e.g. TD via Douala, CM): the port may be in a gateway country, the final country stays the landlocked one.
+        const hint = (c) => (F.gatewaysFor(c).length ? ` Landlocked ${c} is served via ports in ${F.gatewaysFor(c).join(', ')}.` : '');
+        if (oc && !F.portServes(pol.country, oc) && !errs.port_of_loading) errs.port_of_loading = [`${pol.name} (${pol.code}) is in ${pol.country}, not in the origin country ${oc}.${hint(oc)}`];
+        if (dc && !F.portServes(pod.country, dc) && !errs.port_of_discharge) errs.port_of_discharge = [`${pod.name} (${pod.code}) is in ${pod.country}, not in the destination country ${dc}.${hint(dc)}`];
+        if (oc && pol.country !== oc && F.portServes(pol.country, oc)) { d.transit_country = pol.country; d.transit_role = 'origin_gateway'; }
+        if (dc && pod.country !== dc && F.portServes(pod.country, dc)) { d.transit_country = pod.country; d.transit_role = 'destination_gateway'; d.final_destination_country = dc; }
+        if (dc) d.destination_country = dc; if (oc) d.origin_country = oc;
+      }
+    }
+    Object.assign(d, { load_type: load, port_of_loading: pol ? pol.name : str(b.port_of_loading), port_of_discharge: pod ? pod.name : str(b.port_of_discharge) }); if (Number(b.volume_cbm) > 0) d.volume_cbm = Number(b.volume_cbm);
   } else if (mode === 'air') { need('origin_airport'); need('destination_airport'); if (str(b.origin_airport) && str(b.origin_airport).toUpperCase() === str(b.destination_airport).toUpperCase()) errs.destination_airport = ['Destination airport must differ from origin airport.']; Object.assign(d, { origin_airport: str(b.origin_airport).toUpperCase(), destination_airport: str(b.destination_airport).toUpperCase() }); }
   if (trade !== 'none') {
     need('supplier_name', 'Supplier / consignee name is required.'); need('origin_country'); need('destination_country');
@@ -61,10 +83,30 @@ function validateBooking(b) {
       else if (str(b[ck]) && !errs[ck]) { const c = cc(b[ck]); if (c && c !== ap.country) errs[ak] = [`${ap.code} (${ap.name}) is not in the ${label} country ${c}.`]; }
     }
   }
+  if (mode === 'air' && scope === 'domestic' && str(b.origin_airport) && str(b.destination_airport) && !errs.origin_airport && !errs.destination_airport) {
+    const a1 = F.airportByCode(b.origin_airport); const a2 = F.airportByCode(b.destination_airport);
+    if (!a1 || a1.status !== 'Active') errs.origin_airport = [`${str(b.origin_airport).toUpperCase()} is not a valid, active airport code.`];
+    if (!a2 || a2.status !== 'Active') errs.destination_airport = [`${str(b.destination_airport).toUpperCase()} is not a valid, active airport code.`];
+    if (a1 && a2 && a1.country !== a2.country && !errs.destination_airport) errs.destination_airport = [`A domestic flight must stay in one country: ${a1.code} is in ${a1.country} but ${a2.code} is in ${a2.country}.`];
+  }
   for (const k of ['dimensions', 'special_handling', 'delivery_requirements', 'cargo_type', 'delivery_time_window']) if (str(b[k])) d[k] = str(b[k]).slice(0, 255);
   d.packages = pk; d.category = cat;
+  // currency rule: domestic = the country's own currency, international = USD / EUR / CNY (USD by default)
+  let currency = null;
+  if (!errs.scope) {
+    const CR = require('../../support/CurrencyRule'); const air = (c) => (F.airportByCode(c) || {}).country; let oc = null; let dc = null;
+    if (scope === 'international') { oc = CR.countryCode(b.origin_country) || CR.countryCode(d.origin_country) || null; dc = CR.countryCode(b.destination_country) || CR.countryCode(d.destination_country) || null; }
+    else if (mode === 'air') { oc = air(b.origin_airport) || null; dc = air(b.destination_airport) || null; }
+    else { const pl = F.portByInput(b.port_of_loading); const pd = F.portByInput(b.port_of_discharge); oc = pl ? pl.country : null; dc = pd ? pd.country : null; }
+    try {
+      const r = CR.decide({ scope: oc && dc && scope === 'international' ? undefined : scope, currency: b.currency, origin: b.origin, destination: b.destination, originCountry: oc, destinationCountry: dc });
+      currency = r.currency;
+      if (scope === 'international' && r.scope === 'domestic' && oc && dc) errs.scope = ['The origin and destination are in the same country: this booking is domestic, not international.'];
+    } catch (e) { if (e.fieldErrors) Object.assign(errs, e.fieldErrors); else throw e; }
+  }
   if (Object.keys(errs).length) throw E(errs);
-  return { scope, mode, trade, d, pick, wt };
+  d.currency = currency;
+  return { scope, mode, trade, d, pick, wt, currency };
 }
 // International bookings keep the exact legacy names ('Air Freight'/'Sea Freight') so the admin customs-before-delivery rule applies; trade_type holds import/export.
 const serviceLabel = (v) => (v.scope === 'international' ? F.MODES[v.mode].label : `Domestic ${F.MODES[v.mode].label}`);
@@ -74,21 +116,34 @@ async function mine(req, c) {
   if (!b) throw new ApiError(404, 'Booking not found.');
   return b;
 }
+const EDIT_RULE = 'A booking can be edited only while it is Pending (or Info Requested) and no quotation has been issued or accepted.';
+/** Edit rule shown in the app and enforced by PUT/PATCH: status Pending / Info Requested, not yet quoted, accepted or paid. */
+async function editability(b) {
+  const cx = await one("SELECT id FROM booking_changes WHERE booking_id=:i AND change_type='Cancellation' AND status='Requested' AND deleted_at IS NULL", { i: b.id }).catch(() => null);
+  if (cx) return { editable: false, reason: 'A cancellation request is open for this booking, so it can no longer be edited. Withdraw the request first.' };
+  if (!['Pending', 'Info Requested'].includes(b.status)) return { editable: false, reason: `A booking in status ${b.status} can no longer be edited. ${EDIT_RULE}` };
+  if (b.payment_status === 'Paid') return { editable: false, reason: `A paid booking can no longer be edited. ${EDIT_RULE}` };
+  const qt = await one("SELECT status FROM quotations WHERE booking_id=:i AND deleted_at IS NULL AND status IN ('Approved','Accepted') ORDER BY id DESC", { i: b.id });
+  if (qt) return { editable: false, reason: `A quotation (${qt.status === 'Accepted' ? 'accepted' : 'issued'}) already exists for this booking, so it can no longer be edited. ${EDIT_RULE}` };
+  return { editable: true, reason: null };
+}
 async function bookingView(b) {
-  const d = parse(b.details);
+  const d = parse(b.details); const infoReq = await require('../../services/FreightAdminSync').infoRequestFields(b);
   const docs = await q("SELECT id, doc_type, original_name, size, status, created_at FROM freight_documents WHERE owner_type='booking' AND owner_id=:i AND deleted_at IS NULL ORDER BY id", { i: b.id });
   const need = d.category ? F.requiredDocs({ scope: b.scope, mode: b.mode, trade_type: b.trade_type, category: d.category }) : [];
   const have = new Set(docs.map((x) => x.doc_type));
   const quotes = await q('SELECT id, number, amount, currency, status, valid_until, lines, terms FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
   const FS = require('../../services/FreightAdminSync');
   const quote = await one('SELECT id, number, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
-  const cs = FS.stageFields(b, quote);
+  const cs = FS.stageFields(b, quote); const ed = await editability(b);
   return {
     customer_status: cs.customer_status, customer_status_key: cs.customer_status_key, customer_status_text: cs.customer_status_text, payment_required: cs.payment_required,
     quotation_id: quote ? quote.id : null, quotation_number: quote ? quote.number : null, quotation_status: quote ? quote.status : null, quotation_status_text: quote ? FS.quoteLabel(quote.status) : null,
     quoted_amount: quote && Number(quote.amount) > 0 ? Number(quote.amount) : null, payment_status: b.payment_status || 'Unpaid', approval_status: b.approval_status || 'Not Submitted',
+    editable: ed.editable, edit_rule: EDIT_RULE, edit_blocked_reason: ed.reason,
+    category: d.category ? { code: d.category, label: (F.CATEGORIES[d.category] || {}).label || d.category } : null, category_label: d.category ? ((F.CATEGORIES[d.category] || {}).label || d.category) : null,
     id: b.id, number: b.number, service: b.service, scope: b.scope, mode: b.mode, trade_type: b.trade_type, origin: b.origin, destination: b.destination, pickup_date: b.pickup_date,
-    cargo_description: b.cargo_description, weight_kg: b.weight_kg, status: b.status, amount: Number(b.amount || 0), info_request: b.info_request, details: d, documents: docs,
+    cargo_description: b.cargo_description, weight_kg: b.weight_kg, status: b.status, amount: Number(b.amount || 0), currency: (quote && Number(quote.amount) > 0 && quote.currency) || b.currency || 'XAF', ...infoReq, details: { ...d, category_label: d.category ? ((F.CATEGORIES[d.category] || {}).label || d.category) : undefined }, documents: docs.map((x) => ({ ...x, label: F.DOCS[x.doc_type] || x.doc_type, type: x.doc_type })),
     required_documents: F.docList(need).map((r) => ({ ...r, uploaded: have.has(r.id) })), missing_documents: need.filter((r) => !have.has(r)),
     quotations: quotes.map((x) => ({ ...x, amount: Number(x.amount), lines: parse(x.lines) })), created_at: b.created_at,
   };
@@ -99,17 +154,37 @@ async function insertDocs(c, owner, id, type, files) {
 }
 async function myCustoms(req, c) { const r = await one('SELECT * FROM customs_declarations WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idOf(req), c: c.id }); if (!r) throw new ApiError(404, 'Customs request not found.'); return r; }
 async function myShipment(req, c) { const r = await one('SELECT * FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idOf(req), c: c.id }); if (!r) throw new ApiError(404, 'Shipment not found.'); return r; }
+const CLEARANCE_TEXT = { 'Not Started': 'Customs clearance has not started yet.', 'Documents Pending': 'We are waiting for documents to start clearance.', Submitted: 'Your declaration was submitted to customs.', 'Under Review': 'Customs is reviewing your declaration.', 'Inspection Pending': 'Customs inspection is pending.', 'Inspection Completed': 'Customs inspection is complete.', 'Duty/Tax Pending': 'Duty / tax payment is pending.', 'Additional Information Required': 'More information is needed to continue clearance. Please answer the request.', Cleared: 'Customs clearance is complete.', Rejected: 'Customs clearance was rejected.', 'On Hold': 'Customs clearance is on hold.' };
+// customs amounts are in the booking's currency (the accepted quote's when it has a price), never a silent XAF
+async function bookingCurrency(bookingId) {
+  if (!bookingId) return null;
+  const qt = await one("SELECT currency FROM quotations WHERE booking_id=:b AND amount > 0 AND currency IS NOT NULL ORDER BY id DESC", { b: bookingId }).catch(() => null);
+  if (qt && qt.currency) return String(qt.currency).toUpperCase();
+  const b = await one('SELECT currency FROM bookings WHERE id=:b', { b: bookingId }).catch(() => null); return b && b.currency ? String(b.currency).toUpperCase() : null;
+}
+async function clearanceOf(declarationId) {
+  const k = await one('SELECT * FROM ie_clearances WHERE declaration_id=:d', { d: declarationId }).catch(() => null); if (!k) return null;
+  if (!k.currency) { const d = await one('SELECT booking_id FROM customs_declarations WHERE id=:d', { d: declarationId }); k.currency = await bookingCurrency(d && d.booking_id); }
+  const info = k.status === 'Additional Information Required';
+  return { ref: k.ref, status: k.status, message: CLEARANCE_TEXT[k.status] || k.status, info_required: info, info_request: info ? (k.remarks || null) : null, status_reason: ['On Hold', 'Rejected', 'Additional Information Required'].includes(k.status) ? (k.remarks || null) : null, remarks: k.remarks || null, customs_ref: k.customs_ref, inspection_status: k.inspection_status, payment_status: k.payment_status, duty: Number(k.duty) || 0, tax: Number(k.tax) || 0, currency: k.currency, cleared_on: k.cleared_on, updated_at: k.updated_at };
+}
 async function customsView(r) {
-  const docs = await q("SELECT id, doc_type, original_name, status, created_at FROM freight_documents WHERE owner_type='customs' AND owner_id=:i AND deleted_at IS NULL", { i: r.id });
-  return { id: r.id, number: r.number, booking_id: r.booking_id, shipment_id: r.shipment_id, kind: r.kind, goods: r.goods, hs_code: r.hs_code, border: r.border, status: r.status, charges: r.charges == null ? null : Number(r.charges), currency: r.currency, pending_documents: r.missing_docs ? r.missing_docs.split(',').map((x) => x.trim()).filter(Boolean) : [], notes: r.notes, completed_at: r.completed_at, documents: docs, created_at: r.created_at };
+  const clearance = await clearanceOf(r.id);
+  const mine = await q("SELECT id, doc_type, original_name, status, created_at FROM freight_documents WHERE owner_type='customs' AND owner_id=:i AND deleted_at IS NULL", { i: r.id });
+  // documents the customs side issued (certificate, receipt, inspection report) are customer-visible; download with GET /customer/freight/files/:id
+  const issued = clearance ? await q("SELECT id, doc_type, original_name, status, created_at FROM freight_documents WHERE owner_type='clearance' AND owner_id=(SELECT id FROM ie_clearances WHERE declaration_id=:i) AND doc_type IN ('clearance_certificate','customs_receipt','inspection_report') AND status <> 'Rejected' AND deleted_at IS NULL", { i: r.id }) : [];
+  const docs = mine.map((x) => ({ ...x, source: 'customer' })).concat(issued.map((x) => ({ ...x, source: 'customs' })));
+  const cur = r.currency || (clearance && clearance.currency) || await bookingCurrency(r.booking_id);
+  const bkn = r.booking_id ? await one('SELECT number FROM bookings WHERE id=:i', { i: r.booking_id }) : null;
+  return { id: r.id, number: r.number, booking_id: r.booking_id, booking_number: bkn ? bkn.number : null, shipment_id: r.shipment_id, kind: r.kind, goods: r.goods, hs_code: r.hs_code, border: r.border, status: clearance && clearance.status !== 'Not Started' ? clearance.status : r.status, declaration_status: r.status, clearance, info_required: !!(clearance && clearance.info_required), status_reason: clearance ? clearance.status_reason : null, charges: r.charges == null ? null : Number(r.charges), currency: cur, pending_documents: r.missing_docs ? r.missing_docs.split(',').map((x) => x.trim()).filter(Boolean) : [], notes: r.notes, completed_at: r.completed_at, documents: docs, created_at: r.created_at };
 }
 async function deliveryView(s) {
-  const a = await one('SELECT d.status, dr.name AS driver, v.plate AS vehicle, t.name AS transporter FROM dispatches d LEFT JOIN drivers dr ON dr.id=d.driver_id LEFT JOIN vehicles v ON v.id=d.vehicle_id LEFT JOIN transporters t ON t.id=d.transporter_id WHERE d.shipment_id=:i ORDER BY d.id DESC LIMIT 1', { i: s.id });
-  return { id: s.id, number: s.number, origin: s.origin, destination: s.destination, status: s.status, pickup_date: s.pickup_date, pickup_window: s.pickup_window, delivery_date: s.delivery_date, delivery_window: s.delivery_window, delivery_address: s.delivery_address, delivery_instructions: s.delivery_instructions, receiver_name: s.receiver_name, delivered_at: s.delivered_at, pod_available: !!s.pod_path, current_location: s.current_location, assignment: a ? { driver: a.driver, vehicle: a.vehicle, transporter: a.transporter } : null };
+  const a = await one('SELECT d.status, dr.name AS driver, dr.driver_type AS driver_type, v.plate AS vehicle, t.name AS transporter FROM dispatches d LEFT JOIN drivers dr ON dr.id=d.driver_id LEFT JOIN vehicles v ON v.id=d.vehicle_id LEFT JOIN transporters t ON t.id=d.transporter_id WHERE d.shipment_id=:i ORDER BY d.id DESC LIMIT 1', { i: s.id });
+  return { id: s.id, number: s.number, origin: s.origin, destination: s.destination, status: s.status, pickup_date: s.pickup_date, pickup_window: s.pickup_window, delivery_date: s.delivery_date, delivery_window: s.delivery_window, delivery_address: s.delivery_address, delivery_instructions: s.delivery_instructions, receiver_name: s.receiver_name, delivered_at: s.delivered_at, pod_available: !!s.pod_path, current_location: s.current_location, assignment: a ? { driver: a.driver, driver_type: a.driver_type || null, vehicle: a.vehicle, transporter: a.transporter } : null };
 }
 
 module.exports = {
-  config: (req, res) => ok(res, { modes: F.MODES, categories: Object.entries(F.CATEGORIES).map(([id, v]) => ({ id, label: v.label, required_documents: F.docList(v.docs) })), documents: F.DOCS, containers: F.CONTAINERS, airports: F.AIRPORTS, seaports: F.SEAPORTS, required_fields: F.requiredFieldMatrix(), optional_fields: F.OPTIONAL_FIELDS }),
+  config: async (req, res) => { await F.loadPorts(); ok(res, { modes: F.MODES, categories: Object.entries(F.CATEGORIES).map(([id, v]) => ({ id, label: v.label, required_documents: F.docList(v.docs) })), documents: F.DOCS, containers: F.CONTAINERS, airports: F.AIRPORTS, seaports: F.SEAPORTS, required_fields: F.requiredFieldMatrix(), optional_fields: F.OPTIONAL_FIELDS, landlocked_gateways: F.LANDLOCKED }); },
   airports: (req, res) => { const c = str(req.query.country).toUpperCase(); const s = str(req.query.search || req.query.q).toLowerCase(); ok(res, F.AIRPORTS.filter((a) => (!c || a.country === c) && (!s || `${a.code} ${a.name} ${a.city || ''}`.toLowerCase().includes(s)))); },
   /** All airports grouped by country: [{ country_code, country, count, airports: [{code,name,city}] }]; ?country=FR or ?search= narrows it. */
   airportsByCountry: (req, res) => {
@@ -121,18 +196,20 @@ module.exports = {
     }
     ok(res, [...g].map(([code, list]) => ({ country_code: code, country: nm[code] || code, count: list.length, airports: list.sort((x, y) => x.code.localeCompare(y.code)) })).sort((x, y) => x.country.localeCompare(y.country)));
   },
-  seaports: (req, res) => ok(res, F.SEAPORTS),
+  seaports: async (req, res) => { await F.loadPorts(); const c = str(req.query.country).toUpperCase(); const s = str(req.query.search || req.query.q).toLowerCase(); ok(res, F.SEAPORTS.filter((p) => !p.closed && (!c || p.country === c || F.gatewaysFor(c).includes(p.country)) && (!s || `${p.code} ${p.name}`.toLowerCase().includes(s)))); },
+  /** GET /freight/required-fields?scope=&mode=&trade_type=&load_type= : machine-readable required/optional/conditional fields. */
+  requiredFields: (req, res) => ok(res, F.formSchema({ scope: str(req.query.scope).toLowerCase(), mode: str(req.query.mode).toLowerCase(), trade_type: str(req.query.trade_type).toLowerCase(), load_type: str(req.query.load_type).toUpperCase() })),
   cargoCategories: (req, res) => ok(res, Object.entries(F.CATEGORIES).map(([id, v]) => ({ id, label: v.label, required_documents: F.docList(v.docs) }))),
 
   createBooking: wrap(async (req, res, c) => {
-    const v = validateBooking(req.body || {});
+    await F.loadPorts(); const v = validateBooking(req.body || {});
     const key = crypto.createHash('sha1').update(JSON.stringify([c.id, req.body])).digest('hex');
     const dup = await one('SELECT number FROM bookings WHERE customer_id=:c AND request_key=:k AND created_at > :t AND deleted_at IS NULL', { c: c.id, k: key, t: new Date(Date.now() - 120000) });
     if (dup) throw new ApiError(409, `Duplicate submission: booking ${dup.number} was just created.`, {}, 'CONFLICT');
     const [{ n }] = await q('SELECT COUNT(*) n FROM bookings'); const number = `BKG-${String(92000 + Number(n) + 1)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`; const t = new Date();
     await sequelize.transaction(async (transaction) => {
-      await sequelize.query("INSERT INTO bookings (number, customer_id, service, origin, destination, pickup_date, amount, status, cargo_description, weight_kg, pickup_address, delivery_address, scope, mode, trade_type, transport_mode, details, request_key, created_at, updated_at) VALUES (:n,:c,:sv,:o,:d,:p,0,'Pending',:cd,:w,:pa,:da,:sc,:m,:tt,:tm,:dt,:k,:t,:t)",
-        { transaction, replacements: { n: number, c: c.id, sv: serviceLabel(v), o: str(req.body.origin).slice(0, 80), d: str(req.body.destination).slice(0, 80), p: v.pick, cd: str(req.body.cargo_description).slice(0, 255), w: v.wt, pa: str(req.body.pickup_address) || null, da: str(req.body.delivery_address) || null, sc: v.scope, m: v.mode, tt: v.trade, tm: v.mode === 'air' ? 'Air' : 'Sea', dt: JSON.stringify(v.d), k: key, t } });
+      await sequelize.query("INSERT INTO bookings (number, customer_id, service, origin, destination, pickup_date, amount, status, cargo_description, weight_kg, pickup_address, delivery_address, scope, mode, trade_type, transport_mode, details, request_key, currency, created_at, updated_at) VALUES (:n,:c,:sv,:o,:d,:p,0,'Pending',:cd,:w,:pa,:da,:sc,:m,:tt,:tm,:dt,:k,:cur,:t,:t)",
+        { transaction, replacements: { n: number, c: c.id, sv: serviceLabel(v), o: str(req.body.origin).slice(0, 80), d: str(req.body.destination).slice(0, 80), p: v.pick, cd: str(req.body.cargo_description).slice(0, 255), w: v.wt, pa: str(req.body.pickup_address) || null, da: str(req.body.delivery_address) || null, sc: v.scope, m: v.mode, tt: v.trade, tm: v.mode === 'air' ? 'Air' : 'Sea', dt: JSON.stringify(v.d), k: key, cur: v.currency, t } });
       await sequelize.query("INSERT INTO notifications (customer_id, type, title, body, data, created_at, updated_at) VALUES (:c,'booking','Booking submitted',:b,:d,:t,:t)", { transaction, replacements: { c: c.id, b: `Booking ${number} is pending review.`, d: JSON.stringify({ booking: number }), t } });
     });
     const created = await one('SELECT * FROM bookings WHERE number=:n', { n: number });
@@ -143,11 +220,12 @@ module.exports = {
   getBooking: wrap(async (req, res, c) => ok(res, await bookingView(await mine(req, c)))),
   updateBooking: wrap(async (req, res, c) => {
     const b = await mine(req, c);
-    if (!['Pending', 'Info Requested'].includes(b.status)) throw new ApiError(409, `A booking in status ${b.status} can no longer be edited.`, {}, 'CONFLICT');
+    const ed = await editability(b);
+    if (!ed.editable) throw new ApiError(409, ed.reason, {}, 'CONFLICT');
     const cur = { ...parse(b.details), scope: b.scope, mode: b.mode, trade_type: b.trade_type, origin: b.origin, destination: b.destination, cargo_description: b.cargo_description, weight_kg: b.weight_kg, pickup_date: b.pickup_date };
-    const m = { ...cur, ...req.body }; const v = validateBooking(m);
-    await run("UPDATE bookings SET service=:sv, origin=:o, destination=:d, pickup_date=:p, cargo_description=:cd, weight_kg=:w, scope=:sc, mode=:m, trade_type=:tt, details=:dt, status='Pending', info_request=NULL, updated_at=:t WHERE id=:i",
-      { i: b.id, sv: serviceLabel(v), o: str(m.origin).slice(0, 80), d: str(m.destination).slice(0, 80), p: v.pick, cd: str(m.cargo_description).slice(0, 255), w: v.wt, sc: v.scope, m: v.mode, tt: v.trade, dt: JSON.stringify(v.d), t: new Date() });
+    const m = { ...cur, ...req.body }; await F.loadPorts(); const v = validateBooking(m);
+    await run("UPDATE bookings SET service=:sv, origin=:o, destination=:d, pickup_date=:p, cargo_description=:cd, weight_kg=:w, scope=:sc, mode=:m, trade_type=:tt, details=:dt, currency=COALESCE(currency,:cur), status='Pending', info_request=NULL, updated_at=:t WHERE id=:i",
+      { i: b.id, sv: serviceLabel(v), o: str(m.origin).slice(0, 80), d: str(m.destination).slice(0, 80), p: v.pick, cd: str(m.cargo_description).slice(0, 255), w: v.wt, sc: v.scope, m: v.mode, tt: v.trade, dt: JSON.stringify(v.d), cur: v.currency, t: new Date() });
     ok(res, await bookingView(await one('SELECT * FROM bookings WHERE id=:i', { i: b.id })), 'Booking updated.');
   }),
   listBookings: wrap(async (req, res, c) => {
@@ -157,7 +235,7 @@ module.exports = {
     if (req.query.from) { w.push('created_at >= :f'); r.f = str(req.query.from); }
     if (req.query.to) { w.push('created_at <= :to'); r.to = `${str(req.query.to)} 23:59:59`; }
     const [{ n }] = await q(`SELECT COUNT(*) n FROM bookings WHERE ${w.join(' AND ')}`, r);
-    const rows = await q(`SELECT id, number, service, scope, mode, trade_type, origin, destination, pickup_date, status, payment_status, amount, created_at FROM bookings WHERE ${w.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
+    const rows = await q(`SELECT id, number, service, scope, mode, trade_type, origin, destination, pickup_date, status, payment_status, amount, currency, created_at FROM bookings WHERE ${w.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
     const FS = require('../../services/FreightAdminSync');
     const items = [];
     for (const x of rows) {
@@ -175,6 +253,7 @@ module.exports = {
     await insertDocs(c, 'booking', b.id, type, files);
     await require('../../services/FreightAdminSync').logEvent(b.id, 'Document uploaded', `${F.DOCS[type]}: ${files.map((f) => f.name).join(', ')}`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'document' }).catch(() => {});
     if (b.status === 'Info Requested') await run("UPDATE bookings SET status='Pending', info_request=NULL, updated_at=:t WHERE id=:i", { t: new Date(), i: b.id });
+    await run("UPDATE booking_reviews SET status='Resolved', resolved_at=:t WHERE booking_id=:i AND kind='info_request' AND status='Open'", { t: new Date(), i: b.id }).catch(() => {});
     ok(res, await bookingView(await one('SELECT * FROM bookings WHERE id=:i', { i: b.id })), 'Document uploaded.', 201);
   }),
   downloadDoc: wrap(async (req, res, c) => {
@@ -204,6 +283,16 @@ module.exports = {
     ok(res, { items: await Promise.all(rows.map(customsView)), meta: meta(Number(n), p) });
   }),
   getCustoms: wrap(async (req, res, c) => ok(res, await customsView(await myCustoms(req, c)))),
+  /** POST /customer/customs/:id/info-response {message}: answer the clearance's "Additional Information Required" (upload files first via /customer/customs/:id/documents); clearance goes back to Under Review. */
+  customsInfoResponse: wrap(async (req, res, c) => {
+    const cu = await myCustoms(req, c); const k = await one('SELECT * FROM ie_clearances WHERE declaration_id=:d', { d: cu.id });
+    if (!k || k.status !== 'Additional Information Required') throw new ApiError(409, 'No additional information is being requested for this customs request.', {}, 'CONFLICT');
+    const msg = str(req.body.message); if (!msg) throw E({ message: ['Enter your answer to the information request.'] });
+    const t = new Date();
+    await run("UPDATE ie_clearances SET status='Under Review', updated_at=:t WHERE id=:i", { t, i: k.id });
+    await run("INSERT INTO ie_clearance_events (clearance_id, event, from_status, to_status, note, created_at, updated_at) VALUES (:i,'info_response',:f,'Under Review',:n,:t,:t)", { i: k.id, f: k.status, n: msg.slice(0, 500), t });
+    ok(res, await customsView(cu), 'Thanks. Your answer was sent and clearance is back under review.');
+  }),
   uploadCustomsDoc: wrap(async (req, res, c) => {
     const cu = await myCustoms(req, c); if (cu.status === 'Cleared') throw new ApiError(409, 'Clearance is already complete.', {}, 'CONFLICT');
     const type = str(req.body.doc_type) || 'customs_declaration'; if (!F.DOCS[type]) throw E({ doc_type: ['Unknown document type.'] });
@@ -218,7 +307,9 @@ module.exports = {
     if (!validDate(str(b.delivery_date)) || str(b.delivery_date) < today()) errs.delivery_date = ['A valid future delivery_date (YYYY-MM-DD) is required.'];
     if (!str(b.delivery_address)) errs.delivery_address = ['The delivery address is required.'];
     if (str(b.window) && !['morning', 'afternoon', 'evening'].includes(str(b.window))) errs.window = ['window must be morning, afternoon or evening.'];
+    let pt = null; try { pt = GP.parse(b.delivery_lat, b.delivery_lng, { lat: 'delivery_lat', lng: 'delivery_lng' }); } catch (e) { Object.assign(errs, e.errors || {}); }
     if (Object.keys(errs).length) throw E(errs);
+    if (pt && s.booking_id) await GP.saveBookingPoint(s.booking_id, 'Delivery', { ...pt, source: 'device' });
     await run('UPDATE shipments SET delivery_date=:d, delivery_window=:w, delivery_address=:a, delivery_instructions=:i, updated_at=:t WHERE id=:s', { d: str(b.delivery_date), w: str(b.window) || null, a: str(b.delivery_address).slice(0, 255), i: str(b.instructions).slice(0, 255) || null, t: new Date(), s: s.id });
     await notify(c.id, 'delivery', 'Delivery scheduled', `Delivery of ${s.number} set for ${b.delivery_date}.`, { shipment: s.number });
     ok(res, await deliveryView(await one('SELECT * FROM shipments WHERE id=:i', { i: s.id })), 'Delivery scheduled.');

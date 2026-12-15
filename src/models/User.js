@@ -53,6 +53,7 @@ module.exports = (sequelize) => {
     name: { type: D.STRING(255) },
     email: { type: D.STRING(255) },
     email_verified_at: { type: D.DATE },
+    phone_verified_at: { type: D.DATE },
     password: { type: D.STRING(255) },
     remember_token: { type: D.STRING(100) },
     role: { type: D.STRING(40) },
@@ -62,6 +63,7 @@ module.exports = (sequelize) => {
     partner_id: { type: D.BIGINT },
     partner_status: { type: D.STRING(20) },
     locale: { type: D.STRING(10) },
+    country: { type: D.STRING(2) },
     account_type: { type: D.STRING(30) },
   }, { sequelize, modelName: 'User', tableName: 'users' });
 

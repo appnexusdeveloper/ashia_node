@@ -48,7 +48,7 @@
     if (useDb && stIdx !== false) { const __o = (await Domain.options(b['ds']))[stIdx]; statuses = (__o !== undefined && __o !== null) ? Object.values(__o) : statuses; }
     statuses.sort(strcmp);
     const crud = !compact;
-    const canWrite = can('portal.write');     // read-only roles get no Add / Edit / Delete controls
+    const canWrite = can('portal.write') && !['delayed'].includes(b['ds']);   // derived report: no Add / Edit / Delete     // read-only roles get no Add / Edit / Delete controls
     const canDelete = can('portal.delete');
     const wfUser = auth_user;
     const wfApprove = crud && canWrite && b['ds'] === 'bookings' && await Access.can(wfUser, 'bookings');

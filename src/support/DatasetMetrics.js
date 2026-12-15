@@ -90,8 +90,17 @@ const KPI = {
     'Top Branch': async () => { const t = (await targetsNow()).sort((a, b) => b.a.rev - a.a.rev)[0]; return t && t.a.rev > 0 ? t.name : '—'; },
     'Target Achievement': async () => { const t = await targetsNow(); return P(t.reduce((a, x) => a + x.a.rev, 0), t.reduce((a, x) => a + Number(x.t.revenue_target), 0)); },
   },
-  'global-ops/global-overview': { 'Countries Active': async () => N((await raw('SELECT COUNT(DISTINCT b.country) AS v FROM shipments s JOIN branches b ON b.id = s.branch_id WHERE s.deleted_at IS NULL AND s.status IN (\'Pending\', \'In Transit\', \'Delayed\')'))[0].v) },
-  'global-ops/exceptions': { Critical: cnt('exceptions', { 3: 'eq:Critical' }) },
+  'global-ops/global-overview': { 'Countries Active': async () => N(await require('../services/GlobalOpsLive').activeCountries()) },
+  'global-ops/exceptions': {
+    // Counted from the exceptions register itself (not from customer complaints or claims).
+    'Open Exceptions': cnt('exceptions', { 5: 'ne:Resolved' }),
+    Critical: cnt('exceptions', { 3: 'eq:Critical', 5: 'ne:Resolved' }),
+    'Resolved (7d)': async () => {
+      const since = Date.now() - 7 * 86400000;
+      const recs = await H.db().DatasetRecord.findAll({ where: { dataset: 'exceptions' }, raw: true });
+      return N(recs.filter((r) => { let d = r.data; if (typeof d === 'string') d = JSON.parse(d); return Array.isArray(d) && String(d[5]).toLowerCase() === 'resolved' && new Date(r.updated_at).getTime() >= since; }).length);
+    },
+  },
   'shipments/activity-audit': {
     'Manual Overrides': cnt('audit_events', { 2: 'has:override' }),
     'Flagged Actions': cnt('audit_events', { 2: 'has:flag' }),
@@ -313,7 +322,7 @@ const CHART = {
   'dashboard/branch-regional': {
     'Target Achievement': async () => { const t = await targetsNow(); return series(t.map((x) => x.name), { name: 'Achievement %', data: t.map((x) => (Number(x.t.revenue_target) > 0 ? Math.round((x.a.rev / Number(x.t.revenue_target)) * 1000) / 10 : 0)) }); },
   },
-  'global-ops/global-overview': { 'Shipments by Country': () => group('SELECT b.country AS k, COUNT(*) AS v FROM shipments s JOIN branches b ON b.id = s.branch_id WHERE s.deleted_at IS NULL GROUP BY b.country') },
+  'global-ops/global-overview': { 'Shipments by Country': async () => H.items(await require('../services/GlobalOpsLive').shipmentsByCountry()) },
   'shipments/cancelled-failed': {
     'Reasons for Cancellation': grp('cancelled', 3),
     'Cancellations Trend': async () => { const b = await buckets('week', 8, (a, z) => count('shipments', "status = 'Cancelled' AND updated_at >= :a AND updated_at < :z", { a, z })); return series(b.labels, { name: 'Cancelled', data: b.data }); },

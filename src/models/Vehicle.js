@@ -16,6 +16,7 @@ module.exports = (sequelize) => {
     location: { type: D.STRING(80) },
     status: { type: D.STRING(20) },
     branch_id: { type: D.BIGINT },
+    verification_status: { type: D.STRING(20) },
   }, { sequelize, modelName: 'Vehicle', tableName: 'vehicles', paranoid: true });
   ResolvesBranch(Vehicle);
   return Vehicle;

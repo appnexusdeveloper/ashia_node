@@ -36,7 +36,7 @@ async function saveDoc(req, owner, ownerId, customerId) {
 
 const tradeConfig = () => ({ categories: Object.entries(C.TRADE_CATEGORIES).map(([id, v]) => ({ id, label: v.label, fields: v.fields, methods: v.methods.map((m) => ({ id: m, label: C.METHODS[m] })), hs_required: !!v.hsRequired })), methods: C.METHODS, documents: C.DOCS, document_statuses: C.DOC_STATUS, import_stages: C.IMPORT_STAGES, export_stages: C.EXPORT_STAGES,
   required_documents: (direction, category, method) => C.requiredTradeDocs(direction, category, method) });
-const businessConfig = () => ({ business_types: C.BUSINESS_TYPES, allowed: C.ALLOWED, categories: Object.entries(C.TRANSPORT_CATEGORIES).map(([id, v]) => ({ id, label: v.label, fields: v.fields, stages: v.stages, fuel_checks: !!v.fuel, international: !!v.international, partial_delivery: !!v.partial })) });
+const businessConfig = async () => ({ order_fields: await require('../services/BusinessExtras').orderFieldMap(), business_types: C.BUSINESS_TYPES, allowed: C.ALLOWED, categories: Object.entries(C.TRANSPORT_CATEGORIES).map(([id, v]) => ({ id, label: v.label, fields: v.fields, stages: v.stages, fuel_checks: !!v.fuel, international: !!v.international, partial_delivery: !!v.partial })) });
 
 // ───────────────────────── customer API
 const customer = {
@@ -47,7 +47,7 @@ const customer = {
     for (const m of cat.methods) out.push({ id: m, label: C.METHODS[m], required_documents: (await X.docsFor(dir, str(req.query.category), m, countries)).map((d) => ({ id: d, label: C.DOCS[d] })) });
     ok(res, out);
   },
-  businessConfig: (req, res) => ok(res, businessConfig()),
+  businessConfig: async (req, res) => ok(res, await businessConfig()),
 
   createTrade: withCustomer(async (req, res, c) => ok(res, await X.createTrade(c.id, str((req.body || {}).direction), req.body || {}, null), 'Order submitted.', 201)),
   listTrade: withCustomer(async (req, res, c) => { const r = await listOrders('trade_orders', req, { w: ['customer_id=:c'], r: { c: c.id } }, { direction: 'direction', stage: 'stage', category: 'category' }); ok(res, { items: await Promise.all(r.rows.map((o) => X.tradeView(o, false))), meta: r.meta }); }),
@@ -76,6 +76,7 @@ const customer = {
 };
 
 // ───────────────────────── staff (admin session)
+const BX = () => require('../services/BusinessExtras');
 const guard = (modules, fn) => async (req, res, next) => {
   try { abort_unless(req.user, 401); let allowed = false; for (const m of [].concat(modules)) if (await Access.can(req.user, m)) allowed = true; abort_unless(allowed, 403); const out = await fn(req, res); if (out !== undefined && !res.headersSent) res.json(out); }
   catch (e) { if (e instanceof ApiError) return res.status(e.status).json({ message: e.message, errors: e.fieldErrors }); return next(e); }
@@ -117,7 +118,25 @@ const staff = {
     const cust = await one('SELECT id FROM customers WHERE code=:c', { c: code }); try { const prof = await X.saveProfile(cust.id, { ...b, business_name: name }); res.status(201); return { customer_id: cust.id, profile: prof }; }
     catch (e) { await run('DELETE FROM customers WHERE id=:i', { i: cust.id }); throw e; }
   }),
-  updateProfile: guard('business', async (req) => X.saveProfile(idOf(req), req.body)),
+  updateProfile: guard('business', async (req) => { const out = await X.saveProfile(idOf(req), req.body); await require('../services/BusinessAccounts').audit(idOf(req), req.user.id, 'update', { fields: Object.keys(req.body || {}) }); return out; }),
+  profileDetail: guard('business', async (req) => require('../services/BusinessAccounts').detail(idOf(req))),
+  profileStatus: guard('business', async (req) => require('../services/BusinessAccounts').setStatus(idOf(req), str(req.body.action), req.body.reason, req.user)),
+  bizCategories: guard('business', async () => ({ items: await BX().listCategories() })),
+  bizCategorySave: guard('business', async (req, res) => { const id = req.params.id ? idOf(req) : 0; const out = await BX().saveCategory(id, req.body || {}); if (!id) res.status(201); return out; }),
+  bizContacts: guard('business', async (req) => ({ items: await BX().contacts(idOf(req)) })),
+  bizContactSave: guard('business', async (req) => ({ items: await BX().saveContact(idOf(req), req.params.child ? idOf(req, 'child') : 0, req.body || {}, req.user) })),
+  bizContactDelete: guard('business', async (req) => ({ items: await BX().deleteContact(idOf(req), idOf(req, 'child'), req.user) })),
+  bizAddresses: guard('business', async (req) => ({ items: await BX().addresses(idOf(req)) })),
+  bizAddressSave: guard('business', async (req) => ({ items: await BX().saveAddress(idOf(req), req.params.child ? idOf(req, 'child') : 0, req.body || {}, req.user) })),
+  bizAddressDelete: guard('business', async (req) => ({ items: await BX().deleteAddress(idOf(req), idOf(req, 'child'), req.user) })),
+  bizDocuments: guard('business', async (req) => ({ items: await BX().documents(idOf(req)) })),
+  bizDocumentAdd: guard('business', async (req, res) => { const f = (req.files || []).find((x) => x.fieldname === 'file'); const out = await BX().addDocument(idOf(req), req.body || {}, f, req.user); res.status(201); return { items: out }; }),
+  bizDocumentVerify: guard('business', async (req) => ({ items: await BX().verifyDocument(idOf(req, 'doc'), req.body || {}, req.user) })),
+  bizDocumentFile: async (req, res, next) => { try { abort_unless(req.user, 401); abort_unless(await Access.can(req.user, 'business'), 403); const d = await BX().documentFile(idOf(req, 'doc')); return res.download(d.file_path, d.file_name || 'document'); } catch (e) { if (e instanceof ApiError) return res.status(e.status).json({ message: e.message }); return next(e); } },
+  bizReport: guard('business', async (req) => BX().report(req.query)),
+  bizReminders: guard('business', async (req) => BX().reminders(parseInt(req.query.days, 10) || 14)),
+  bizRemind: guard('finance', async () => BX().sendReminders()),
+  profileCredit: guard('finance', async (req) => require('../services/BusinessAccounts').setCredit(idOf(req), req.body || {}, req.user)),
   listProfiles: guard('business', async (req) => { const p = paging(req); const w = ['p.deleted_at IS NULL']; const r = {}; if (str(req.query.category)) { w.push('p.category=:c'); r.c = str(req.query.category); } const rows = await q(`SELECT p.*, c.code FROM business_profiles p JOIN customers c ON c.id=p.customer_id WHERE ${w.join(' AND ')} ORDER BY p.id DESC LIMIT ${p.per} OFFSET ${p.off}`, r); return { items: rows, categories: C.BUSINESS_TYPES }; }),
   createTransport: guard('business', async (req, res) => {
     let cid = parseInt(req.body.customer_id, 10); const walk = !cid && req.body.category === 'cash';

@@ -75,4 +75,7 @@ const M = {
 for (const k of ['help', 'faqs', 'videos', 'about']) { try { const f = path.join(__dirname, '..', '..', 'resources', 'driver', k + '.json'); if (fs.existsSync(f)) M[k] = JSON.parse(fs.readFileSync(f, 'utf8')); } catch (e) { /* keep placeholder */ } }
 M.__draft = { ...M.legal };
 for (const t of Object.keys(M.legal)) Object.defineProperty(M.legal, t, { enumerable: true, get: () => approved(t, M.__draft[t]) });
+M.licenceCategoriesFor = (country) => String(country || '').toUpperCase() === 'IN'
+  ? o(['LMV', 'Light Motor Vehicle'], ['MGV', 'Medium Goods Vehicle'], ['HMV', 'Heavy Motor Vehicle'], ['HPMV', 'Heavy Passenger Motor Vehicle'])
+  : M.licenceCategories;
 module.exports = M;

@@ -1,0 +1,74 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<% const st = push.status; %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p>Firebase Cloud Messaging for the customer, partner and driver apps. Devices register themselves after login.</p></div></div>
+<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin:14px 0">
+  <div class="card" style="padding:14px"><small>FCM status</small><div style="font-size:20px;font-weight:800;color:<%= st.configured ? '#1a7f37' : '#c0392b' %>"><%= st.configured ? 'Connected' : 'Not configured' %></div><small><%= st.source || 'no key set' %></small></div>
+  <div class="card" style="padding:14px"><small>Firebase project</small><div style="font-size:18px;font-weight:800"><%= st.project_id || '—' %></div><small><%= st.client_email || '' %></small></div>
+  <div class="card" style="padding:14px"><small>Active devices</small><div style="font-size:28px;font-weight:800"><%= push.active %></div></div>
+  <div class="card" style="padding:14px"><small>Event pushes</small><div style="font-size:20px;font-weight:800"><%= st.notify_push ? 'On' : 'Off (NOTIFY_PUSH)' %></div></div>
+</div>
+
+<div class="card" style="padding:16px;margin-bottom:14px">
+  <h3 style="margin:0 0 6px">Service-account key</h3>
+  <p style="color:var(--muted);margin:0 0 10px;font-size:13px">Firebase console → Project settings → Service accounts → Generate new private key. Paste the JSON here (saved on the server, never shown again). On a server, <code>FCM_SERVICE_ACCOUNT_FILE</code> / <code>FCM_SERVICE_ACCOUNT_JSON</code> take priority. Leave empty and save to remove the stored key.</p>
+  <form data-push-form action="/admin/push/settings" style="display:grid;gap:8px"><%- csrf_field() %>
+    <textarea name="service_account" rows="5" placeholder='{"type":"service_account","project_id":"aashia-e279b", ...}' style="width:100%;font-family:monospace;font-size:12px"></textarea>
+    <div><button class="btn primary" type="submit">Save key</button> <span data-out style="margin-left:10px;font-size:13px"></span></div>
+  </form>
+</div>
+
+<div class="card" style="padding:16px;margin-bottom:14px">
+  <h3 style="margin:0 0 6px">Send a test push</h3>
+  <form data-push-form action="/admin/push/test" style="display:grid;grid-template-columns:140px 1fr 1fr;gap:8px;align-items:end"><%- csrf_field() %>
+    <label>Customer ID<input name="customer_id" type="number" min="1" required placeholder="e.g. 12" style="width:100%"></label>
+    <label>Title<input name="title" value="ASHIA test notification" style="width:100%"></label>
+    <label>Message<input name="body" value="This is a test push sent from the admin portal." style="width:100%"></label>
+    <label style="grid-column:1/3"><input type="checkbox" name="in_app" value="1" checked> Also create the in-app notification</label>
+    <div><button class="btn primary" type="submit">Send to customer devices</button></div>
+    <div data-out style="grid-column:1/-1;font-size:13px"></div>
+  </form>
+  <hr style="margin:14px 0;border:0;border-top:1px solid #e3e9f2">
+  <form data-push-form action="/admin/push/test-token" style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:end"><%- csrf_field() %>
+    <label>…or a raw FCM token (from the app's debug log)<input name="token" required placeholder="FCM registration token" style="width:100%"></label>
+    <div><button class="btn" type="submit">Send</button></div>
+    <div data-out style="grid-column:1/-1;font-size:13px"></div>
+  </form>
+</div>
+
+<div class="card" style="overflow:auto;margin-bottom:14px"><table class="tbl" style="width:100%">
+  <thead><tr><th>Customer</th><th>Platform</th><th>Device</th><th>Token</th><th>Status</th><th>Last error</th><th>Updated</th></tr></thead>
+  <tbody>
+  <% if (!push.devices.length) { %><tr><td colspan="7" style="text-align:center;padding:26px;color:#6b7a90">No devices registered yet. The app registers a token after login (POST /api/v1/customer/devices).</td></tr><% } %>
+  <% for (const d of push.devices) { %><tr>
+    <td><a class="link" href="/admin/customers/customer-profile?customer=<%= d.customer_id %>"><%= d.customer %></a><small style="display:block;color:var(--muted)">#<%= d.customer_id %> · <%= d.code %></small></td>
+    <td><%= d.platform || '—' %></td><td><small><%= d.device_id || '—' %></small></td><td><small style="font-family:monospace"><%= d.token %></small></td>
+    <td><span class="pill <%= d.status === 'inactive' ? 'red' : 'green' %>"><%= d.status %></span></td><td><small><%= d.last_error || '' %></small></td><td><small><%= d.updated_at ? String(d.updated_at).slice(0, 16) : '' %></small></td>
+  </tr><% } %>
+  </tbody></table></div>
+
+<div class="card" style="overflow:auto"><table class="tbl" style="width:100%">
+  <thead><tr><th colspan="5">Recent push attempts</th></tr><tr><th>Device</th><th>Event</th><th>Title</th><th>Result</th><th>When</th></tr></thead>
+  <tbody>
+  <% if (!push.log.length) { %><tr><td colspan="5" style="text-align:center;padding:18px;color:#6b7a90">Nothing sent yet.</td></tr><% } %>
+  <% for (const l of push.log) { %><tr><td><small><%= l.recipient %></small></td><td><code><%= l.event_type || '—' %></code></td><td><%= l.subject %></td><td><%= l.status %><small style="display:block;color:var(--muted)"><%= l.error || '' %></small></td><td><small><%= l.created_at ? String(l.created_at).slice(0, 19) : '' %></small></td></tr><% } %>
+  </tbody></table></div>
+<script>
+document.querySelectorAll('form[data-push-form]').forEach(function (f) {
+  f.addEventListener('submit', async function (e) {
+    e.preventDefault(); var out = f.querySelector('[data-out]'); out.style.color = '#555'; out.textContent = 'Working…';
+    try {
+      var r = await fetch(f.action, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(new FormData(f)).toString() });
+      var j = await r.json().catch(function () { return {}; });
+      if (!r.ok) { out.style.color = '#c0392b'; out.textContent = j.message || (j.errors ? Object.values(j.errors).join(' ') : 'Failed (' + r.status + ')'); return; }
+      out.style.color = '#1a7f37';
+      if (j.results) out.textContent = 'Sent ' + j.sent + ' of ' + j.total + ' device(s). ' + j.results.map(function (x) { return x.device + ': ' + (x.sent ? 'sent' : (x.skipped || x.error || 'failed')); }).join(' · ');
+      else if ('sent' in j) out.textContent = j.sent ? 'Sent.' : 'FCM rejected it (see the log below).';
+      else out.textContent = j.cleared ? 'Key removed.' : 'Saved' + (j.project_id ? ' (' + j.project_id + ')' : '') + '. Reload to see the status.';
+    } catch (err) { out.style.color = '#c0392b'; out.textContent = err.message; }
+  });
+});
+</script>
+<% __output = end(__output) %>

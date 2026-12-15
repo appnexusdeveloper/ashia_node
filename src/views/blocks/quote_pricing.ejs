@@ -18,6 +18,9 @@
           <td><span class="pill <%= sent ? 'green' : 'amber' %>"><%= sent ? 'Quoted' : 'Under Review' %></span></td>
           <td><button type="button" class="btn primary" data-qp-open="<%= r.id %>"><%- sent ? 'Re-price' : (r.offer ? 'Reprice &amp; send' : 'Price &amp; send') %></button></td>
         </tr>
+        <% if (r.revision) { %>
+        <tr style="background:#EAF1FA"><td colspan="8"><b>Customer requested a revision:</b> <span class="muted"><%= r.revision.at ? new Date(r.revision.at).toLocaleString('en-GB') : '' %></span><br><i>&ldquo;<%= r.revision.note %>&rdquo;</i></td></tr>
+        <% } %>
         <% if (r.offer) { %>
         <tr style="background:#FFF8E1"><td colspan="8">
           <b>Customer counter-offer:</b> <%= fmt(r.offer.amount, r.currency) %> <span class="muted">(current quote <%= fmt(r.amount, r.currency) %>)</span>

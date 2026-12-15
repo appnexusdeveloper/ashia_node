@@ -288,3 +288,7 @@ test('reports, settings, analytics, audit and CSRF protection', async () => {
   r = await A.api('GET', '/audit-logs?entity=suspension'); assert.equal(r.s, 200); assert.ok(r.d.rows.length >= 3);
   const noCsrf = await A.req('/admin/driver-api/shifts', { method: 'POST', body: JSON.stringify({}), headers: { 'content-type': 'application/json', accept: 'application/json' } }); assert.ok([403, 419].includes(noCsrf.status), 'CSRF enforced: ' + noCsrf.status);
 });
+
+test('a non-numeric or non-positive driver id is a 404, never a 500', async () => {
+  for (const bad of ['abc', '0', '1.5']) { const b = await A.api('GET', '/drivers/' + bad); assert.equal(b.s, 404, 'bad id ' + bad); }
+});

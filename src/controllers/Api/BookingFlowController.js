@@ -9,6 +9,7 @@ const { ApiError, ok } = require('../../utils/apiResponse');
 const { CATALOGUE } = require('./ServiceCatalogueController');
 const { customerOf } = require('./CustomerAppController');
 const R = require('../../support/MobileReference');
+const GP = require('../../services/GeoPoints');
 
 const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
 const one = async (sql, r) => (await q(sql, r))[0];
@@ -43,6 +44,7 @@ META['handling-options'] = [...META['lifting-requirements'], ...META['special-ha
 META['compliance-documents'] = L(['un_classification', 'msds', 'hazmat_permit', 'transport_permit', 'insurance_certificate', 'safety_plan', 'permit']);
 
 // ── pricing ──────────────────────────────────────────────────────────────────────────
+const CR = require('../../support/CurrencyRule'); const Fx = require('../../services/Currencies');
 const norm = (s) => str(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();   // "Yaoundé" == "Yaounde"
 async function findTariff(origin, destination, classId) {
   const cls = VEHICLE_CLASSES[classId]; if (!cls) throw E('vehicle_class', `The vehicle class must be one of: ${Object.keys(VEHICLE_CLASSES).join(', ')}.`);
@@ -59,6 +61,17 @@ async function price(origin, destination, classId, addons = []) {
   const extras = [...new Set(addons)].map((a) => ({ id: a, name: ADDONS[a][0], amount: ADDONS[a][1] }));
   const addonTotal = extras.reduce((s, x) => s + x.amount, 0);
   return { currency: 'XAF', distance_km: t.distance_km, base_rate: Number(t.base_rate), per_km: Number(t.per_km), freight, addons: extras, total: freight + addonTotal, tariff_id: t.id };
+}
+/** Re-express a tariff price (stored in XAF) in the job's currency with the dated master rate. */
+async function localize(p, cur) {
+  if (!p || !cur || p.currency === cur) return p;
+  const f = (v) => Fx.convert(Number(v) || 0, p.currency, cur);
+  const out = { ...p, currency: cur, quoted_currency: p.currency };
+  for (const k of ['base_rate', 'per_km', 'freight']) if (p[k] !== undefined) out[k] = await f(p[k]);
+  if (Array.isArray(p.addons)) out.addons = await Promise.all(p.addons.map(async (a) => ({ ...a, amount: await f(a.amount) })));
+  out.total = (out.freight || 0) + (out.addons || []).reduce((t, a) => t + a.amount, 0);
+  if (p.total !== undefined && !(p.freight !== undefined)) out.total = await f(p.total);
+  return out;
 }
 const STOPS = { 'ndjamena|moundou': ['Guelendeng', 'Bongor', 'Kelo'], 'ndjamena|sarh': ['Guelendeng', 'Bousso', 'Kyabe'], 'ndjamena|abeche': ['Massakory', 'Ati', 'Oum Hadjer'], 'moundou|sarh': ['Kelo', 'Koumra'], 'moundou|abeche': ['Kelo', 'Bongor', 'Ati'], 'sarh|abeche': ['Kyabe', 'Mongo'] };
 const stopsFor = (a, b) => { const k = (x) => norm(x).replace(/[^a-z]/g, ''); const x = k(a); const y = k(b); return STOPS[`${x}|${y}`] || (STOPS[`${y}|${x}`] || []).slice().reverse(); };
@@ -172,6 +185,9 @@ function routeSection(b, prev = {}) {
   const origin = str(b.origin || b.pickup_city || pickup.city || prev.origin); const destination = str(b.destination || b.delivery_city || delivery.city || prev.destination);
   if (origin && destination && norm(origin) === norm(destination)) throw E('destination', 'The destination must differ from the origin.');
   const dt = m.delivery_type || 'door_to_door';
+  const pt = (side, o, text) => { const lat = b[`${side}_lat`]; if (lat !== undefined) return { [`${side}_lat`]: lat, [`${side}_lng`]: b[`${side}_lng`], [`${side}_geo_source`]: b[`${side}_geo_source`] || 'device' };
+    return prev[`${side}_lat`] != null && (!text || text === prev[`${side}_address`]) ? { [`${side}_lat`]: prev[`${side}_lat`], [`${side}_lng`]: prev[`${side}_lng`], [`${side}_geo_source`]: prev[`${side}_geo_source`] || null } : {}; };   // a changed address text drops the old point
+  const pts = { ...pt('pickup', pickup, str(b.pickup_address || pickup.address)), ...pt('delivery', delivery, str(b.delivery_address || delivery.address)) };
   if (!META['delivery-types'].some((x) => x.id === dt)) throw E('delivery_type', 'Unknown delivery type.');
   return {
     service: m.service,
@@ -186,7 +202,32 @@ function routeSection(b, prev = {}) {
     delivery_contact_phone: str(b.delivery_contact_phone || delivery.contact_phone || delivery.phone || prev.delivery_contact_phone),
     delivery_country: str(b.delivery_country || delivery.country || prev.delivery_country),
     delivery_type: dt,
+    ...pts,
+    pickup_building: str(b.pickup_building || pickup.building || prev.pickup_building), pickup_landmark: str(b.pickup_landmark || pickup.landmark || prev.pickup_landmark), pickup_postal_code: str(b.pickup_postal_code || pickup.postal_code || prev.pickup_postal_code),
+    delivery_building: str(b.delivery_building || delivery.building || prev.delivery_building), delivery_landmark: str(b.delivery_landmark || delivery.landmark || prev.delivery_landmark), delivery_postal_code: str(b.delivery_postal_code || delivery.postal_code || prev.delivery_postal_code),
+    ...currencyOf(b, prev, origin, destination, pickup, delivery),
   };
+}
+
+/** Currency rule: domestic = the country's own currency, international = USD / EUR / CNY (USD when not chosen).
+ *  Explicit values are validated (422 field_errors.currency); derived ones follow later route changes. */
+function currencyOf(b, prev, origin, destination, pickup, delivery) {
+  const given = (v) => v !== undefined && v !== null && v !== '';
+  const cur = given(b.currency) ? b.currency : (prev.currency && !prev.currency_auto ? prev.currency : undefined);
+  const scope = given(b.scope) ? b.scope : (prev.scope_explicit ? prev.scope : undefined);
+  const d = CR.decide({ scope, currency: cur, origin, destination, originCountry: b.pickup_country || pickup.country || prev.pickup_country, destinationCountry: b.delivery_country || delivery.country || prev.delivery_country });
+  return { scope: d.scope, scope_explicit: scope !== undefined, currency: d.currency, currency_auto: cur === undefined };
+}
+
+/** Points sent by the app for pickup/delivery (pickup:{lat,lng}, pickup_lat/lng, or a saved-address id); a saved address id copies that address's point. */
+async function pointsOf(c, b) {
+  const out = {};
+  for (const side of ['pickup', 'delivery']) {
+    const o = (b && b[side] && typeof b[side] === 'object') ? b[side] : {};
+    const p = await GP.resolveSide(c.id, { lat: o.lat !== undefined ? o.lat : b[`${side}_lat`], lng: o.lng !== undefined ? o.lng : o.lon !== undefined ? o.lon : b[`${side}_lng`] !== undefined ? b[`${side}_lng`] : b[`${side}_lon`], addressId: o.address_id !== undefined ? o.address_id : o.saved_address_id !== undefined ? o.saved_address_id : b[`${side}_address_id`] }, { lat: `${side}_lat`, lng: `${side}_lng`, id: `${side}_address_id` });
+    if (p) Object.assign(out, { [`${side}_lat`]: p.lat, [`${side}_lng`]: p.lng, [`${side}_geo_source`]: p.source });
+  }
+  return out;
 }
 
 function routeErrors(r) {
@@ -217,14 +258,14 @@ async function persistWarehousing(tx, customerId, x, p, svc) {
   const desc = `Storage ${st.space} ${st.space_unit} · ${w.storage_type} · ${st.duration_months} month(s) at ${w.name}`.slice(0, 255);
   await sequelize.query(`INSERT INTO bookings (number, customer_id, service, origin, destination, pickup_date, amount, status, cargo_description, weight_kg, pickup_address, delivery_address, handling, load_type,
      booking_type, booking_date, approval_status, payment_status, transport_mode, currency, total_packages, created_at, updated_at)
-    VALUES (:n,:c,:sv,:o,:d,:p,:a,'Pending',:cd,0,:pa,:da,:h,NULL,'Domestic Freight',:bd,'Not Submitted','Unpaid',NULL,:cur,1,:t,:t)`,
+    VALUES (:n,:c,:sv,:o,:d,:p,:a,'Submitted',:cd,0,:pa,:da,:h,NULL,'Domestic Freight',:bd,'Not Submitted','Unpaid',NULL,:cur,1,:t,:t)`,
   { transaction: tx, replacements: { n: number, c: customerId, sv: svc.name, o: w.city || w.name, d: w.name, p: st.start_date, a: p.total, cd: desc, pa: w.address || w.name, da: w.address || w.name, h: st.handling_requests.join(', ').slice(0, 190) || null, bd: t.toISOString().slice(0, 10), cur: p.currency, t } });
   const [b] = await sequelize.query('SELECT id FROM bookings WHERE number=:n', { transaction: tx, replacements: { n: number }, type: 'SELECT' }); const id = b.id;
   for (const type of ['Pickup', 'Delivery']) await sequelize.query('INSERT INTO booking_addresses (booking_id,type,name,phone,country,city,address,scheduled_date,scheduled_time,created_at,updated_at) VALUES (:id,:type,:name,NULL,NULL,:city,:address,:date,NULL,:t,:t)', { transaction: tx, replacements: { id, type, name: w.name, city: w.city || null, address: w.address || w.name, date: type === 'Pickup' ? st.start_date : null, t } });
   await sequelize.query("INSERT INTO booking_cargo_details (booking_id,description,category,packages,weight,weight_unit,extra,created_at,updated_at) VALUES (:id,:d,'storage',1,0,'kg',:x,:t,:t)", { transaction: tx, replacements: { id, d: desc, x: JSON.stringify({ warehouse: w, storage: st }), t } });
   await sequelize.query('INSERT INTO booking_pricing (booking_id,version,is_current,freight,additional,total,currency,source,tariff_id,locked,created_at,updated_at) VALUES (:id,1,:cur,:f,:ad,:tot,:c,:src,NULL,false,:t,:t)', { transaction: tx, replacements: { id, cur: true, f: p.storage_fee, ad: p.handling_total, tot: p.total, c: p.currency, src: 'warehouse', t } });
   if (x.id) await sequelize.query("UPDATE booking_drafts SET status='Submitted', booking_id=:b, updated_at=:t WHERE id=:i", { transaction: tx, replacements: { b: id, t, i: x.id } });
-  return { id, number, status: 'Pending', amount: p.total, currency: p.currency, service: svc.name };
+  return { id, number, status: 'Submitted', amount: p.total, currency: p.currency, service: svc.name };
 }
 
 async function persistBooking(tx, customerId, x, p, svc) {
@@ -234,22 +275,25 @@ async function persistBooking(tx, customerId, x, p, svc) {
   const route = x.route; const cargo = x.cargo; const vehicle = x.vehicle; const schedule = x.schedule; const handling = x.handling || {};
   const bookingType = svc.group === 'international' ? 'International Freight' : 'Domestic Freight';
   const mode = bookingType === 'International Freight' ? null : 'Road';
+  const status = !p.manual && ['domestic_road_freight_ftl', 'domestic_road_freight_ltl', 'parcel_express', 'express_courier', 'cold_chain'].includes(svc.id) ? 'Submitted' : 'Pending';
   await sequelize.query(`INSERT INTO bookings
     (number, customer_id, service, origin, destination, pickup_date, amount, status, cargo_description, weight_kg, pickup_address, delivery_address, handling, load_type,
      booking_type, booking_date, approval_status, payment_status, transport_mode, currency, total_packages, created_at, updated_at)
-    VALUES (:n,:c,:sv,:o,:d,:p,:a,'Pending',:cd,:w,:pa,:da,:h,:lt,:bt,:bd,'Not Submitted','Unpaid',:tm,:cur,:pk,:t,:t)`,
+    VALUES (:n,:c,:sv,:o,:d,:p,:a,:st,:cd,:w,:pa,:da,:h,:lt,:bt,:bd,'Not Submitted','Unpaid',:tm,:cur,:pk,:t,:t)`,
   { transaction: tx, replacements: { n: number, c: customerId, sv: svc.name.slice(0, 40), o: route.origin, d: route.destination, p: schedule.pickup_date, a: p.total,
     cd: cargo.description, w: cargo.weight_kg, pa: route.pickup_address, da: route.delivery_address,
     h: [ ...(cargo.special_handling || []), handling.loading ].filter(Boolean).join(', ').slice(0, 24), lt: vehicle.vehicle_class === 'light' ? 'LTL' : 'FTL',
-    bt: bookingType, bd: t.toISOString().slice(0, 10), tm: mode, cur: p.currency, pk: cargo.quantity, t } });
+    bt: bookingType, bd: t.toISOString().slice(0, 10), tm: mode, cur: p.currency, pk: cargo.quantity, st: status, t } });
   const [b] = await sequelize.query('SELECT id FROM bookings WHERE number=:n', { transaction: tx, replacements: { n: number }, type: 'SELECT' });
   const id = b.id;
+  const pointOf = async (side, a) => (route[`${side}_lat`] != null && route[`${side}_lng`] != null ? { lat: Number(route[`${side}_lat`]), lng: Number(route[`${side}_lng`]), source: route[`${side}_geo_source`] || 'device' } : await GP.geocode({ address: a.address, city: a.city, country: a.country }).catch(() => null));   // no pin from the app: city-centre estimate (flagged approximate)
   for (const a of [
-    { type: 'Pickup', name: route.pickup_contact_name, phone: route.pickup_contact_phone, country: route.pickup_country, city: route.origin, address: route.pickup_address, date: schedule.pickup_date, time: null },
-    { type: 'Delivery', name: route.delivery_contact_name, phone: route.delivery_contact_phone, country: route.delivery_country, city: route.destination, address: route.delivery_address, date: null, time: null },
+    { type: 'Pickup', side: 'pickup', name: route.pickup_contact_name, phone: route.pickup_contact_phone, country: route.pickup_country, city: route.origin, address: route.pickup_address, date: schedule.pickup_date, time: null },
+    { type: 'Delivery', side: 'delivery', name: route.delivery_contact_name, phone: route.delivery_contact_phone, country: route.delivery_country, city: route.destination, address: route.delivery_address, date: null, time: null },
   ]) {
-    await sequelize.query(`INSERT INTO booking_addresses (booking_id,type,name,phone,country,city,address,scheduled_date,scheduled_time,created_at,updated_at)
-      VALUES (:id,:type,:name,:phone,:country,:city,:address,:date,:time,:t,:t)`, { transaction: tx, replacements: { id, ...a, t } });
+    const { side, ...row } = a; const pt = await pointOf(side, row);
+    await sequelize.query(`INSERT INTO booking_addresses (booking_id,type,name,phone,country,city,address,scheduled_date,scheduled_time,latitude,longitude,geo_source,created_at,updated_at)
+      VALUES (:id,:type,:name,:phone,:country,:city,:address,:date,:time,:la,:lo,:gs,:t,:t)`, { transaction: tx, replacements: { id, ...row, la: pt ? pt.lat : null, lo: pt ? pt.lng : null, gs: pt ? pt.source : null, t } });
   }
   await sequelize.query(`INSERT INTO booking_cargo_details (booking_id,description,category,packages,weight,weight_unit,extra,created_at,updated_at)
     VALUES (:id,:description,:category,:quantity,:weight,'kg',:extra,:t,:t)`,
@@ -269,12 +313,12 @@ async function persistBooking(tx, customerId, x, p, svc) {
   }
   if (x.id) await sequelize.query("UPDATE booking_drafts SET status='Submitted', booking_id=:b, updated_at=:t WHERE id=:i",
     { transaction: tx, replacements: { b: id, t, i: x.id } });
-  return { id, number, status: 'Pending', amount: Number(p.total), currency: p.currency };
+  return { id, number, status, amount: Number(p.total), currency: p.currency };
 }
 
 const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUser));
 
-module.exports = {
+module.exports = { localize,
   price, META,
   meta(req, res) {
     let rows = META[req.params.key];
@@ -349,7 +393,7 @@ module.exports = {
   },
 
   createDraft: wrap(async (req, res, c) => {
-    const route = routeSection(req.body || {});
+    const route = routeSection({ ...(req.body || {}), ...(await pointsOf(c, req.body || {})) });
     const t = new Date();
     await sequelize.query("INSERT INTO booking_drafts (customer_id, status, data, created_at, updated_at) VALUES (:c,'Draft',:j,:t,:t)", { replacements: { c: c.id, j: JSON.stringify({ route }), t } });
     const [d] = await q('SELECT id FROM booking_drafts WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id });
@@ -377,7 +421,7 @@ module.exports = {
     }
     const qsec = QUOTE_ONLY[(d.data.route || {}).service];
     if (qsec && (b.request || b[qsec] || b[SEC_ALIAS[qsec]] || ['origin', 'destination', 'pickup_date', 'cargo_description', 'weight_kg', 'contact_name', 'contact_phone', 'notes'].some((k) => b[k] !== undefined))) return ok(res, await saveQuoteOnly(d, b, qsec), 'Draft updated.');
-    ok(res, await saveDraft(d, { route: routeSection(b, d.data.route) }), 'Draft updated.');
+    ok(res, await saveDraft(d, { route: routeSection({ ...b, ...(await pointsOf(c, b)) }, d.data.route) }), 'Draft updated.');
   }),
 
   /** Warehousing: PUT .../drafts/:id/warehouse { warehouse_id, storage_type } */
@@ -442,7 +486,7 @@ module.exports = {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(pickup) || Number.isNaN(Date.parse(pickup))) add('pickup_date', 'A valid pickup_date (YYYY-MM-DD) is required.'); else if (pickup < new Date().toISOString().slice(0, 10)) add('pickup_date', 'The pickup date cannot be in the past.');
     if (Object.keys(e).length) throw new ApiError(422, 'The given data was invalid.', e);
     const qty = Number.isInteger(Number(b.quantity)) && Number(b.quantity) >= 1 ? Number(b.quantity) : 1;
-    const route = routeSection({ service: prev.service || str(b.service) || 'parcel_express', origin, destination, pickup_address: pickupAddr, delivery_address: deliveryAddr, delivery_type: prev.delivery_type || 'door_to_door' }, prev);
+    const route = routeSection({ service: prev.service || str(b.service) || 'parcel_express', origin, destination, pickup_address: pickupAddr, delivery_address: deliveryAddr, delivery_type: prev.delivery_type || 'door_to_door', ...(await pointsOf(c, b)) }, prev);
     Object.assign(route, { pickup_contact_name: str(b.sender_name) || prev.pickup_contact_name || c.name || 'Sender', pickup_contact_phone: str(b.sender_phone) || prev.pickup_contact_phone || c.phone || str(b.receiver_phone), delivery_contact_name: str(b.receiver_name), delivery_contact_phone: str(b.receiver_phone) });
     const cargo = { category: str(b.category), nature: 'boxed', description: str(b.description).slice(0, 255) || `Parcel (${str(b.category)})`, weight_kg: w, quantity: qty, special_handling: Array.isArray(b.special_handling) ? b.special_handling : [], packages: [{ quantity: qty, weight_kg: w, length_m: dims.length_cm / 100, width_m: dims.width_cm / 100, height_m: dims.height_cm / 100 }] };
     const parcel = { receiver_name: route.delivery_contact_name, receiver_phone: route.delivery_contact_phone, category: cargo.category, weight_kg: w, dimensions: dims, service_level: level, declaration: true, declared_value: Number(b.declared_value) > 0 ? Number(b.declared_value) : null, accepted_at: new Date().toISOString() };
@@ -512,7 +556,19 @@ module.exports = {
   }),
 
   submit: wrap(async (req, res, c) => {
-    const d = await loadDraft(req, c);
+    const d = await loadDraft(req, c, false);
+    if (d.status !== 'Draft') {
+      const fixedServices = ['domestic_road_freight_ftl', 'domestic_road_freight_ltl', 'parcel_express', 'express_courier', 'cold_chain', 'warehousing'];
+      const serviceId = d.data.route && d.data.route.service;
+      if (d.status !== 'Submitted' || !d.booking_id || (!WB.isWarehousing(d.data) && !fixedServices.includes(serviceId))) throw new ApiError(409, 'This booking has already been submitted.', {}, 'CONFLICT');
+      const booking = await one('SELECT id, number, status, amount, currency, payment_status FROM bookings WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: d.booking_id, c: c.id });
+      if (!booking) throw new ApiError(409, 'The submitted booking could not be found.', {}, 'CONFLICT');
+      const invoice = await sequelize.transaction((tx) => require('../../services/FreightAdminSync').raiseInvoiceForPriced(booking.id, tx));
+      if (!invoice) throw new ApiError(409, 'The submitted booking does not have a fixed price.', {}, 'CONFLICT');
+      if (invoice.created) await require('../../services/Notifier').notify(c.id, 'booking', 'Invoice ready', `Booking ${booking.number}: invoice ${invoice.number} is ready for ${invoice.amount} ${invoice.currency}.`, { booking_id: booking.id, invoice_id: invoice.id, invoice_number: invoice.number, screen: 'payment' });
+      const { created: _created, ...invoiceResponse } = invoice;
+      return ok(res, { ...booking, amount: Number(booking.amount), payment_status: String(booking.payment_status || 'Unpaid').toLowerCase().replace(/\s+/g, '_'), requires_quote: false, invoice: invoiceResponse }, 'Booking already submitted.', 200);
+    }
     { const hz = d.data.hazardous || d.data.specialized; if (hz && HAZ.test(String(hz.nature || ''))) { const have = Array.isArray(hz.compliance_documents) ? hz.compliance_documents.map(String) : []; const miss = ['un_classification', 'msds'].filter((k) => !have.includes(k)); if (miss.length) throw new ApiError(422, 'The given data was invalid.', { 'hazardous.compliance_documents': [`Hazardous cargo requires: ${miss.join(', ')}.`] }); } }
     if (WB.isWarehousing(d.data)) {
       const ms = WB.missingSections(d.data); const mf = WB.missingFields(d.data);
@@ -520,26 +576,40 @@ module.exports = {
       const p = WB.price(d.data);
       try { await require('../../services/CustomerMgmt').assertCanBook(c.id, p.total); } catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; }
       const svc = CATALOGUE.find((x) => x.id === 'warehousing');
-      const created = await sequelize.transaction((tx) => persistWarehousing(tx, c.id, { ...d.data, id: d.id }, p, svc));
+      const submitted = await sequelize.transaction(async (tx) => {
+        const created = await persistWarehousing(tx, c.id, { ...d.data, id: d.id }, p, svc);
+        const invoice = await require('../../services/FreightAdminSync').raiseInvoiceForPriced(created.id, tx);
+        return { created, invoice };
+      });
+      const { created, invoice } = submitted;
+      if (invoice && invoice.created) await require('../../services/Notifier').notify(c.id, 'booking', 'Invoice ready', `Booking ${created.number}: invoice ${invoice.number} is ready for ${invoice.amount} ${invoice.currency}.`, { booking_id: created.id, invoice_id: invoice.id, invoice_number: invoice.number, screen: 'payment' });
       require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
-      return ok(res, { ...created, requires_quote: false, quote_id: null, quote: null, pricing: p }, 'Booking submitted for approval.', 201);
+      const { created: _invoiceCreated, ...invoiceResponse } = invoice;
+      return ok(res, { ...created, payment_status: 'unpaid', invoice: invoiceResponse, requires_quote: false, quote_id: null, quote: null, pricing: p }, 'Booking submitted for approval.', 201);
     }
     const m = missing(d.data);
     const x = { ...d.data, id: d.id }; const fields = requiredErrors(x);
     if (Object.keys(fields).length || m.length) throw new ApiError(422, 'The booking is incomplete.', { ...fields, sections: m });
     // Fixed server-calculated pricing -> normal flow. No usable tariff (manual pricing) -> the booking is created and a quote request is raised automatically.
     let p = null; let manual = false;
-    try { if (QUOTE_ONLY[x.route.service]) throw new Error('quote only'); p = await draftPrice(x); } catch (e) { p = null; manual = true; }   // no usable tariff for this route/class -> quote
+    try { if (QUOTE_ONLY[x.route.service]) throw new Error('quote only'); p = await localize(await draftPrice(x), x.route.currency); } catch (e) { p = null; manual = true; }   // no usable tariff for this route/class -> quote
     if (p && !(Number.isFinite(p.total) && p.total > 0)) throw E('pricing.total', 'The configured tariff must produce a total greater than zero.');   // a misconfigured tariff is never silently quoted
-    if (manual) p = { manual: true, total: 0, freight: 0, addons: [], currency: 'XAF', tariff_id: null };
+    if (manual) p = { manual: true, total: 0, freight: 0, addons: [], currency: x.route.currency || CR.decide({ origin: x.route.origin, destination: x.route.destination }).currency, tariff_id: null };
     else { try { await require('../../services/CustomerMgmt').assertCanBook(c.id, p.total); } catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; } }
     const svc = CATALOGUE.find((s) => s.id === x.route.service);
-    const created = await sequelize.transaction((tx) => persistBooking(tx, c.id, x, p, svc));
+    const submitted = await sequelize.transaction(async (tx) => {
+      const created = await persistBooking(tx, c.id, x, p, svc);
+      const invoice = !manual ? await require('../../services/FreightAdminSync').raiseInvoiceForPriced(created.id, tx) : null;
+      return { created, invoice };
+    });
+    const { created, invoice } = submitted;
+    if (invoice && invoice.created) await require('../../services/Notifier').notify(c.id, 'booking', 'Invoice ready', `Booking ${created.number}: invoice ${invoice.number} is ready for ${invoice.amount} ${invoice.currency}.`, { booking_id: created.id, invoice_id: invoice.id, invoice_number: invoice.number, screen: 'payment' });
     require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
     require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
     let quote = null;
     if (manual) { quote = await require('./QuotePaymentController').createBookingQuote(c, created, x, svc); require('../../services/Notifier').notify(c.id, 'quote', 'Quote requested', `Your quote request ${quote.number} for booking ${created.number} is under review.`, { booking_id: created.id, quote_id: quote.id }).catch(() => {}); }
-    ok(res, { ...created, requires_quote: manual, quote_id: quote ? quote.id : null, quote }, manual ? 'Booking submitted. A quote request was created and is under review.' : 'Booking submitted for approval.', 201);
+    const { created: _invoiceCreated, ...invoiceResponse } = invoice || {};
+    ok(res, { ...created, ...(invoice ? { payment_status: 'unpaid', invoice: invoiceResponse } : {}), requires_quote: manual, quote_id: quote ? quote.id : null, quote }, manual ? 'Booking submitted. A quote request was created and is under review.' : 'Booking submitted for approval.', 201);
   }),
 };
 module.exports.price = price;

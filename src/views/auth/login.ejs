@@ -38,9 +38,9 @@
                 <%- csrf_field() %>
                 <% if (errors.has('email')) { const message = errors.first('email'); %><div style="background:#ffe7e8;color:#b42318;border-radius:10px;padding:10px 12px;font-size:13px;margin-bottom:12px"><%= message %></div><% } %>
                 <label class="lbl">Username or Email <span style="color:var(--red)">*</span></label>
-                <div class="field"><%- icon('mail') %><input class="inp" name="email" value="<%= old('email', config('app.debug') ? 'admin@ashialogistics.com' : '') %>"></div>
+                <div class="field"><%- icon('mail') %><input class="inp" name="email" value="<%= old('email', '') %>" autocomplete="username"></div>
                 <label class="lbl" style="margin-top:14px">Password <span style="color:var(--red)">*</span></label>
-                <div class="field"><%- icon('lock') %><input class="inp" type="password" name="password" value="<%= config('app.debug') ? 'Admin@12345' : '' %>"><button type="button" class="eye" data-eye><%- icon('eye', {style: 'width:18px'}) %></button></div>
+                <div class="field"><%- icon('lock') %><input class="inp" type="password" name="password" value="" autocomplete="current-password"><button type="button" class="eye" data-eye><%- icon('eye', {style: 'width:18px'}) %></button></div>
                 <div class="flex items-center justify-between" style="margin:14px 0 18px;font-size:13px">
                     <label class="flex items-center gap-2"><input type="checkbox" class="cb" name="remember" value="1" checked> Remember me</label>
                     <a href="<%= route('forgot') %>" class="link">Forgot Password?</a>

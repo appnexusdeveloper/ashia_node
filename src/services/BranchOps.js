@@ -6,6 +6,7 @@
  */
 const { sequelize: db } = require('../models');
 const Access = require('../support/Access');
+const { State } = require('country-state-city');
 const HttpError = require('../utils/HttpError').HttpError;
 
 const S = {};
@@ -168,7 +169,7 @@ S.zoneSave = async (regionId, b, u, zoneId) => {
   if (!name) e.name = 'Required'; if (!code) e.code = 'Required'; if (Object.keys(e).length) throw fail(422, 'Please correct the highlighted fields.', e);
   let st = null; if (b.state_id) { st = await one('SELECT * FROM region_states WHERE id = :i AND region_id = :r', { i: b.state_id, r: regionId }); if (!st) throw fail(422, 'State does not belong to this region.', { state_id: 'Invalid' }); }
   if (await one('SELECT id FROM operational_zones WHERE region_id = :r AND LOWER(code) = LOWER(:c) AND id != :i', { r: regionId, c: code, i: zoneId || 0 })) throw fail(422, 'Zone code already exists in this region.', { code: 'Duplicate' });
-  const v = { n: name, c: code.toUpperCase(), r: regionId, si: st ? st.id : null, s: st ? st.name : null, ci: str(b.city, 80), p: str(b.postal_coverage), m: b.manager_user_id || null, st: b.status === 'Inactive' ? 'Inactive' : 'Active', t: now() };
+  const v = { n: name, c: code.toUpperCase(), r: regionId, si: st ? st.id : null, s: st ? st.name : null, ci: str(b.city, 1000), p: str(b.postal_coverage), m: b.manager_user_id || null, st: b.status === 'Inactive' ? 'Inactive' : 'Active', t: now() };
   if (zoneId) { if (!(await one('SELECT id FROM operational_zones WHERE id = :i AND region_id = :r', { i: zoneId, r: regionId }))) throw fail(404, 'Zone not found.'); await ex('UPDATE operational_zones SET name=:n, code=:c, state_id=:si, state=:s, city=:ci, postal_coverage=:p, manager_user_id=:m, status=:st, updated_at=:t WHERE id=:i', { ...v, i: zoneId }); }
   else await ex('INSERT INTO operational_zones (name, code, region_id, state_id, state, city, postal_coverage, manager_user_id, status, created_at, updated_at) VALUES (:n,:c,:r,:si,:s,:ci,:p,:m,:st,:t,:t)', v);
   await audit(u, zoneId ? 'zone.updated' : 'zone.created', 'zone', zoneId, null, { name, code }, regionId);
@@ -230,7 +231,13 @@ const validate = async (d, id, strict) => {
   if (d.country && !(await one('SELECT id FROM regional_countries WHERE name = :c', { c: d.country }))) e.country = 'Unknown country';
   if (d.parent_id && (Number(d.parent_id) === Number(id) || !(await one('SELECT id FROM branches WHERE id = :i AND deleted_at IS NULL', { i: d.parent_id })))) e.parent_id = 'Invalid parent branch';
   for (const k of ['manager_user_id', 'regional_manager_user_id', 'ops_manager_user_id']) if (d[k] && !(await one('SELECT id FROM users WHERE id = :i AND is_active = :a', { i: d[k], a: true }))) e[k] = 'Unknown user';
-  if (d.state && d.region_id && !(await one('SELECT id FROM region_states WHERE region_id = :r AND LOWER(name) = LOWER(:s)', { r: d.region_id, s: d.state }))) e.state = 'State is not configured in this region';
+  if (d.state && d.region_id && !e.region_id && !(await one('SELECT id FROM region_states WHERE region_id = :r AND LOWER(name) = LOWER(:s)', { r: d.region_id, s: d.state }))) {
+    // States come from the country dataset: accept a real state of the country and register it under the region.
+    const cr = await one('SELECT iso2 FROM regional_countries WHERE name = :c', { c: d.country || '' }); const strip = (x) => String(x).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/(province|region|prefecture|department|state|district|county)/g, '').replace(/[^a-z0-9]/g, '');
+    const hit = cr && cr.iso2 ? State.getStatesOfCountry(String(cr.iso2).toUpperCase()).find((x) => strip(x.name) === strip(d.state)) : null;
+    if (!hit) e.state = 'State is not valid for this country';
+    else { const code = String(hit.isoCode).slice(0, 20); if (!(await one('SELECT id FROM region_states WHERE region_id = :r AND LOWER(code) = LOWER(:c)', { r: d.region_id, c: code }))) await ex('INSERT INTO region_states (name, code, region_id, country, status, created_at, updated_at) VALUES (:n,:c,:r,:co,\'Active\',:t,:t)', { n: d.state, c: code, r: d.region_id, co: d.country, t: now() }); }
+  }
   if (d.zone_id && !(await one('SELECT id FROM operational_zones WHERE id = :z AND region_id = :r', { z: d.zone_id, r: d.region_id || 0 }))) e.zone_id = 'Zone does not belong to the region';
   if (Object.keys(e).length) throw fail(422, 'Please correct the highlighted fields.', e);
 };
@@ -247,7 +254,7 @@ S.branchCreate = async (b, u, files = []) => {
   const dups = await S.duplicateCheck(d); const hard = dups.filter((x) => x.reason !== 'Same type already exists in this city');
   if (hard.length) throw fail(409, 'Duplicate branch: ' + hard[0].reason + ' (' + hard[0].name + ').');
   if (dups.length && !(b.confirm_duplicate === true || b.confirm_duplicate === 'true')) throw fail(409, 'A ' + d.type + ' already exists in ' + d.city + ' (' + dups[0].name + '). Tick "confirm" to register it anyway.');
-  const services = arr(b.services).filter((x) => S.SERVICES.includes(x)); const days = arr(b.operating_days).filter((x) => S.DAYS.includes(x)); const depts = arr(b.departments).map((x) => x.trim()).filter(Boolean);
+  const services = arr(b.services).filter((x) => S.SERVICES.includes(x)); const days = arr(b.operating_days).filter((x) => S.DAYS.includes(x)); let depts = arr(b.departments).map((x) => x.trim()).filter(Boolean); if (!depts.length) depts = ['Administration', 'Operations'];
   const id = await tx(async (t) => {
     const status = submit ? 'Pending Approval' : 'Draft';
     const cols = FIELDS.join(', '); const vals = FIELDS.map((f) => ':' + f).join(', ');
@@ -379,7 +386,9 @@ S.configUpdate = async (id, b, u) => {
 };
 
 // ── departments ───────────────────────────────────────────────────────────────
-S.departments = async (id, u) => { await S.canSeeBranch(u, id); await branchRow(id); return (await q("SELECT d.*, (SELECT name FROM users WHERE id = d.head_user_id) head_name, (SELECT COUNT(*) FROM branch_employee_assignments a WHERE a.department_id = d.id AND a.status = 'Active') employees FROM branch_departments d WHERE d.branch_id = :i ORDER BY d.name", { i: id })).map((d) => ({ ...d, employees: num(d.employees) })); };
+S.departments = async (id, u) => { await S.canSeeBranch(u, id); await branchRow(id);
+  if (!(await one('SELECT id FROM branch_departments WHERE branch_id = :b', { b: id }))) for (const n of ['Administration', 'Operations', 'Finance', 'Customer Support']) await ex('INSERT INTO branch_departments (branch_id, name, status, created_at, updated_at) VALUES (:b,:n,:s,:t,:t)', { b: id, n, s: 'Active', t: now() });
+  return (await q("SELECT d.*, (SELECT name FROM users WHERE id = d.head_user_id) head_name, (SELECT COUNT(*) FROM branch_employee_assignments a WHERE a.department_id = d.id AND a.status = 'Active') employees FROM branch_departments d WHERE d.branch_id = :i ORDER BY d.name", { i: id })).map((d) => ({ ...d, employees: num(d.employees) })); };
 S.departmentSave = async (id, b, u, deptId) => {
   need(u, 'manage_departments'); await S.canSeeBranch(u, id); await branchRow(id); const name = str(b.name, 120); if (!name) throw fail(422, 'Department name is required.', { name: 'Required' });
   if (await one('SELECT id FROM branch_departments WHERE branch_id = :b AND LOWER(name) = LOWER(:n) AND id != :i', { b: id, n: name, i: deptId || 0 })) throw fail(422, 'This branch already has a department with that name.', { name: 'Duplicate' });
@@ -559,8 +568,8 @@ const targetInput = async (id, b, old) => {
 S.targetCreate = async (id, b, u) => {
   need(u, 'manage_targets'); await S.canSeeBranch(u, id); const br = await branchRow(id); if (!S.OPERATIONAL.includes(br.status)) throw fail(409, `Targets can only be set for operational branches (this branch is ${br.status}).`);
   const d = await targetInput(id, b); const allow = b.allow_duplicate === true || b.allow_duplicate === 'true';
-  const dup = await one('SELECT id FROM branch_targets WHERE branch_id = :b AND category = :c AND period_type = :p AND start_date = :s AND deleted_at IS NULL', { b: id, c: d.category, p: d.ptype, s: d.start });
-  if (dup && !allow) throw fail(409, 'A target for this metric and period already exists for this branch.');
+  const dup = await one('SELECT id, ref FROM branch_targets WHERE branch_id = :b AND category = :c AND period_type = :p AND start_date = :s AND deleted_at IS NULL', { b: id, c: d.category, p: d.ptype, s: d.start });
+  if (dup && !allow) throw fail(409, `A target for this metric and period already exists for this branch${dup.ref ? ' (' + dup.ref + ')' : ''}. Edit it, pick a different start date, or tick "Allow duplicate target".`);
   const status = S.can(u, 'approve_targets') ? 'Approved' : 'Pending';
   const rev = status === 'Approved' && d.category === 'Revenue Target' ? d.tv : 0; const shp = status === 'Approved' && d.category === 'Shipment Target' ? Math.round(d.tv) : 0;
   const tid = await tx(async (t) => {

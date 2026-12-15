@@ -15,7 +15,18 @@ const parse = (v) => { if (!v) return {}; if (typeof v === 'object') return v; t
 const code = (p) => `${p}-${Date.now().toString(36)}${Math.floor(Math.random() * 36 ** 2).toString(36)}`.toUpperCase().slice(0, 20);
 const plusDays = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
 
-const isFreight = (b) => !!b && b.scope === 'international' && ['air', 'sea'].includes(b.mode);
+/** Fill/refresh the admin cargo + transport rows of an air/sea booking from the customer's details (ports, container, volume, category label, dimensions). Idempotent. */
+async function syncDetails(b, t) {
+  if (!isFreight(b)) return null; const d = parse(b.details); const F = require('../support/FreightConfig'); const sea = b.mode === 'sea';
+  const cat = F.CATEGORIES[d.category]; const dim = str(d.dimensions); const m = dim.match(/^(\d+(?:\.\d+)?)\s*[x×*]\s*(\d+(?:\.\d+)?)\s*[x×*]\s*(\d+(?:\.\d+)?)/i);
+  const info = { trade_type: b.trade_type && b.trade_type !== 'none' ? b.trade_type : null, supplier_name: d.supplier_name || null, origin_country: d.origin_country || null, destination_country: d.destination_country || null, hs_code: d.hs_code || null, load_type: d.load_type || null, volume_cbm: d.volume_cbm || null, dimensions: dim || null };
+  await run('UPDATE booking_cargo_details SET category=:c, volume=COALESCE(:v, volume), length=:l, width=:w, height=:h, dim_unit=:u, extra=:x WHERE booking_id=:i', { i: b.id, c: cat ? cat.label : d.category || null, v: Number(d.volume_cbm) > 0 ? Number(d.volume_cbm) : null, l: m ? Number(m[1]) : null, w: m ? Number(m[2]) : null, h: m ? Number(m[3]) : null, u: 'cm', x: JSON.stringify({ freight: info }) }, t);
+  await run('UPDATE booking_transport_requirements SET vehicle_type=:vt, container_type=:ct, container_qty=:cq, origin_port=:op, destination_port=:dp, freight_type=:ft WHERE booking_id=:i', { i: b.id, vt: sea ? 'Vessel' : 'Aircraft', ct: sea && d.load_type === 'FCL' ? d.container_size || null : null, cq: sea && d.load_type === 'FCL' ? 1 : null, op: sea ? d.port_of_loading || null : d.origin_airport || null, dp: sea ? d.port_of_discharge || null : d.destination_airport || null, ft: sea ? d.load_type || null : null }, t);
+  return info;
+}
+
+/** Air and sea bookings (international or domestic) are airport/port based and handled by this service. */
+const isFreight = (b) => !!b && ['international', 'domestic'].includes(b.scope) && ['air', 'sea'].includes(b.mode);
 
 async function ensureRecords(bookingId, t) {
   const b = await one('SELECT * FROM bookings WHERE id=:i AND deleted_at IS NULL', { i: bookingId }, t);
@@ -24,12 +35,13 @@ async function ensureRecords(bookingId, t) {
   const cu = await one('SELECT name, phone, email FROM customers WHERE id=:i', { i: b.customer_id }, t) || {};
   const exp = b.trade_type === 'export';
   const supplier = str(d.supplier_name) || null;
-  const label = b.mode === 'air' ? 'Air Freight' : 'Sea Freight';
+  const label = (b.scope === 'domestic' ? 'Domestic ' : '') + (b.mode === 'air' ? 'Air Freight' : 'Sea Freight');
 
-  await run(`UPDATE bookings SET booking_type = COALESCE(booking_type, 'International Freight'), currency = COALESCE(currency, 'XAF'), approval_status = COALESCE(approval_status, 'Not Submitted'),
+  await run(`UPDATE bookings SET booking_type = COALESCE(booking_type, :btype), currency = COALESCE(currency, 'XAF'), approval_status = COALESCE(approval_status, 'Not Submitted'),
     service_type = COALESCE(service_type, :lb), transport_mode = COALESCE(transport_mode, :tm), payment_status = COALESCE(payment_status, 'Unpaid'), booking_date = COALESCE(booking_date, :bd), total_packages = COALESCE(total_packages, :pk), updated_at = :t WHERE id = :i`,
-  { lb: label, tm: b.mode === 'air' ? 'Air' : 'Sea', bd: now.toISOString().slice(0, 10), pk: Number(d.packages) || 1, t: now, i: b.id }, t);
+  { lb: label, btype: b.scope === 'domestic' ? (b.mode === 'air' ? 'Domestic Air Freight' : 'Domestic Sea Freight') : 'International Freight', tm: b.mode === 'air' ? 'Air' : 'Sea', bd: now.toISOString().slice(0, 10), pk: Number(d.packages) || 1, t: now, i: b.id }, t);
 
+  if (b.scope === 'domestic' && b.booking_type === 'Domestic Freight') await run('UPDATE bookings SET booking_type=:bt, service_type=COALESCE(service_type, :lb) WHERE id=:i', { bt: label, lb: label, i: b.id }, t);   // older domestic air/sea rows were typed like road freight
   // Pickup/Delivery fall back to the origin/destination text the customer entered; the contact is the customer for pickup (export) / delivery (import).
   const stops = [
     { type: 'Pickup', name: exp ? cu.name : supplier || cu.name, phone: cu.phone, country: d.origin_country || null, city: b.origin, address: b.pickup_address || (b.mode === 'air' && d.origin_airport ? `${b.origin} (${d.origin_airport} airport)` : b.origin), date: b.pickup_date },
@@ -39,8 +51,11 @@ async function ensureRecords(bookingId, t) {
   ];
   for (const s of stops) {
     if (await one('SELECT id FROM booking_addresses WHERE booking_id=:i AND type=:ty', { i: b.id, ty: s.type }, t)) continue;
-    await run('INSERT INTO booking_addresses (booking_id,type,name,phone,country,city,address,scheduled_date,scheduled_time,created_at,updated_at) VALUES (:i,:ty,:n,:p,:co,:ci,:a,:sd,NULL,:t,:t)',
-      { i: b.id, ty: s.type, n: s.name || 'Customer', p: s.phone || null, co: s.country, ci: str(s.city).slice(0, 80), a: str(s.address).slice(0, 255), sd: s.date || null, t: now }, t);
+    // sea/air: the port or airport gives the point (flagged approximate); otherwise the city-centre estimate
+    const pickupSide = /^(Pickup|Exporter)$/.test(s.type); const portName = b.mode === 'air' ? (pickupSide ? d.origin_airport : d.destination_airport) : (pickupSide ? d.port_of_loading : d.port_of_discharge);
+    const pt = await require('./GeoPoints').geocode({ address: s.address, city: s.city, country: s.country, port: portName }).catch(() => null);
+    await run('INSERT INTO booking_addresses (booking_id,type,name,phone,country,city,address,scheduled_date,scheduled_time,latitude,longitude,geo_source,created_at,updated_at) VALUES (:i,:ty,:n,:p,:co,:ci,:a,:sd,NULL,:la,:lo,:gs,:t,:t)',
+      { i: b.id, ty: s.type, n: s.name || 'Customer', p: s.phone || null, co: s.country, ci: str(s.city).slice(0, 80), a: str(s.address).slice(0, 255), sd: s.date || null, la: pt ? pt.lat : null, lo: pt ? pt.lng : null, gs: pt ? pt.source : null, t: now }, t);
   }
   if (!(await one('SELECT id FROM booking_cargo_details WHERE booking_id=:i', { i: b.id }, t))) {
     await run("INSERT INTO booking_cargo_details (booking_id,description,category,packages,weight,weight_unit,extra,created_at,updated_at) VALUES (:i,:d,:c,:pk,:w,'kg',:x,:t,:t)",
@@ -60,7 +75,7 @@ async function ensureRecords(bookingId, t) {
       { q: q.id, n: `Booking ${b.number}: ${str(b.cargo_description).slice(0, 120)} · ${b.weight_kg} kg`, t: now }, t);
   }
   const lq = await one('SELECT id FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id }, t);
-  if (lq && !b.quotation_id) await run('UPDATE bookings SET quotation_id=:q WHERE id=:i', { q: lq.id, i: b.id }, t);
+  if (lq && !b.quotation_id) await run('UPDATE bookings SET quotation_id=:q WHERE id=:i', { q: lq.id, i: b.id }, t); await syncDetails(b, t);
   return b.id;
 }
 
@@ -96,7 +111,7 @@ async function logEvent(bookingId, action, remarks, actor, t) {
 }
 
 /** VAT pre-filled in Price & send: international air / sea freight is 0% (service catalogue base_tax), everything else 19.25%. */
-const defaultVatRate = (b) => (isFreight(b) || (b && b.scope === 'international') ? 0 : 19.25);
+const defaultVatRate = (b) => (b && b.scope === 'international' ? 0 : 19.25);
 /** One customer-facing text per quote status (the app shows these; admin screens use the same words). */
 const QUOTE_LABEL = { Pending: 'Under review', 'Under Review': 'Under review', Approved: 'Quoted', Accepted: 'Accepted', Declined: 'Declined', Rejected: 'Rejected', Expired: 'Expired' };
 const quoteLabel = (st) => QUOTE_LABEL[st] || st || null;
@@ -111,8 +126,33 @@ async function raiseInvoiceIfReady(bookingId, t) {
   const number = code('INV'); const now = new Date();
   await run('INSERT INTO invoices (number, customer_id, booking_id, issued_on, due_on, amount, paid, created_at, updated_at) VALUES (:n,:c,:b,:d,:due,:a,0,:t,:t)',
     { n: number, c: b.customer_id, b: b.id, d: new Date().toISOString().slice(0, 10), due: plusDays(7), a: q.amount, t: now }, t);
+  try { const ni = await one('SELECT id FROM invoices WHERE number=:n', { n: number }, t); if (ni) await fillInvoice(ni.id, t); } catch (e) { /* best effort */ }
   try { await require('./Notifier').notify(b.customer_id, 'booking', 'Invoice ready', `Booking ${b.number} is approved. Pay invoice ${number} to confirm it.`, { booking_id: b.id }); } catch (e) { /* best effort */ }
   return { number };
+}
+
+/** A fixed-price domestic, parcel or warehousing booking is payable as soon as it is submitted. */
+async function raiseInvoiceForPriced(bookingId, t) {
+  const b = await one('SELECT * FROM bookings WHERE id=:i AND deleted_at IS NULL', { i: bookingId }, t);
+  const eligible = b && ['Road Freight FTL', 'Road Freight LTL', 'Parcel Express', 'Express Courier', 'Cold Chain', 'Warehousing'].includes(b.service);
+  if (!eligible || isFreight(b) || b.source === 'marketplace' || ['Rejected', 'Cancelled', 'Draft'].includes(b.status) || !(Number(b.amount) > 0)) return null;
+  const invoiceView = (inv, created) => ({
+    id: inv.id, number: inv.number, booking_id: b.id, booking_number: b.number,
+    amount: Number(inv.amount), currency: inv.currency || b.currency || 'XAF',
+    balance: Math.max(0, Number(inv.amount) - Number(inv.paid || 0)),
+    due_on: inv.due_on, issued_on: inv.issued_on,
+    status: Number(inv.paid || 0) >= Number(inv.amount) ? 'Paid' : Number(inv.paid || 0) > 0 ? 'Partially Paid' : 'Unpaid',
+    created,
+  });
+  const ex = await one('SELECT id, number, amount, paid, currency, due_on, issued_on FROM invoices WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id LIMIT 1', { i: b.id }, t);
+  if (ex) return invoiceView(ex, false);
+  const number = code('INV'); const now = new Date();
+  await run('INSERT INTO invoices (number, customer_id, booking_id, issued_on, due_on, amount, paid, currency, subtotal, tax_total, created_at, updated_at) VALUES (:n,:c,:b,:d,:due,:a,0,:cur,:a,0,:t,:t)',
+    { n: number, c: b.customer_id, b: b.id, d: now.toISOString().slice(0, 10), due: plusDays(7), a: b.amount, cur: b.currency || 'XAF', t: now }, t);
+  const inv = await one('SELECT id, number, amount, paid, currency, due_on, issued_on FROM invoices WHERE number=:n AND booking_id=:b', { n: number, b: b.id }, t);
+  await run("INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, tax_rate, discount, line_total, created_at, updated_at) VALUES (:i,:d,1,:a,0,0,:a,:t,:t)",
+    { i: inv.id, d: `Booking ${b.number} charges`, a: b.amount, t: now }, t);
+  return invoiceView(inv, true);
 }
 
 /** Customer-facing stage of ANY booking (one function for the customer API and the admin panel): Submitted > Under Review > Quoted > Awaiting payment > Paid > Confirmed. */
@@ -122,7 +162,7 @@ const STEPS = {
   quoted: ['Quoted', 'Your quote is ready. Review and accept it to continue.'],
   awaiting_payment: ['Awaiting payment', 'Quote accepted. Pay now to move your booking forward.'],
   approved: ['Approved', 'Booking approved. Pay the invoice to confirm it.'],
-  paid: ['Paid', 'Payment received. Your booking is being confirmed.'],
+  paid: ['Paid — awaiting approval', 'Payment received. Your booking is waiting for the required approval.'],
   confirmed: ['Confirmed', 'Booking confirmed.'],
   info_requested: ['Information needed', 'We need more information to continue. Please check the request.'],
   rejected: ['Rejected', 'Booking rejected.'],
@@ -133,7 +173,7 @@ function customerStatus(b, quote) {
   const unpaid = b.payment_status !== 'Paid' && b.payment_status !== 'Refunded';
   const key = (() => {
     if (st === 'Rejected') return 'rejected'; if (st === 'Cancelled') return 'cancelled'; if (st === 'Additional Information Required' || st === 'Info Requested') return 'info_requested';
-    if (st === 'Confirmed' || st === 'Shipment Created') return 'confirmed'; if (b.payment_status === 'Paid') return 'paid';
+    if (st === 'Confirmed' || st === 'Shipment Created') return 'confirmed'; if (b.payment_status === 'Paid') return st === 'Approved' || b.approval_status === 'Approved' ? 'confirmed' : 'paid';   // paid AND approved = nothing left to wait for
     if (quote && quote.status === 'Accepted') return unpaid && st === 'Approved' ? 'approved' : 'awaiting_payment';
     if (st === 'Approved') return quote && quote.status === 'Approved' ? 'quoted' : (Number(b.amount) > 0 ? 'awaiting_payment' : 'approved');
     if (quote && quote.status === 'Approved') return 'quoted';
@@ -162,4 +202,45 @@ async function customerTimeline(b, t) {
   return out.filter((x) => x.at).sort(byTime('at'));
 }
 
-module.exports = { ensureRecords, applyQuotePrice, raiseInvoiceIfReady, customerStatus, stageFields, customerTimeline, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };
+/** The admin's information requests for a booking. `info_request` = latest question while the booking waits for an answer (null otherwise); `info_requests` = full history, kept after the customer responds. */
+async function infoRequestFields(b) {
+  const rows = await require('../models').sequelize.query("SELECT id, message, missing_fields, status, created_at, resolved_at FROM booking_reviews WHERE booking_id=:b AND kind='info_request' ORDER BY id DESC", { replacements: { b: b.id }, type: 'SELECT' }).catch(() => []);
+  const iso = (v) => (v ? new Date(v).toISOString() : null); const mf = (v) => { try { const x = typeof v === 'string' ? JSON.parse(v) : v; return Array.isArray(x) ? x : []; } catch (e) { return []; } };
+  const list = rows.map((r) => ({ id: r.id, message: r.message, missing_fields: mf(r.missing_fields), asked_at: iso(r.created_at), answered_at: iso(r.resolved_at), status: r.status === 'Open' ? 'open' : 'answered' }));
+  const waiting = b.status === 'Additional Information Required' || b.status === 'Info Requested'; const open = list.find((x) => x.status === 'open') || list[0];
+  return { info_request: waiting ? ((open && open.message) || b.info_request || null) : null, info_request_at: waiting && open ? open.asked_at : null, info_request_fields: waiting && open ? open.missing_fields : [], info_requests: list };
+}
+/** Gives a booking's invoice its currency (accepted/priced quote, else booking) and line items (the quote's charge lines, else one freight line), subtotal and tax. Idempotent; never overwrites existing items. */
+/** Invoice lines for a booking without quote lines (domestic / parcel / storage priced from a tariff): the freight line named after the route, the add-ons, and an adjustment so the lines always add up to the invoice amount. */
+async function bookingLines(inv, t) {
+  const total = Number(inv.amount) || 0; const b = await one('SELECT origin, destination, service, transport_mode, booking_type FROM bookings WHERE id=:b', { b: inv.booking_id }, t);
+  const p = await one('SELECT freight, additional FROM booking_pricing WHERE booking_id=:b AND is_current=:c', { b: inv.booking_id, c: true }, t).catch(() => null);
+  const svc = str(b && b.service); const mode = str(b && b.transport_mode) || 'Road';
+  const kind = /warehous|storage/i.test(svc) ? 'Warehousing' : /parcel|express|courier/i.test(svc) ? 'Parcel delivery' : `${mode} freight`;
+  const route = b && b.origin && b.destination && !/warehous|storage/i.test(svc) ? ` ${b.origin} → ${b.destination}` : (/warehous|storage/i.test(svc) && b && b.destination ? ` ${b.destination}` : '');
+  const freight = Number(p && p.freight) || 0; const extra = Number(p && p.additional) || 0; const lines = [];
+  if (freight > 0) { lines.push({ label: `${kind}${route}`, amount: freight }); if (extra > 0) lines.push({ label: 'Additional services', amount: extra }); } else lines.push({ label: `${kind}${route}`, amount: total });
+  const sum = lines.reduce((s, x) => s + x.amount, 0); if (Math.round(sum * 100) !== Math.round(total * 100) && total > 0) lines.push({ label: 'Adjustment', amount: Math.round((total - sum) * 100) / 100 });
+  return lines.filter((x) => Number(x.amount) !== 0);
+}
+async function fillInvoice(invoiceId, t) {
+  const inv = await one('SELECT id, booking_id, shipment_id, amount, currency FROM invoices WHERE id=:i', { i: invoiceId }, t); if (!inv) return null;
+  if (!inv.booking_id && inv.shipment_id) { const sh = await one('SELECT booking_id FROM shipments WHERE id=:s', { s: inv.shipment_id }, t); if (sh && sh.booking_id) inv.booking_id = sh.booking_id; }   // a delivery invoice only knows its shipment
+  if (!inv.booking_id) return null;
+  const q = await one('SELECT currency, amount, lines FROM quotations WHERE booking_id=:b AND amount > 0 ORDER BY (status=\'Accepted\') DESC, id DESC', { b: inv.booking_id }, t);
+  const b = await one('SELECT currency FROM bookings WHERE id=:b', { b: inv.booking_id }, t);
+  const cur = String((q && q.currency) || (b && b.currency) || inv.currency || 'XAF').toUpperCase();
+  let items = await one('SELECT COUNT(*) n FROM invoice_items WHERE invoice_id=:i', { i: inv.id }, t);
+  if (!Number(items.n)) {
+    let l = q && q.lines; if (typeof l === 'string') { try { l = JSON.parse(l); } catch (_) { l = null; } }
+    let li = l && Array.isArray(l.line_items) ? l.line_items.filter((x) => x && x.code !== 'tax' && Number(x.amount) > 0) : [];
+    if (!li.length) li = await bookingLines(inv, t);
+    const rate = l && Number(l.vat_rate) > 0 ? Number(l.vat_rate) : 0; const now = new Date();
+    for (const x of li) await run('INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, tax_rate, discount, line_total, created_at, updated_at) VALUES (:i,:d,1,:a,:r,0,:a,:t,:t)', { i: inv.id, d: String(x.label || x.description || 'Charge').slice(0, 255), a: Number(x.amount), r: rate, t: now }, t);
+  }
+  const [sum] = await sequelize.query('SELECT COALESCE(SUM(line_total),0) sub, COALESCE(SUM(line_total*tax_rate/100),0) tax FROM invoice_items WHERE invoice_id=:i', { replacements: { i: inv.id }, type: 'SELECT', transaction: t });
+  await run('UPDATE invoices SET currency=:c, subtotal=:s, tax_total=:x WHERE id=:i', { c: cur, s: Number(sum.sub), x: Number(sum.tax), i: inv.id }, t);
+  return { currency: cur };
+}
+
+module.exports = { fillInvoice, infoRequestFields, syncDetails, ensureRecords, applyQuotePrice, raiseInvoiceIfReady, raiseInvoiceForPriced, customerStatus, stageFields, customerTimeline, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };

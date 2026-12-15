@@ -17,10 +17,13 @@ const run = (sql, r, t) => sq.query(sql, { replacements: r || {}, transaction: t
 const err = (status, message, errors) => Object.assign(new Error(message), { status, errors });
 const now = () => new Date();
 const ymd = (v) => (v ? String(v).slice(0, 10) : null);
+let FAIL_INV = null;   // true once migration 000092 (investigator columns) has run; checked lazily so the app keeps working before `npm run migrate`
+const hasInvestigation = async () => { if (FAIL_INV === true) return true; try { const d = await sq.getQueryInterface().describeTable('shipment_failures'); FAIL_INV = !!d.investigator_id || null; } catch (_) { FAIL_INV = null; } return FAIL_INV === true; };
+const todayYmd = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };   // server-local calendar day
 const UPLOAD_ROOT = path.resolve(__dirname, '..', '..', 'storage', 'app', 'private', 'shipments');
 
 const S = {};
-S.STATUSES = ['Draft', 'Created', 'Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'Delivered', 'On Hold', 'Delivery Attempted', 'Failed', 'Cancelled', 'Return Initiated', 'Returned'];
+S.STATUSES = ['Draft', 'Created', 'Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'Delivered', 'On Hold', 'Delivery Attempted', 'Failed', 'Cancelled', 'Return Initiated', 'Returned', 'Delayed'];
 S.TYPES = ['Domestic', 'International', 'Express', 'Freight', 'Container', 'Parcel'];
 S.CATEGORIES = ['General Cargo', 'Perishable', 'Fragile', 'Hazardous', 'Heavy / Oversized', 'Electronics', 'Documents', 'Fuel / Liquid'];
 S.PRIORITIES = ['Low', 'Normal', 'High', 'Urgent'];
@@ -30,6 +33,7 @@ S.DOC_TYPES = ['Commercial Invoice', 'Packing List', 'Consignment Note', 'E-way 
 S.CANCEL_REASONS = ['Customer Requested Cancellation', 'Duplicate Shipment', 'Incorrect Shipment Information', 'Transporter Unavailable', 'Payment Issue', 'Booking Cancelled', 'Other'];
 S.FAIL_REASONS = ['Recipient Unavailable', 'Incorrect Delivery Address', 'Vehicle Breakdown', 'Accident', 'Cargo Damaged', 'Shipment Lost', 'Delivery Refused', 'Customs Issue', 'Documentation Issue', 'Other'];
 S.RESOLUTIONS = ['Open', 'Rescheduled', 'Reassigned', 'Return Initiated', 'Resolved', 'Closed'];
+S.NEXT_ACTIONS = ['Investigate', 'Reschedule Delivery', 'Reassign Driver', 'Reassign Transporter', 'Correct Delivery Address', 'Return to Warehouse', 'Return to Sender', 'Escalate', 'Cancel Shipment', 'No Further Action'];
 S.APPROVERS = ['super_admin', 'operations_manager'];
 const TERMINAL = ['Delivered', 'Cancelled', 'Returned'];
 const POST_PICKUP = ['Picked Up', 'Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'Delivery Attempted'];
@@ -54,11 +58,15 @@ const NEXT = {
   'Return Initiated': ['Returned'],
   Delivered: [], Returned: [], Cancelled: [],
 };
-S.allowedNext = (from) => NEXT[norm(from)] || [];
+// "Delayed" is a flag-like status staff can set on a shipment that is on the road (the customer app shows it red) and resume from by setting In Transit again.
+const ON_ROAD = ['Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery'];
+S.allowedNext = (from, holdFrom) => { if (from === 'On Hold' && holdFrom) return [norm(holdFrom), 'Cancelled'];   // a held shipment resumes only at the stage it was held from
+  const n = NEXT[norm(from)] || []; if (from === 'Delayed') return ['In Transit', ...n]; return ON_ROAD.includes(from) ? [...n, 'Delayed'] : n; };
 /** Statuses an operator may set through the plain status form (the rest have dedicated, data-collecting actions). */
-const PLAIN = ['Created', 'Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'On Hold'];
-const ACTIVITY = { Created: 'Shipment Updated', Confirmed: 'Shipment Updated', 'Pending Pickup': 'Shipment Updated', 'Picked Up': 'Pickup Confirmed', Dispatched: 'Shipment Dispatched', 'In Transit': 'Shipment Updated', 'Arrived at Hub': 'Shipment Arrived at Hub', 'Out for Delivery': 'Shipment Updated', 'On Hold': 'Shipment Updated' };
-S.ACTIVITY_TYPES = ['Shipment Created', 'Shipment Updated', 'Booking Linked', 'Transporter Assigned', 'Vehicle Assigned', 'Driver Assigned', 'Pickup Confirmed', 'Shipment Dispatched', 'Location Updated', 'Shipment Arrived at Hub', 'Delivery Attempted', 'Shipment Delivered', 'Shipment Cancelled', 'Cancellation Requested', 'Cancellation Rejected', 'Shipment Failed', 'Return Initiated', 'Shipment Returned', 'Shipment Reopened', 'Delivery Rescheduled', 'Document Uploaded', 'Shipment Deleted'];
+const PLAIN = ['Created', 'Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'On Hold', 'Delayed'];
+const ACTIVITY = { Created: 'Shipment Updated', Confirmed: 'Shipment Confirmed', 'Pending Pickup': 'Pickup Scheduled', 'Picked Up': 'Pickup Confirmed', Dispatched: 'Shipment Dispatched', 'In Transit': 'Transit Update', 'Arrived at Hub': 'Shipment Arrived at Hub', 'Out for Delivery': 'Out for Delivery', 'On Hold': 'Shipment On Hold', Delayed: 'Transit Delay' };
+const TRACK_ACTIVITY = { Delay: 'Transit Delay', 'Customs Hold': 'Customs Update', 'Border Crossing': 'Transit Update', Checkpoint: 'Transit Update' };
+S.ACTIVITY_TYPES = ['Shipment Created', 'Shipment Updated', 'Shipment Confirmed', 'Pickup Scheduled', 'Transit Update', 'Transit Delay', 'Customs Update', 'Out for Delivery', 'Shipment On Hold', 'Resolution Recorded', 'Booking Linked', 'Transporter Assigned', 'Vehicle Assigned', 'Driver Assigned', 'Pickup Confirmed', 'Shipment Dispatched', 'Location Updated', 'Shipment Arrived at Hub', 'Delivery Attempted', 'Shipment Delivered', 'Shipment Cancelled', 'Cancellation Requested', 'Cancellation Rejected', 'Shipment Failed', 'Return Initiated', 'Shipment Returned', 'Shipment Reopened', 'Delivery Rescheduled', 'Document Uploaded', 'Shipment Deleted'];
 
 const ctxOf = (c) => ({ user: c && c.user ? c.user : null, ip: c && c.ip ? c.ip : null });
 
@@ -76,16 +84,44 @@ const track = (t, sid, type, c, o) => run('INSERT INTO shipment_tracking_events 
 
 // ───────────── reference data (everything the forms need, from real records)
 S.reference = async () => ({
-  statuses: S.STATUSES, types: S.TYPES, categories: S.CATEGORIES, priorities: S.PRIORITIES, modes: S.MODES, shipperTypes: S.SHIPPER_TYPES, docTypes: S.DOC_TYPES, cancelReasons: S.CANCEL_REASONS, failReasons: S.FAIL_REASONS, resolutions: S.RESOLUTIONS, activityTypes: S.ACTIVITY_TYPES,
+  statuses: S.STATUSES, nextActions: S.NEXT_ACTIONS, types: S.TYPES, categories: S.CATEGORIES, priorities: S.PRIORITIES, modes: S.MODES, shipperTypes: S.SHIPPER_TYPES, docTypes: S.DOC_TYPES, cancelReasons: S.CANCEL_REASONS, failReasons: S.FAIL_REASONS, resolutions: S.RESOLUTIONS, activityTypes: S.ACTIVITY_TYPES,
   customers: await rows("SELECT id, code, name FROM customers WHERE deleted_at IS NULL AND status = 'Active' ORDER BY name"),
   bookings: await rows(`SELECT b.id, b.number, b.customer_id, b.service, b.origin, b.destination, b.pickup_date, b.cargo_description, b.weight_kg, b.pickup_address, b.delivery_address FROM bookings b
     WHERE b.deleted_at IS NULL AND b.status IN ('Approved','Confirmed') AND NOT EXISTS (SELECT 1 FROM shipments s WHERE s.booking_id = b.id AND s.deleted_at IS NULL) ORDER BY b.id DESC LIMIT 200`),
   transporters: await rows("SELECT id, code, name FROM transporters WHERE deleted_at IS NULL AND status = 'Active' AND kyc_status = 'Approved' AND onboarding_status = 'Approved' ORDER BY name"),
-  vehicles: await rows("SELECT id, plate, type, transporter_id FROM vehicles WHERE deleted_at IS NULL AND status = 'Available' AND verification_status = 'Verified' ORDER BY plate"),
-  drivers: await rows("SELECT id, code, name, transporter_id FROM drivers WHERE deleted_at IS NULL AND status = 'Available' AND verification_status = 'Verified' ORDER BY name"),
+  vehicles: await rows(`SELECT id, plate, type, transporter_id FROM vehicles v WHERE deleted_at IS NULL AND status = 'Available' AND verification_status = 'Verified' AND (v.transporter_id IS NULL OR EXISTS (SELECT 1 FROM transporters tt WHERE tt.id = v.transporter_id AND tt.deleted_at IS NULL AND tt.status = 'Active' AND tt.kyc_status = 'Approved' AND tt.onboarding_status = 'Approved')) AND NOT EXISTS (SELECT 1 FROM shipments x WHERE x.vehicle_id = v.id AND x.deleted_at IS NULL AND x.status NOT IN ${ACTIVE_SQL}) ORDER BY plate`),
+  drivers: await rows(`SELECT id, code, name, transporter_id FROM drivers d WHERE deleted_at IS NULL AND status = 'Available' AND verification_status = 'Verified' AND (d.transporter_id IS NULL OR EXISTS (SELECT 1 FROM transporters tt WHERE tt.id = d.transporter_id AND tt.deleted_at IS NULL AND tt.status = 'Active' AND tt.kyc_status = 'Approved' AND tt.onboarding_status = 'Approved')) AND NOT EXISTS (SELECT 1 FROM shipments x WHERE x.driver_id = d.id AND x.deleted_at IS NULL AND x.status NOT IN ${ACTIVE_SQL}) ORDER BY name`),
   warehouses: await rows('SELECT id, name FROM warehouses WHERE deleted_at IS NULL ORDER BY name').catch(() => []),
   users: await rows("SELECT id, name FROM users WHERE is_active ORDER BY name").catch(() => []),
 });
+
+// ───────────── booking prefill (full booking → shipment form values; read-only)
+const BOOKING_TYPE_MAP = { 'Domestic Freight': 'Domestic', 'International Freight': 'International', 'Special Cargo': 'Freight', 'Heavy Transport': 'Freight' };
+const CARGO_CAT_MAP = { 'General Cargo': 'General Cargo', Electronics: 'Electronics', 'Food & Beverages': 'Perishable', 'Agricultural Produce': 'Perishable', 'Fuel & Chemicals': 'Fuel / Liquid', Machinery: 'Heavy / Oversized', 'Construction Materials': 'Heavy / Oversized' };
+S.bookingPrefill = async (bid) => {
+  if (!/^\d+$/.test(String(bid || ''))) throw err(404, 'Booking not found.');
+  const b = await one('SELECT * FROM bookings WHERE id = :id AND deleted_at IS NULL', { id: bid });
+  if (!b) throw err(404, 'Booking not found.');
+  const addr = {}; for (const a of await rows('SELECT * FROM booking_addresses WHERE booking_id = :id ORDER BY id', { id: bid })) addr[a.type] = a;
+  const cg = (await one('SELECT * FROM booking_cargo_details WHERE booking_id = :id ORDER BY id DESC LIMIT 1', { id: bid }).catch(() => null)) || {};
+  const tr = (await one('SELECT * FROM booking_transport_requirements WHERE booking_id = :id ORDER BY id DESC LIMIT 1', { id: bid }).catch(() => null)) || {};
+  const party = (a) => (a ? { name: a.name, company: a.company, phone: a.phone, email: a.email, country: a.country, state: a.state, city: a.city, address: a.address, postal_code: a.postal_code } : {});
+  const type = BOOKING_TYPE_MAP[b.booking_type] || (S.TYPES.includes(b.service) ? b.service : null);
+  const cat = CARGO_CAT_MAP[cg.category || b.cargo_category] || (cg.fragile ? 'Fragile' : null);
+  return {
+    id: b.id, number: b.number, customer_id: b.customer_id, status: b.status,
+    shipment_type: type, category: cat, priority: S.PRIORITIES.includes(b.priority) ? b.priority : 'Normal',
+    expected_pickup_date: ymd(b.pickup_date), expected_delivery_date: ymd(b.expected_delivery_date),
+    transport_mode: S.MODES.includes(b.transport_mode || tr.transport_mode) ? (b.transport_mode || tr.transport_mode) : null,
+    route: tr.preferred_route || null, pickup_location: b.origin || null, destination: b.destination || null,
+    shipper: party(addr.Pickup), consignee: party(addr.Delivery),
+    cargo: {
+      description: cg.description || b.cargo_description || null, category: cat, packages: cg.packages || b.total_packages || null, weight: cg.weight || b.weight_kg || null, weight_unit: cg.weight_unit || 'kg',
+      length: cg.length, width: cg.width, height: cg.height, dim_unit: cg.dim_unit, volume: cg.volume, packaging: cg.packaging, declared_value: cg.declared_value,
+      handling: [tr.handling, cg.loading_requirements].filter(Boolean).join('; ') || null, fragile: !!cg.fragile, hazardous: !!cg.hazardous, temperature: cg.temperature || null,
+    },
+  };
+};
 
 // ───────────── dashboard
 S.stats = async () => {
@@ -103,9 +139,10 @@ const BASE = `FROM shipments s LEFT JOIN customers c ON c.id = s.customer_id LEF
 const COLS = `s.id, s.number, s.booking_id, b.number booking_number, s.customer_id, c.name customer_name, COALESCE(s.shipper_name, c.name) shipper_name, COALESCE(s.consignee_name, s.receiver_name) consignee_name,
   s.origin, s.destination, COALESCE(s.shipment_type, s.service) shipment_type, s.service, COALESCE(s.cargo_description, b.cargo_description) cargo_description, s.transporter_id, t.name transporter_name, s.vehicle_id, v.plate vehicle_number,
   s.driver_id, d.name driver_name, s.shipment_date, s.expected_delivery_date, s.eta, s.status, s.priority, s.current_location, s.created_at`;
-const like = (v) => `%${String(v).toLowerCase().replace(/[%_\\]/g, '')}%`;
+// escape LIKE wildcards (not strip them) so names such as QA_SHIPMENTS_… are searchable (backslash is the default LIKE escape in PostgreSQL)
+const like = (v) => `%${String(v).toLowerCase().replace(/[\\%_]/g, (m) => '\\' + m)}%`;
 
-S.list = async (qs = {}) => {
+function listWhere(qs = {}) {
   const w = ['s.deleted_at IS NULL']; const r = {};
   if (qs.q) { r.q = like(qs.q); w.push('(LOWER(s.number) LIKE :q OR LOWER(b.number) LIKE :q OR LOWER(c.name) LIKE :q OR LOWER(t.name) LIKE :q OR LOWER(v.plate) LIKE :q OR LOWER(s.shipper_name) LIKE :q OR LOWER(s.consignee_name) LIKE :q)'); }
   for (const [k, col] of [['number', 's.number'], ['booking', 'b.number'], ['customer', 'c.name'], ['transporter', 't.name'], ['vehicle', 'v.plate']]) if (qs[k]) { r[k] = like(qs[k]); w.push(`LOWER(${col}) LIKE :${k}`); }
@@ -115,12 +152,23 @@ S.list = async (qs = {}) => {
   if (qs.destination) { r.destination = like(qs.destination); w.push('LOWER(s.destination) LIKE :destination'); }
   if (qs.from) { r.from = qs.from; w.push('s.shipment_date >= :from'); } if (qs.to) { r.to = qs.to; w.push('s.shipment_date <= :to'); }
   if (qs.eta_from) { r.ef = qs.eta_from; w.push('COALESCE(s.expected_delivery_date, s.eta) >= :ef'); } if (qs.eta_to) { r.et = qs.eta_to; w.push('COALESCE(s.expected_delivery_date, s.eta) <= :et'); }
-  const size = Math.min(100, Math.max(1, Number(qs.size) || 15)); const page = Math.max(1, Number(qs.page) || 1);
   const order = `${SORT[qs.sort] || 's.id'} ${String(qs.dir).toLowerCase() === 'asc' ? 'ASC' : 'DESC'}, s.id DESC`;
-  const where = w.join(' AND ');
+  return { where: w.join(' AND '), r, order };
+}
+S.list = async (qs = {}) => {
+  const { where, r, order } = listWhere(qs);
+  const size = Math.min(100, Math.max(1, Number(qs.size) || 15)); const page = Math.max(1, Number(qs.page) || 1);
   const total = Number((await one(`SELECT COUNT(*) n ${BASE} WHERE ${where}`, r)).n);
   const data = await rows(`SELECT ${COLS} ${BASE} WHERE ${where} ORDER BY ${order} LIMIT ${size} OFFSET ${(page - 1) * size}`, r);
   return { rows: data, total, page, size, pages: Math.max(1, Math.ceil(total / size)) };
+};
+/** CSV of the shipment list with the same filters/sort as the grid (read-only, capped at 20 000 rows). */
+S.listCsv = async (qs = {}) => {
+  const { where, r, order } = listWhere(qs);
+  const data = await rows(`SELECT ${COLS} ${BASE} WHERE ${where} ORDER BY ${order} LIMIT 20000`, r);
+  const q = (v) => '"' + String(v == null ? '' : (v instanceof Date ? v.toISOString().slice(0, 10) : v)).replace(/"/g, '""').replace(/^([=+\-@])/, "'$1") + '"';
+  const cols = [['Shipment ID', 'number'], ['Booking ID', 'booking_number'], ['Customer', 'customer_name'], ['Shipper', 'shipper_name'], ['Consignee', 'consignee_name'], ['Origin', 'origin'], ['Destination', 'destination'], ['Type', 'shipment_type'], ['Priority', 'priority'], ['Cargo', 'cargo_description'], ['Transporter', 'transporter_name'], ['Vehicle', 'vehicle_number'], ['Driver', 'driver_name'], ['Ship date', 'shipment_date'], ['Expected pickup', 'expected_pickup_date'], ['Expected delivery', 'expected_delivery_date'], ['Status', 'status'], ['Created', 'created_at']];
+  return '\ufeff' + [cols.map((c) => c[0]), ...data.map((d) => cols.map((c) => d[c[1]]))].map((x) => x.map(q).join(',')).join('\r\n');
 };
 
 // ───────────── single shipment
@@ -136,13 +184,13 @@ S.get = async (id, c) => {
     rows('SELECT d.id, d.doc_type, d.original_name, d.mime, d.size, d.context, d.created_at, u.name uploaded_by FROM shipment_documents d LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.shipment_id = :id ORDER BY d.id DESC', { id }),
     rows('SELECT a.*, u.name assigned_by_name FROM shipment_assignments a LEFT JOIN users u ON u.id = a.assigned_by WHERE a.shipment_id = :id ORDER BY a.id DESC', { id }),
     rows('SELECT * FROM shipment_delivery_attempts WHERE shipment_id = :id ORDER BY attempt_no', { id }), one('SELECT * FROM shipment_proof_of_deliveries WHERE shipment_id = :id', { id }),
-    rows('SELECT * FROM shipment_cancellations WHERE shipment_id = :id ORDER BY id DESC', { id }), rows('SELECT * FROM shipment_failures WHERE shipment_id = :id ORDER BY id DESC', { id }),
+    rows('SELECT * FROM shipment_cancellations WHERE shipment_id = :id ORDER BY id DESC', { id }), (async () => rows((await hasInvestigation()) ? 'SELECT f.*, u.name investigator_name FROM shipment_failures f LEFT JOIN users u ON u.id = f.investigator_id WHERE f.shipment_id = :id ORDER BY f.id DESC' : 'SELECT * FROM shipment_failures WHERE shipment_id = :id ORDER BY id DESC', { id }))(),
     rows('SELECT * FROM shipment_returns WHERE shipment_id = :id ORDER BY id DESC', { id }), one('SELECT id, number, amount, paid FROM invoices WHERE shipment_id = :id AND deleted_at IS NULL', { id }),
   ]);
   const masked = !c || !c.user || !Access.canWrite(c.user);   // read-only roles do not see personal contact details
   const mask = (a) => (masked ? { ...a, phone: a.phone ? a.phone.slice(0, 4) + '•••••' : null, email: a.email ? a.email.replace(/^(.).*(@.*)$/, '$1•••$2') : null } : a);
   const status = norm(s.status);
-  return { ...s, lifecycle_status: status, addresses: Object.fromEntries(addr.map((a) => [a.type.toLowerCase(), mask(a)])), items, documents: docs, assignments, attempts, pod, cancellations: cancels, failures: fails, returns, invoice, next_statuses: S.allowedNext(s.status), masked };
+  return { ...s, lifecycle_status: status, addresses: Object.fromEntries(addr.map((a) => [a.type.toLowerCase(), mask(a)])), items, documents: docs, assignments, attempts, pod, cancellations: cancels, failures: fails, returns, invoice, next_statuses: S.allowedNext(s.status, s.hold_from_status), masked };
 };
 
 // ───────────── create / update
@@ -222,7 +270,7 @@ S.create = async (b, c) => {
     await writeParties(t, id, b); await writeItems(t, id, b);
     await run('INSERT INTO shipment_status_history (shipment_id, from_status, to_status, status_at, remarks, updated_by, created_at) VALUES (:id,NULL,:st,:at,:r,:u,:at)', { id, st: status, at: now(), r: draft ? 'Saved as draft' : 'Shipment created', u: user ? user.id : null }, t);
     await audit(t, id, 'Shipment Created', c, { next: status, desc: `Shipment ${number} ${draft ? 'saved as draft' : 'created'} for ${cust.name}` });
-    if (booking) await audit(t, id, 'Booking Linked', c, { desc: `Linked to booking ${booking.number}` });
+    if (booking) { await audit(t, id, 'Booking Linked', c, { desc: `Linked to booking ${booking.number}` }); await require('./BookingOps').linkShipment(t, booking.id, number, c); }   // booking lifecycle follows (Approved → Confirmed → Shipment Created)
     if (!draft) await track(t, id, 'Created', c, { location: origin, description: 'Shipment created' });
     for (const [kind, key] of [['Transporter', 'transporter_id'], ['Vehicle', 'vehicle_id'], ['Driver', 'driver_id']]) if (b[key]) await assignTx(t, id, kind, b[key], c, true);
     return { id, number, status };
@@ -247,6 +295,12 @@ S.update = async (id, b, c) => {
     if (b.expected_delivery_date) set.eta = ymd(b.expected_delivery_date);
     const it = (b.items && b.items[0]) || b.cargo; if (it && it.description) { set.cargo_description = String(it.description).slice(0, 255); set.value = Number(it.declared_value) || 0; }
     if (b.customer_id && String(b.customer_id) !== String(s.customer_id)) { if (!(await one('SELECT id FROM customers WHERE id = :id AND deleted_at IS NULL', { id: b.customer_id }, t))) throw err(422, 'Customer not found.', { customer_id: 'Select an existing customer.' }); set.customer_id = b.customer_id; }
+    for (const k of Object.keys(set)) {   // keep only real changes so the audit diff shows what actually changed
+      if (EDITABLE.includes(k)) continue;
+      const cur = s[k], nv = set[k];
+      const same = k === 'eta' ? ymd(cur) === ymd(nv) : k === 'value' ? Number(cur || 0) === Number(nv || 0) : String(cur ?? '') === String(nv ?? '');
+      if (same) delete set[k]; else if (!(k in old)) old[k] = cur;
+    }
     if (hasParties) { await writeParties(t, id, b); await writeItems(t, id, b); }
     const keys = Object.keys(set);
     if (keys.length) await run(`UPDATE shipments SET ${keys.map((k) => `${k} = :${k}`).join(', ')}, updated_at = :at WHERE id = :id`, { ...set, at: now(), id }, t);
@@ -285,14 +339,15 @@ async function closeDispatch(t, s, status) {
   await run('UPDATE dispatches SET status = :st, completed_at = :at, updated_at = :at WHERE shipment_id = :id AND status = \'Assigned\'', { st: status, at: now(), id: s.id }, t);
 }
 
-const NOTIFY = { 'Picked Up': 'Cargo picked up', 'In Transit': 'Shipment in transit', 'Arrived at Hub': 'Arrived at hub', 'Out for Delivery': 'Out for delivery', 'Delivery Attempted': 'Delivery attempted', Failed: 'Delivery failed', Cancelled: 'Shipment cancelled', 'Return Initiated': 'Return to sender initiated', Returned: 'Shipment returned', 'On Hold': 'Shipment on hold' };
+const NOTIFY = { Confirmed: 'Shipment confirmed', 'Pending Pickup': 'Pickup scheduled', Delayed: 'Shipment delayed', 'Picked Up': 'Cargo picked up', 'In Transit': 'Shipment in transit', 'Arrived at Hub': 'Arrived at hub', 'Out for Delivery': 'Out for delivery', 'Delivery Attempted': 'Delivery attempted', Failed: 'Delivery failed', Cancelled: 'Shipment cancelled', 'Return Initiated': 'Return to sender initiated', Returned: 'Shipment returned', 'On Hold': 'Shipment on hold' };
 /** The single place where a shipment's status changes: validates the transition, stamps history, tracking, legacy history and audit. */
 async function applyStatus(t, id, to, c, o = {}) {
   const s = await mustShip(id, t); const from = s.status; const user = ctxOf(c).user;
-  if (norm(from) === to && !o.force) throw err(409, `Shipment is already ${to}.`);
+  if (norm(from) === to && !o.force && from !== 'Delayed') throw err(409, `Shipment is already ${to}.`);   // a Delayed shipment resumes by being set to In Transit
   if (!o.bypass && !S.allowedNext(from).includes(to)) throw err(422, `Invalid status change: a ${from} shipment cannot be set to ${to}.`, { status: `Allowed next: ${S.allowedNext(from).join(', ') || 'none'}.` });
   if (from === 'On Hold' && to !== 'Cancelled' && s.hold_from_status && norm(s.hold_from_status) !== to) throw err(422, `A held shipment can only resume at its previous stage (${s.hold_from_status}).`, { status: `Resume at ${s.hold_from_status}.` });
   const set = { status: to }; const at = o.at || now();
+  if (!o.location && o.latitude != null && o.longitude != null) o.location = `${Number(o.latitude).toFixed(5)}, ${Number(o.longitude).toFixed(5)}`;   // a bare position still needs a label
   if (to === 'On Hold') set.hold_from_status = from; else if (from === 'On Hold') set.hold_from_status = null;
   if (to === 'Picked Up') {
     if (!String(o.confirmed_by || '').trim()) throw err(422, 'Pickup confirmation is required.', { confirmed_by: 'Enter who confirmed the pickup (shipper contact / driver).' });
@@ -308,24 +363,67 @@ async function applyStatus(t, id, to, c, o = {}) {
   await run(`UPDATE shipments SET ${cols.map((k) => `${k} = :${k}`).join(', ')}, updated_at = :now WHERE id = :id`, { ...set, now: now(), id }, t);
   await run('INSERT INTO shipment_status_history (shipment_id, from_status, to_status, status_at, location, remarks, updated_by, evidence_doc_id, created_at) VALUES (:id,:from,:to,:at,:loc,:rem,:u,:doc,:now)', { id, from, to, at, loc: o.location || null, rem: o.remarks ? String(o.remarks).slice(0, 500) : null, u: user ? user.id : null, doc: o.doc || null, now: now() }, t);
   await run('INSERT INTO status_histories (subject_type, subject_id, from_status, to_status, note, user_id, created_at) VALUES (:ty,:id,:from,:to,:note,:u,:now)', { ty: 'App\\Models\\Shipment', id, from, to, note: o.remarks || null, u: user ? user.id : null, now: now() }, t);   // keeps customer-app tracking in sync
-  await track(t, id, to, c, { location: o.location, description: o.remarks || `Status changed to ${to}`, at });
+  await track(t, id, to, c, { location: o.location, latitude: o.latitude, longitude: o.longitude, description: o.remarks || `Status changed to ${to}`, at });
   await audit(t, id, o.activity || ACTIVITY[to] || 'Shipment Updated', c, { prev: from, next: to, desc: o.description || `Status changed from ${from} to ${to}${o.remarks ? ' — ' + o.remarks : ''}`, location: o.location, doc: o.doc, old: { status: from }, new: { status: to } });
   if (NOTIFY[to] && s.customer_id && t.afterCommit) t.afterCommit(() => Promise.resolve().then(() => require('./Notifier').notify(s.customer_id, 'shipment', NOTIFY[to], `Shipment ${s.number} (${s.origin} → ${s.destination}): ${NOTIFY[to].toLowerCase()}.`, { shipment_id: id, status: to })).catch(() => {}));
   if (to === 'Dispatched') { await syncDispatch(t, { ...s, ...set }); const { dispatchEvent } = require('../utils/serviceKit'); const d = await sq.models.Dispatch.findOne({ where: { shipment_id: id }, transaction: t }); if (d) await dispatchEvent('ShipmentDispatched', d, t); }
   return { ...s, ...set, from };
 }
 
+/** Optional latitude/longitude pair from a request body: both or neither, within range. Returns { latitude, longitude } (null when absent). */
+const coords = (b) => {
+  const has = (v) => v !== undefined && v !== null && String(v).trim() !== ''; const e = {};
+  if (!has(b.latitude) && !has(b.longitude)) return { latitude: null, longitude: null };
+  if (!has(b.latitude)) e.latitude = 'Latitude is required when longitude is given.'; if (!has(b.longitude)) e.longitude = 'Longitude is required when latitude is given.';
+  if (has(b.latitude) && !(Math.abs(Number(b.latitude)) <= 90)) e.latitude = 'Latitude must be between -90 and 90.';
+  if (has(b.longitude) && !(Math.abs(Number(b.longitude)) <= 180)) e.longitude = 'Longitude must be between -180 and 180.';
+  if (Object.keys(e).length) throw err(422, 'Please correct the highlighted fields.', e);
+  return { latitude: Number(b.latitude), longitude: Number(b.longitude) };
+};
+const LIVE_KEY = 'tracking_live_seconds', LIVE_DEFAULT = 120;
+/** Seconds within which a driver position counts as "live" in the customer app (older = stale). Setting kept in push_settings (generic key/text store). */
+S.liveSeconds = async () => { try { const r = await one('SELECT value FROM push_settings WHERE key = :k', { k: LIVE_KEY }); const n = r ? parseInt(r.value, 10) : NaN; return n >= 10 && n <= 3600 ? n : LIVE_DEFAULT; } catch (_) { return LIVE_DEFAULT; } };
+S.setLiveSeconds = async (v) => {
+  const n = Number(v); if (!Number.isInteger(n) || n < 10 || n > 3600) throw err(422, 'The live cutoff must be a whole number of seconds between 10 and 3600.', { live_seconds: 'Enter 10 to 3600.' });
+  const t = now(); if (await one('SELECT key FROM push_settings WHERE key = :k', { k: LIVE_KEY })) await run('UPDATE push_settings SET value = :v, updated_at = :t WHERE key = :k', { v: String(n), t, k: LIVE_KEY });
+  else await run('INSERT INTO push_settings (key, value, created_at, updated_at) VALUES (:k,:v,:t,:t)', { k: LIVE_KEY, v: String(n), t });
+  return { live_seconds: n, default: LIVE_DEFAULT };
+};
+S.trackingSettings = async () => ({ live_seconds: await S.liveSeconds(), default: LIVE_DEFAULT, simulator_enabled: simOn() });
+const simOn = () => process.env.NODE_ENV !== 'production' || process.env.ALLOW_SIMULATED_POSITIONS === '1';
+/** QA: record a driver position for a shipment as if the driver app sent it, so the customer map marker, route line and live/stale states can be tested.
+ *  recorded_at may be in the past (to test "stale"). Flagged simulated:true. Disabled in production unless ALLOW_SIMULATED_POSITIONS=1. */
+S.simulatePosition = async (id, b, c) => {
+  if (!simOn()) throw err(403, 'Position simulation is disabled in production.');
+  b = b || {}; if (b.latitude === undefined && b.lat !== undefined) b = { ...b, latitude: b.lat, longitude: b.lng };
+  const g = coords(b); if (g.latitude == null) throw err(422, 'Latitude and longitude are required.', { latitude: 'Required.', longitude: 'Required.' });
+  const at = b.recorded_at ? new Date(b.recorded_at) : now(); if (isNaN(at) || at.getTime() > Date.now() + 60000) throw err(422, 'recorded_at must be a valid time, not in the future.', { recorded_at: 'Invalid date/time.' });
+  const speed = b.speed == null || b.speed === '' ? null : Number(b.speed); if (speed !== null && !(speed >= 0 && speed <= 300)) throw err(422, 'Speed must be 0 to 300.', { speed: 'Invalid speed.' });
+  return sq.transaction(async (t) => {
+    const s = await mustShip(id, t); if (['Draft', ...TERMINAL].includes(norm(s.status))) throw err(409, `Shipment is ${s.status}.`);
+    const d = await one('SELECT id, driver_id FROM dispatches WHERE shipment_id = :i ORDER BY id DESC', { i: s.id }, t);
+    if (!d) throw err(409, 'This shipment has no dispatch yet, so there is no driver to send a position for.');
+    const data = JSON.stringify({ lat: g.latitude, lng: g.longitude, speed, accuracy: b.accuracy == null || b.accuracy === '' ? 10 : Number(b.accuracy), recorded_at: at.toISOString(), simulated: true });
+    await run("INSERT INTO driver_records (driver_id, dispatch_id, kind, status, data, created_at, updated_at) VALUES (:dr,:d,'location','synced',:data,:n,:n)", { dr: d.driver_id || s.driver_id || null, d: d.id, data, n: now() }, t);
+    await track(t, s.id, 'GPS Position', c, { latitude: g.latitude, longitude: g.longitude, description: 'Simulated position (QA)', source: 'Simulated', at });
+    if (!s.last_tracked_at || new Date(s.last_tracked_at) <= at) await run('UPDATE shipments SET current_location = :l, last_tracked_at = :at WHERE id = :id', { l: `${g.latitude.toFixed(5)}, ${g.longitude.toFixed(5)}`, at, id: s.id }, t);
+    const live = await S.liveSeconds(); const age = Math.max(0, Math.round((Date.now() - at.getTime()) / 1000));
+    return { id: s.id, latitude: g.latitude, longitude: g.longitude, recorded_at: at.toISOString(), age_seconds: age, freshness: age <= live ? 'live' : 'stale', live_seconds: live };
+  });
+};
+
 S.changeStatus = async (id, b, c, file) => {
   b = b || {};
   if (!S.STATUSES.includes(b.status)) throw err(422, 'Select a valid status.', { status: 'Unknown status.' });
   if (!PLAIN.includes(b.status)) throw err(422, `"${b.status}" has its own workflow: use the ${{ Delivered: 'Deliver', 'Delivery Attempted': 'Delivery Attempt', Failed: 'Report Failure', Cancelled: 'Cancel', 'Return Initiated': 'Return', Returned: 'Return', Draft: 'Draft' }[b.status]} action.`, { status: 'Use the dedicated action.' });
   if (!isDate(b.status_at)) throw err(422, 'Invalid update date.', { status_at: 'Invalid date/time.' });
-  if (['On Hold', 'Picked Up'].includes(b.status) && !String(b.remarks || '').trim()) throw err(422, 'Remarks are required for this update.', { remarks: 'Remarks are required.' });
+  const geo = coords(b);
+  if (['On Hold', 'Picked Up', 'Delayed'].includes(b.status) && !String(b.remarks || '').trim()) throw err(422, 'Remarks are required for this update.', { remarks: 'Remarks are required.' });
   return sq.transaction(async (t) => {
     const doc = file ? await saveDoc(t, id, file, file.doc_type || 'Evidence', c, 'Status Update') : null;
     let location = b.location;
     if (b.warehouse_id) { const w = await one('SELECT name FROM warehouses WHERE id = :id AND deleted_at IS NULL', { id: b.warehouse_id }, t); if (!w) throw err(422, 'Warehouse not found.', { warehouse_id: 'Select an existing warehouse.' }); location = w.name; }
-    const r = await applyStatus(t, id, b.status, c, { at: b.status_at ? new Date(b.status_at) : now(), location, remarks: b.remarks, confirmed_by: b.confirmed_by, doc });
+    const r = await applyStatus(t, id, b.status, c, { at: b.status_at ? new Date(b.status_at) : now(), location, latitude: geo.latitude, longitude: geo.longitude, remarks: b.remarks, confirmed_by: b.confirmed_by, doc });
     return { id, status: b.status, previous: r.from };
   });
 };
@@ -349,7 +447,7 @@ S.recordInternationalProgress = async (id, { status, location, remarks, descript
 S.lifecycle = async (id) => {
   const s = await mustShip(id); const history = await rows('SELECT h.*, u.name updated_by_name FROM shipment_status_history h LEFT JOIN users u ON u.id = h.updated_by WHERE h.shipment_id = :id ORDER BY h.id', { id });
   const flow = ['Draft', 'Created', 'Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'Delivered'];
-  return { status: s.status, lifecycle_status: norm(s.status), flow, reached: flow.filter((f) => history.some((h) => h.to_status === f)), next_statuses: S.allowedNext(s.status), alternatives: ['On Hold', 'Delivery Attempted', 'Failed', 'Cancelled', 'Return Initiated', 'Returned'], history };
+  return { status: s.status, lifecycle_status: norm(s.status), flow, reached: flow.filter((f) => history.some((h) => h.to_status === f)), next_statuses: S.allowedNext(s.status, s.hold_from_status), alternatives: ['On Hold', 'Delivery Attempted', 'Failed', 'Cancelled', 'Return Initiated', 'Returned'], history };
 };
 
 // ───────────── assignments
@@ -368,7 +466,11 @@ async function assignTx(t, id, kind, refId, c, initial) {
     if (String(s.vehicle_id) !== String(x.id) && x.status !== 'Available') throw err(422, `Vehicle ${x.plate} is ${x.status}, not available.`, { [key]: `Vehicle is ${x.status}.` });
     if (s.transporter_id && x.transporter_id && String(x.transporter_id) !== String(s.transporter_id)) throw err(422, `Vehicle ${x.plate} does not belong to the assigned transporter.`, { [key]: 'Vehicle belongs to a different transporter.' });
     const busy = await one(`SELECT number FROM shipments WHERE vehicle_id = :v AND id <> :id AND deleted_at IS NULL AND status NOT IN ${ACTIVE_SQL} LIMIT 1`, { v: x.id, id }, t); if (busy) throw err(422, `Vehicle ${x.plate} is already assigned to shipment ${busy.number}.`, { [key]: `Already assigned to ${busy.number}.` });
-    if (!s.transporter_id && x.transporter_id) f.transporter_id = x.transporter_id;
+    if (!s.transporter_id && x.transporter_id) {   // the vehicle's owner becomes the transporter: it must pass the same eligibility check as a direct assignment
+      const o = await one('SELECT id, name, status, kyc_status, onboarding_status FROM transporters WHERE id = :id AND deleted_at IS NULL', { id: x.transporter_id }, t);
+      if (!o || o.status !== 'Active' || o.kyc_status !== 'Approved' || o.onboarding_status !== 'Approved') throw err(422, `Vehicle ${x.plate} belongs to ${o ? o.name : 'a transporter'} that is not eligible (must be Active with approved KYC).`, { [key]: 'Vehicle owner is not an eligible transporter.' });
+      f.transporter_id = x.transporter_id;
+    }
     label = x.plate;
   } else {
     const x = await one('SELECT id, name, status, verification_status, transporter_id FROM drivers WHERE id = :id AND deleted_at IS NULL', { id: refId }, t); if (!x) throw err(422, 'Driver not found.', { [key]: 'Select an existing driver.' });
@@ -414,7 +516,7 @@ S.addTracking = async (id, b, c) => {
     const at = b.occurred_at ? new Date(b.occurred_at) : now();
     await track(t, id, b.event_type || 'Location Update', c, { location: b.location, latitude: num(b.latitude), longitude: num(b.longitude), description: b.description, at });
     await run('UPDATE shipments SET current_location = :l, last_tracked_at = :at, updated_at = :now WHERE id = :id', { l: String(b.location).slice(0, 160), at, now: now(), id }, t);
-    await audit(t, id, 'Location Updated', c, { prev: s.status, next: s.status, desc: `Location updated: ${b.location}${b.description ? ' — ' + b.description : ''}`, location: b.location, old: { current_location: s.current_location }, new: { current_location: b.location } });
+    await audit(t, id, TRACK_ACTIVITY[b.event_type] || 'Location Updated', c, { prev: s.status, next: s.status, desc: `${b.event_type && b.event_type !== 'Location Update' ? b.event_type + ' — ' : ''}Location updated: ${b.location}${b.description ? ' — ' + b.description : ''}`, location: b.location, old: { current_location: s.current_location }, new: { current_location: b.location } });
     return { id, location: b.location };
   });
 };
@@ -509,6 +611,7 @@ S.reportFailure = async (id, b, c, file) => {
 S.deliveryAttempt = async (id, b, c, file) => {
   b = b || {}; oneOf(b.reason, S.FAIL_REASONS, 'reason', 'reason'); needOther(b.reason, b.notes);
   if (!isDate(b.reschedule_date)) throw err(422, 'Invalid reschedule date.', { reschedule_date: 'Invalid date.' });
+  if (b.reschedule_date && ymd(b.reschedule_date) < todayYmd()) throw err(422, 'The reschedule date cannot be in the past.', { reschedule_date: 'Choose today or a later date.' });
   return sq.transaction(async (t) => {
     const doc = file ? await saveDoc(t, id, file, 'Evidence', c, 'Delivery Attempt') : null;
     const n = Number((await one('SELECT COUNT(*) n FROM shipment_delivery_attempts WHERE shipment_id = :id', { id }, t)).n) + 1;
@@ -521,6 +624,7 @@ S.deliveryAttempt = async (id, b, c, file) => {
 
 S.reschedule = async (id, b, c) => {
   b = b || {}; if (!b.date || !isDate(b.date)) throw err(422, 'Choose the new delivery date.', { date: 'A valid date is required.' });
+  if (ymd(b.date) < todayYmd()) throw err(422, 'The new delivery date cannot be in the past.', { date: 'Choose today or a later date.' });
   return sq.transaction(async (t) => {
     const s = await mustShip(id, t); if (!['Failed', 'Delivery Attempted'].includes(s.status)) throw err(422, 'Only failed or attempted deliveries can be rescheduled.');
     if (s.status === 'Failed') { const sv = await one('SELECT * FROM shipments WHERE id = :id', { id }, t); if (!sv.transporter_id || !sv.vehicle_id || !sv.driver_id) throw err(422, 'Reassign a transporter, vehicle and driver before rescheduling.'); await syncDispatch(t, sv); }
@@ -535,6 +639,7 @@ S.deliver = async (id, b, c, file) => {
   b = b || {}; const e = {};
   if (!String(b.receiver_name || '').trim()) e.receiver_name = 'Receiver name is required for proof of delivery.';
   if (!isDate(b.delivered_at)) e.delivered_at = 'Invalid date/time.';
+  else if (b.delivered_at && new Date(b.delivered_at).getTime() > Date.now() + 5 * 60 * 1000) e.delivered_at = 'Delivery time cannot be in the future.';
   if (Object.keys(e).length) throw err(422, 'Proof of delivery details are required.', e);
   return sq.transaction(async (t) => {
     const s = await mustShip(id, t); if (!['Out for Delivery', 'Delivery Attempted'].includes(s.status)) throw err(422, `A ${s.status} shipment cannot be marked Delivered; it must be Out for Delivery.`, { status: 'Shipment has not reached Out for Delivery.' });
@@ -568,13 +673,21 @@ S.completeReturn = async (id, b, c) => sq.transaction(async (t) => {
 });
 
 S.setResolution = async (id, b, c) => {
-  oneOf((b || {}).resolution_status, S.RESOLUTIONS, 'resolution status', 'resolution_status');
+  b = b || {}; oneOf(b.resolution_status, S.RESOLUTIONS, 'resolution status', 'resolution_status');
+  if (b.next_action) oneOf(b.next_action, S.NEXT_ACTIONS, 'next action', 'next_action');
+  const inv2 = await hasInvestigation();
+  if (!inv2 && (b.investigator_id || b.next_action)) throw err(503, 'Investigator tracking needs the latest database migration. Run `npm run migrate` and restart.');
   return sq.transaction(async (t) => {
     const f = await one('SELECT * FROM shipment_failures WHERE shipment_id = :id ORDER BY id DESC LIMIT 1', { id }, t); if (!f) throw err(404, 'This shipment has no recorded failure.');
+    let inv = null;
+    if (b.investigator_id) { inv = await one('SELECT id, name FROM users WHERE id = :u AND is_active', { u: b.investigator_id }, t); if (!inv) throw err(422, 'Investigator not found.', { investigator_id: 'Select an active user.' }); }
     const done = ['Resolved', 'Closed'].includes(b.resolution_status);
-    await run('UPDATE shipment_failures SET resolution_status = :r, resolved_at = :at, updated_at = :now WHERE id = :id', { r: b.resolution_status, at: done ? now() : null, now: now(), id: f.id }, t);
-    const s = await mustShip(id, t); await audit(t, id, 'Shipment Updated', c, { prev: s.status, next: s.status, desc: `Failure resolution set to ${b.resolution_status}${b.notes ? ' — ' + b.notes : ''}`, old: { resolution_status: f.resolution_status }, new: { resolution_status: b.resolution_status } });
-    return { id, resolution_status: b.resolution_status };
+    const set = { r: b.resolution_status, at: done ? now() : null, now: now(), id: f.id, inv: inv ? inv.id : f.investigator_id ?? null, na: b.next_action || f.next_action || null, notes: b.notes ? String(b.notes).slice(0, 4000) : f.investigation_notes ?? null };
+    await run(inv2 ? 'UPDATE shipment_failures SET resolution_status = :r, resolved_at = :at, investigator_id = :inv, next_action = :na, investigation_notes = :notes, updated_at = :now WHERE id = :id' : 'UPDATE shipment_failures SET resolution_status = :r, resolved_at = :at, updated_at = :now WHERE id = :id', set, t);
+    const s = await mustShip(id, t);
+    const bits = [`resolution ${f.resolution_status} → ${b.resolution_status}`]; if (inv) bits.push(`investigator: ${inv.name}`); if (b.next_action) bits.push(`next action: ${b.next_action}`);
+    await audit(t, id, 'Resolution Recorded', c, { prev: s.status, next: s.status, desc: `Failure ${bits.join('; ')}${b.notes ? ' — ' + b.notes : ''}`, old: { resolution_status: f.resolution_status, investigator_id: f.investigator_id ?? null, next_action: f.next_action ?? null }, new: { resolution_status: b.resolution_status, investigator_id: set.inv, next_action: set.na } });
+    return { id, resolution_status: b.resolution_status, investigator_id: set.inv, next_action: set.na };
   });
 };
 
@@ -661,7 +774,7 @@ S.ingestGps = async (p, ip) => {
   const at = p.recorded_at ? new Date(p.recorded_at) : now(); if (isNaN(at) || at.getTime() > Date.now() + 36e5) throw err(422, 'recorded_at is invalid.');
   return sq.transaction(async (t) => {
     const s = p.shipment_number ? await one('SELECT * FROM shipments WHERE number = :n AND deleted_at IS NULL', { n: String(p.shipment_number) }, t)
-      : p.plate ? await one(`SELECT s.* FROM shipments s JOIN vehicles v ON v.id = s.vehicle_id WHERE v.plate = :p AND s.deleted_at IS NULL AND s.status IN ('Dispatched','In Transit','Arrived at Hub','Out for Delivery','Delivery Attempted') ORDER BY s.id DESC`, { p: String(p.plate) }, t) : null;
+      : p.plate ? await one(`SELECT s.* FROM shipments s JOIN vehicles v ON v.id = s.vehicle_id WHERE v.plate = :p AND s.deleted_at IS NULL AND s.status IN ('Dispatched','In Transit','Delayed','Arrived at Hub','Out for Delivery','Delivery Attempted') ORDER BY s.id DESC`, { p: String(p.plate) }, t) : null;
     if (!s) throw err(404, 'No matching in-flight shipment.');
     if (['Draft', ...TERMINAL].includes(norm(s.status))) throw err(409, `Shipment is ${s.status}.`);
     const dup = await one("SELECT id FROM shipment_tracking_events WHERE shipment_id = :id AND source = 'GPS' AND occurred_at = :at AND latitude = :lat AND longitude = :lng", { id: s.id, at, lat, lng }, t); if (dup) return { id: s.id, duplicate: true };

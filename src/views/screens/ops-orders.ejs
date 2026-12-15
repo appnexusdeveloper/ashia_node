@@ -1,8 +1,9 @@
 <% layout('layouts/admin') %>
-<% section('title', screen.title) %>
+<% const pageTitle = ops.title || screen.title; %>
+<% section('title', pageTitle) %>
 <% begin('content', __output) %>
-<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
-<div class="page-head"><div><h1><%= screen.title %></h1><p><%= screen.desc %></p></div>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= pageTitle %></b></div>
+<div class="page-head"><div><h1><%= pageTitle %></h1><p><%= ops.description || screen.desc %></p></div>
   <% if (ops.create) { %><div><button type="button" class="btn btn-primary" data-ops='<%= JSON.stringify(ops.create) %>'><%= ops.create.label %></button></div><% } %></div>
 <%- csrf_field() %>
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0">
@@ -37,20 +38,26 @@
 <script>
 (function () {
   const esc = (x) => String(x == null ? '' : x).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const field = (f) => f.t === 'hidden' ? '<input type="hidden" name="' + f.n + '" value="' + esc(f.val) + '">' : '<label style="display:block;margin:8px 0 3px;font-weight:600;font-size:12px">' + esc(f.l) + '</label>' +
-    (f.t === 'select' ? '<select name="' + f.n + '" style="width:100%">' + f.opts.map((o) => '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(f.val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select>'
-      : f.t === 'textarea' ? '<textarea name="' + f.n + '" rows="3" style="width:100%"' + (f.req ? ' required' : '') + '></textarea>'
+  const field = (f) => {
+    const body = f.t === 'hidden' ? '<input type="hidden" name="' + f.n + '" value="' + esc(f.val) + '">' : '<label style="display:block;margin:8px 0 3px;font-weight:600;font-size:12px">' + esc(f.l) + '</label>' +
+    (f.t === 'select' ? '<select name="' + f.n + '" style="width:100%"' + (f.req ? ' required' : '') + '>' + f.opts.map((o) => '<option value="' + esc(o[0]) + '"' + (String(o[0]) === String(f.val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select>'
+      : f.t === 'file' ? '<input name="' + f.n + '" type="file" accept=".pdf,.png,.jpg,.jpeg" style="width:100%">'
+      : f.t === 'textarea' ? '<textarea name="' + f.n + '" rows="3" style="width:100%"' + (f.req ? ' required' : '') + '>' + esc(f.val) + '</textarea>'
       : '<input name="' + f.n + '" type="' + f.t + '" style="width:100%" value="' + esc(f.val) + '"' + (f.t === 'number' ? ' step="any" min="0"' : '') + (f.req ? ' required' : '') + '>');
+    return f.when ? '<div data-when="' + esc(f.when) + '" hidden>' + body + '</div>' : body;
+  };
   const nest = (o, k, v) => { const p = k.split('.'); let c = o; while (p.length > 1) { const x = p.shift(); c = c[x] = c[x] || {}; } c[p[0]] = v; };
   document.querySelectorAll('[data-ops]').forEach((b) => b.addEventListener('click', () => {
     const a = JSON.parse(b.dataset.ops); const m = document.createElement('div');
     m.style.cssText = 'display:flex;position:fixed;inset:0;align-items:center;justify-content:center;background:rgba(10,25,50,.5);z-index:60';
     m.innerHTML = '<div style="background:#fff;border-radius:14px;padding:18px;max-width:480px;width:94%;max-height:90vh;overflow:auto"><div style="display:flex;justify-content:space-between"><h3 style="margin:0">' + esc(a.title || a.label) + '</h3><button type="button" data-x class="icon-btn">&times;</button></div><form>' + a.fields.map(field).join('') + '<div data-err style="color:#c62828;margin-top:8px;font-size:13px"></div><div style="margin-top:12px;display:flex;gap:8px"><button class="btn btn-primary" data-ok>Save</button><button type="button" class="btn" data-x>Cancel</button></div></form></div>';
     document.body.appendChild(m); m.querySelectorAll('[data-x]').forEach((x) => { x.onclick = () => m.remove(); });
+    const category = m.querySelector('[name="category"]');
+    if (category && category.tagName === 'SELECT') { const syncFields = () => m.querySelectorAll('[data-when]').forEach((wrap) => { const active = wrap.dataset.when === category.value; wrap.hidden = !active; wrap.querySelectorAll('input,select,textarea').forEach((input) => { input.disabled = !active; }); }); category.addEventListener('change', syncFields); syncFields(); }
     m.querySelector('form').onsubmit = async (ev) => {
-      ev.preventDefault(); const body = {}; for (const [k, v] of new FormData(ev.target).entries()) if (v !== '') nest(body, k, v);
+      ev.preventDefault(); const body = {}; const fd = new FormData(ev.target); const hasFile = a.fields.some((f) => f.t === 'file'); for (const [k, v] of fd.entries()) if ((v !== '' || a.fields.some((f) => f.n === k && f.t === 'textarea' && !f.req)) && !(v instanceof File)) nest(body, k, v);
       const ok = m.querySelector('[data-ok]'); ok.disabled = true; const tok = document.querySelector('input[name=_token]');
-      try { const r = await fetch(a.url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': tok ? tok.value : '' }, body: JSON.stringify(body) }); const j = await r.json().catch(() => ({}));
+      try { const r = await fetch(a.url, { method: 'POST', headers: Object.assign({ Accept: 'application/json', 'X-CSRF-TOKEN': tok ? tok.value : '' }, hasFile ? {} : { 'Content-Type': 'application/json' }), body: hasFile ? fd : JSON.stringify(body) }); const j = await r.json().catch(() => ({}));
         if (!r.ok) { m.querySelector('[data-err]').textContent = j.errors ? Object.values(j.errors).flat().join(' ') : (j.message || 'Request failed'); ok.disabled = false; return; } location.reload(); }
       catch (e) { m.querySelector('[data-err]').textContent = 'Network error'; ok.disabled = false; }
     };

@@ -29,6 +29,8 @@ test.before(async () => {
 test.after(async () => { server.close(); await models.sequelize.close(); });
 
 test('1. warehouse registration, type validation, approval lifecycle', async () => {
+  const meta = ok(await call('mgr', 'GET', '/meta'));
+  assert.ok(meta.resources.warehouses.fields.some((f) => f.name === 'name' && f.required), 'registration exposes a required warehouse name');
   let r = await call('mgr', 'POST', '/crud/warehouses', { name: 'Douala Bonded', wtype: 'bonded', capacity: 1000, area_sqm: 5000, details: { customs_office: 'Douala' } });
   assert.equal(r.status, 422, 'bonded needs customs licence');
   r = await call('mgr', 'POST', '/crud/warehouses', { name: 'Douala Bonded', wtype: 'bonded', capacity: 1000, area_sqm: 5000, details: { customs_licence_no: 'CL-9', yard_slots: 5 } });

@@ -4,10 +4,29 @@
 const { sequelize } = require('../models');
 
 const q = (sql, r) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
+/** FCM data payload for deep-linking: type, booking_id, reference (+ the raw ids the event carried). Values are strings. */
+async function pushData(type, data) {
+  const d = data || {}; const own = { quote: d.quotation, customs: d.customs, shipment: d.shipment, payment: d.invoice || d.receipt, document: d.booking || d.document }[type]; const ref = d.reference || own || d.booking || d.quotation || d.customs || d.shipment || d.order || d.invoice || d.ref || d.receipt || null;
+  let bookingId = d.booking_id || null;
+  if (!bookingId && d.booking) { const [b] = await q('SELECT id FROM bookings WHERE number=:n', { n: String(d.booking) }).catch(() => []); bookingId = b ? b.id : null; }
+  // entity ids for deep links: quote_id (quotations.id), shipment_id (shipments.id), customs_id (customs_declarations.id - what /customer/customs/:id takes)
+  const find = async (tbl, key) => { if (!key) return null; const [r] = await q(`SELECT id FROM ${tbl} WHERE number=:n`, { n: String(key) }).catch(() => []); return r ? r.id : null; };
+  let quoteId = d.quote_id || null, shipmentId = d.shipment_id || null, customsId = d.customs_id || null;
+  if (!quoteId && (type === 'quote' || d.quotation)) quoteId = await find('quotations', d.quotation || d.reference);
+  if (!shipmentId && (type === 'shipment' || d.shipment)) shipmentId = await find('shipments', d.shipment || d.reference);
+  if (!customsId && (type === 'customs' || d.customs)) customsId = await find('customs_declarations', d.customs || d.reference);
+  if (!customsId && type === 'customs' && d.customs) { const [r] = await q('SELECT declaration_id id FROM ie_clearances WHERE ref=:n', { n: String(d.customs) }).catch(() => []); customsId = r ? r.id : null; }
+  return { type: String(type), booking_id: bookingId == null ? '' : String(bookingId), reference: ref == null ? '' : String(ref), ...(quoteId ? { quote_id: String(quoteId) } : {}), ...(shipmentId ? { shipment_id: String(shipmentId) } : {}), ...(customsId ? { customs_id: String(customsId) } : {}), ...(d.status ? { status: String(d.status) } : {}) };
+}
+async function pushTo(customerId, type, title, body, data) {
+  if (String(process.env.NOTIFY_PUSH || 'on').toLowerCase() === 'off') return;
+  await require('./Push').sendToCustomer(customerId, String(title), String(body || ''), await pushData(type, data));
+}
 async function notify(customerId, type, title, body, data) {
   if (!customerId) return;
   const t = new Date();
   try { await sequelize.query('INSERT INTO notifications (customer_id, type, title, body, data, created_at, updated_at) VALUES (:c,:ty,:ti,:b,:d,:t,:t)', { replacements: { c: customerId, ty: type, ti: String(title).slice(0, 120), b: String(body || '').slice(0, 255), d: JSON.stringify(data || {}), t } }); } catch (e) { /* in-app is best effort */ }
+  try { await pushTo(customerId, type, title, body, data); } catch (e) { /* push is best effort */ }
   try {
     const wantMail = String(process.env.NOTIFY_EMAIL || 'on').toLowerCase() !== 'off'; const wantSms = String(process.env.NOTIFY_SMS || 'on').toLowerCase() !== 'off' && !!process.env.SMS_GATEWAY_URL;
     if (!wantMail && !wantSms) return;
@@ -16,4 +35,4 @@ async function notify(customerId, type, title, body, data) {
     if (wantSms && c.phone) await require('./Sms').send(c.phone, `ASHIA Logistics: ${title} - ${body}`.slice(0, 300)).catch(() => {});
   } catch (e) { /* external channels are best effort */ }
 }
-module.exports = { notify };
+module.exports = { notify, pushData };

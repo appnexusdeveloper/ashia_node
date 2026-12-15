@@ -136,3 +136,68 @@ test('branch targets: achievement computed from the branch invoices', async () =
   // The targets page is now the client-rendered Branches app (see tests/api/branches.test.js for achievement maths).
   assert.ok(pg.includes('id="br-root"'), 'branch targets page renders the branches app');
 });
+
+test('generic datasets: revenue achievement is derived and an empty form is refused with a message', async () => {
+  const u = uid();
+  const r = await post('/admin/data/revenue_lines', F([`TEST-ASHIA ${u}`, '25000', '20000', '50', '+1%']));
+  assert.ok([200, 302, 303].includes(r.status), `save should redirect, got ${r.status}`);
+  const rec = await models.DatasetRecord.findOne({ where: { dataset: 'revenue_lines' }, order: [['id', 'DESC']] });
+  assert.equal(rec.data[0], `TEST-ASHIA ${u}`);
+  assert.equal(rec.data[3], 125, 'achievement must be actual / target, not the typed 50');
+  const before = await models.DatasetRecord.count({ where: { dataset: 'recon' } });
+  const e = await req('/admin/data/recon', { method: 'POST', body: new URLSearchParams({ _token: csrf, ...F(['', '', '', '', '', '']) }).toString(), headers: { ...FORM, accept: 'text/html' } });
+  assert.ok([302, 303].includes(e.status), `a browser form save must redirect back with a message, got ${e.status}`);
+  assert.equal(await models.DatasetRecord.count({ where: { dataset: 'recon' } }), before, 'nothing is stored');
+});
+
+test('finance tables: recon, ageing and statements are validated and derive their totals', async () => {
+  const u = uid(); const H = { ...FORM, accept: 'text/html' };
+  const send = (path, a, method = 'POST') => req(path, { method, body: new URLSearchParams({ _token: csrf, ...(method === 'DELETE' ? {} : F(a)), ...(method === 'PUT' ? { _method: 'PUT' } : {}) }).toString(), headers: H });
+  const count = (ds) => models.DatasetRecord.count({ where: { dataset: ds } });
+  const last = (ds) => models.DatasetRecord.findOne({ where: { dataset: ds }, order: [['id', 'DESC']] });
+  // reconciliation
+  const n0 = await count('recon');
+  await send('/admin/data/recon', [off(-1), 'Afriland Bank', `TA-${u}`, '-50', '', 'Pending']); assert.equal(await count('recon'), n0, 'negative amount refused');
+  await send('/admin/data/recon', [off(5), 'Afriland Bank', `TA-${u}`, '50', '', 'Pending']); assert.equal(await count('recon'), n0, 'future date refused');
+  await send('/admin/data/recon', [off(-1), 'Afriland Bank', `TA-${u}`, '50', '', 'Reconciled']); assert.equal(await count('recon'), n0 + 1, 'valid row stored');
+  await send('/admin/data/recon', [off(-1), 'Afriland Bank', `ta-${u}`, '60', '', 'Pending']); assert.equal(await count('recon'), n0 + 1, 'duplicate reference refused');
+  const rec = await last('recon'); await send(`/admin/data/recon/${rec.id}`, [], 'DELETE'); assert.equal(await count('recon'), n0 + 1, 'reconciled row cannot be deleted');
+  // ageing total is the sum of its buckets
+  await send('/admin/data/arap', [`TEST-ASHIA ${u}`, 'Receivable', '100', '50', '25', '25', '9999']);
+  assert.equal((await last('arap')).data[6], 200, 'total derived from buckets');
+  const a0 = await count('arap'); await send('/admin/data/arap', [`TEST-ASHIA ${u}`, 'Receivable', '-1', '0', '0', '0', '0']); assert.equal(await count('arap'), a0, 'negative ageing refused');
+  // statement variance is computed
+  await send('/admin/data/statements', [`TEST-ASHIA ${u}`, '110', '100', 'free text', '500']);
+  assert.equal((await last('statements')).data[3], '+10%', 'variance derived');
+});
+
+test('global operations: exceptions are validated; delayed, at-risk and live lists come from real shipments', async () => {
+  const u = uid(); const c = await mkCustomer(u); const H = { ...FORM, accept: 'text/html' };
+  const ymd = (n) => off(n);
+  const mkShip = async (tag, status, etaDays) => {
+    const number = `TRP-T${u}${tag}`;
+    await models.sequelize.query('INSERT INTO shipments (number, customer_id, service, origin, destination, eta, value, status, created_at, updated_at) VALUES (:n, :c, :s, :o, :d, :e, 100, :st, :now, :now)', { replacements: { n: number, c: c.id, s: 'Domestic', o: 'Douala', d: 'Yaoundé', e: ymd(etaDays), st: status, now: new Date() } });
+    return number;
+  };
+  const late = await mkShip('L', 'In Transit', -3); const soon = await mkShip('S', 'In Transit', 1); const fine = await mkShip('F', 'In Transit', 12); const done = await mkShip('D', 'Delivered', -5);
+  const page = await html('/admin/global-ops/delayed-at-risk');
+  assert.ok(page.includes(late), 'an overdue active shipment is listed as delayed'); assert.ok(page.includes(soon), 'a shipment due tomorrow is listed as at risk');
+  assert.ok(!page.includes(fine), 'an on-time shipment is not listed'); assert.ok(!page.includes(done), 'a delivered shipment is not listed'); assert.ok(!page.includes('TRP-78521'), 'no hard-coded demo rows');
+  const live = await html('/admin/global-ops/live-tracking');
+  assert.ok(live.includes(late), 'live list shows real active shipments'); assert.ok(!live.includes('TRP-78532'), 'no hard-coded demo shipments on the live map');
+  // exceptions
+  const send = (a, extra = {}) => req('/admin/data/exceptions', { method: 'POST', body: new URLSearchParams({ _token: csrf, ...F(a), ...extra }).toString(), headers: H });
+  const count = () => models.DatasetRecord.count({ where: { dataset: 'exceptions' } });
+  const n0 = await count(); const ok = [`EXC-T${u}`, late, 'Route deviation', 'High', 'TEST-ASHIA Owner', 'Open', off(0)];
+  await send([ok[0], 'TRP-NOPE-999', ...ok.slice(2)]); await send([`EXC-T${u}b`, late, 'Route deviation', 'Banana', ok[4], 'Open', off(0)]);
+  await send([`EXC-T${u}c`, late, 'Route deviation', 'High', ok[4], 'Teleported', off(0)]); await send([`EXC-T${u}d`, late, 'Route deviation', 'High', ok[4], 'Open', off(9)]);
+  await send([`EXC-T${u}e`, '', 'Route deviation', 'High', ok[4], 'Open', off(0)]);
+  assert.equal(await count(), n0, 'every invalid exception is refused');
+  await send(ok); assert.equal(await count(), n0 + 1, 'a valid exception is stored'); await send(ok); assert.equal(await count(), n0 + 1, 'duplicate case refused');
+  const rec = await models.DatasetRecord.findOne({ where: { dataset: 'exceptions' }, order: [['id', 'DESC']] });
+  await req(`/admin/data/exceptions/${rec.id}`, { method: 'POST', body: new URLSearchParams({ _token: csrf, _method: 'PUT', ...F([ok[0], late, 'Route deviation', 'High', ok[4], 'Resolved', off(0)]) }).toString(), headers: H });
+  assert.equal((await models.DatasetRecord.findByPk(rec.id)).data[5], 'Resolved', 'can be resolved');
+  await req(`/admin/data/exceptions/${rec.id}`, { method: 'POST', body: new URLSearchParams({ _token: csrf, _method: 'PUT', ...F([ok[0], late, 'Route deviation', 'High', ok[4], 'Open', off(0)]) }).toString(), headers: H });
+  assert.equal((await models.DatasetRecord.findByPk(rec.id)).data[5], 'Resolved', 'a resolved exception cannot be reopened');
+  const kp = await html('/admin/global-ops/exceptions'); assert.ok(/Open Exceptions/.test(kp));
+});

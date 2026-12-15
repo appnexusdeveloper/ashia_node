@@ -154,8 +154,29 @@
   P.table = (host, p) => tablePanel(host, p);
   P.note = (host, p) => host.appendChild(el(`<div class="wms-card wms-muted">${esc(p.text)}</div>`));
   P.types = async (host) => {
-    const counts = (await api('GET', '/crud/warehouses?per_page=200')).data.rows.reduce((a, w) => { a[w.wtype] = (a[w.wtype] || 0) + 1; return a; }, {});
-    host.appendChild(el(`<div class="wms-grid">${Object.entries(META.wtypes).map(([k, l]) => `<div class="wms-card"><h3>${esc(l)}</h3><p class="wms-muted">${counts[k] || 0} warehouse(s)</p><ul style="padding-left:16px;font-size:13px">${(META.type_fields[k] || []).map((f) => `<li>${esc(f[1])}</li>`).join('')}</ul></div>`).join('')}</div>`));
+    const canWrite = ['w', 'a'].includes(META.permissions.warehouse); let sel = null;
+    const wrap = el('<div></div>'); host.appendChild(wrap);
+    const load = async () => (await api('GET', '/crud/warehouses?per_page=200')).data.rows || [];
+    const num = (v) => Number(v) || 0;
+    async function draw() {
+      const rows = await load(); const by = {}; rows.forEach((w) => { const k = META.wtypes[w.wtype] ? w.wtype : '_none'; (by[k] = by[k] || []).push(w); });
+      const kinds = Object.entries(META.wtypes); const typed = kinds.filter(([k]) => (by[k] || []).length).length; const NONE = 'Type not set (older records)';
+      const label = (k) => (k === '_none' ? NONE : META.wtypes[k]);
+      wrap.innerHTML = '';
+      wrap.appendChild(el(`<div class="wms-grid"><div class="wms-kpi"><b>${rows.length}</b><span>Warehouses</span></div><div class="wms-kpi green"><b>${rows.filter((w) => /^(active|operational)$/i.test(w.status)).length}</b><span>Active</span></div><div class="wms-kpi"><b>${rows.filter((w) => w.reg_status && !/^approved$/i.test(w.reg_status)).length}</b><span>Pending approval</span></div><div class="wms-kpi"><b>${typed}/${kinds.length}</b><span>Types in use</span></div></div>`));
+      const grid = el(`<div class="wms-grid" style="margin-top:14px">${kinds.map(([k, l]) => { const list = by[k] || []; const area = list.reduce((a, w) => a + num(w.area_sqm), 0);
+        return `<div class="wms-card" data-k="${esc(k)}" style="cursor:pointer;${sel === k ? 'outline:2px solid #1765C0;' : ''}"><h3>${esc(l)}</h3><p class="wms-muted">${list.length} warehouse(s)${area ? ' · ' + money(area) + ' m²' : ''}</p><ul style="padding-left:16px;font-size:13px">${(META.type_fields[k] || []).map((f) => `<li>${esc(f[1])}</li>`).join('')}</ul><p class="wms-muted" style="margin-top:8px;font-size:12px">${sel === k ? 'Showing below ▾' : 'Click to view warehouses'}</p></div>`; }).join('')}</div>`);
+      if ((by._none || []).length) grid.insertAdjacentHTML('beforeend', `<div class="wms-card" data-k="_none" style="cursor:pointer;${sel === '_none' ? 'outline:2px solid #1765C0;' : ''}border:1px dashed #f5b800"><h3>${esc(NONE)}</h3><p class="wms-muted">${by._none.length} warehouse(s)</p><ul style="padding-left:16px;font-size:13px"><li>Registered before warehouse types existed</li><li>Open Warehouse Management to set the type</li></ul><p class="wms-muted" style="margin-top:8px;font-size:12px">${sel === '_none' ? 'Showing below ▾' : 'Click to view warehouses'}</p></div>`);
+      wrap.appendChild(grid);
+      grid.querySelectorAll('[data-k]').forEach((c) => { c.onclick = () => { sel = sel === c.dataset.k ? null : c.dataset.k; draw(); }; });
+      if (!sel) return;
+      const list = by[sel] || []; const panel = el(`<div class="wms-card" style="margin-top:14px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><h3 style="margin:0">${esc(label(sel))} — warehouses</h3>${canWrite && sel !== '_none' ? '<button class="wms-btn" data-add>+ Register warehouse</button>' : ''}</div></div>`);
+      panel.insertAdjacentHTML('beforeend', list.length ? `<div style="overflow:auto;margin-top:10px"><table class="wms-t"><thead><tr><th>Code</th><th>Name</th><th>Location</th><th>Area (m²)</th><th>Registration</th><th>Status</th></tr></thead><tbody>${list.map((w) => `<tr><td>${esc(w.code || '—')}</td><td><a href="/admin/smart-wms/warehouse-management">${esc(w.name)}</a></td><td>${esc([w.city, w.state, w.country].filter(Boolean).join(', ') || '—')}</td><td>${w.area_sqm ? money(w.area_sqm) : '—'}</td><td>${pill(w.reg_status || '—')}</td><td>${pill(w.status || '—')}</td></tr>`).join('')}</tbody></table></div>` : `<p class="wms-muted" style="margin-top:10px">No ${esc(label(sel))} registered yet.${canWrite && sel !== '_none' ? ' Use “Register warehouse” to add one.' : ''}</p>`);
+      wrap.appendChild(panel); setTimeout(() => panel.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30);
+      const add = panel.querySelector('[data-add]');
+      if (add) add.onclick = async () => { const m = { el: null }; const f = await resForm('warehouses', null, () => { m.el.remove(); toast('Registered — pending approval'); draw(); }); const t = f.querySelector('[name=wtype]'); if (t) { t.value = sel; t.dispatchEvent(new Event('change')); } m.el = modal('Register ' + META.wtypes[sel], f, true); };
+    }
+    await draw();
   };
   P.occupancy = async (host) => {
     const o = (await api('GET', '/occupancy')).data; const bar = (x) => `<div class="wms-bar"><i class="${x.pct > 90 ? 'hi' : x.pct > 70 ? 'mid' : ''}" style="width:${Math.min(100, x.pct)}%"></i></div>`;

@@ -8,4 +8,8 @@ const bank = () => {
 };
 /** Operators accepted for mobile money. */
 const OPERATORS = ['airtel', 'moov'];
-module.exports = { mode, bank, OPERATORS };
+// Mobile-money providers per operating country (one list for the partner master data and customer payments).
+const PROVIDERS = { TD: ['airtel_money', 'moov_money'], CM: ['mtn_momo', 'orange_money'], CF: ['moov_money', 'orange_money'], GA: ['airtel_money', 'moov_money'], CG: ['mtn_momo', 'airtel_money'], NE: ['airtel_money', 'moov_money'], NG: ['mtn_momo', 'airtel_money'], IN: ['paytm', 'phonepe', 'airtel_payments_bank'] };
+const NAMES = { TD: 'TD', CHAD: 'TD', CM: 'CM', CAMEROON: 'CM', CF: 'CF', 'CENTRAL AFRICAN REPUBLIC': 'CF', GA: 'GA', GABON: 'GA', CG: 'CG', CONGO: 'CG', NE: 'NE', NIGER: 'NE', NG: 'NG', NIGERIA: 'NG', IN: 'IN', INDIA: 'IN' };
+const providersFor = (country) => PROVIDERS[NAMES[String(country || '').trim().toUpperCase()]] || null;
+module.exports = { mode, bank, OPERATORS, PROVIDERS, providersFor };

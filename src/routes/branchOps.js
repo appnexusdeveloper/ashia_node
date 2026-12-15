@@ -8,6 +8,7 @@ const { auth } = require('../middleware/auth');
 const portalAccess = require('../middleware/PortalAccess');
 const Access = require('../support/Access');
 const B = require('../services/BranchOps');
+const { State, City } = require('country-state-city');
 
 const r = express.Router();
 const wrap = (fn, status = 200) => async (req, res) => {
@@ -54,6 +55,10 @@ r.get('/regions/:id/performance', wrap((req) => B.regionPerformance(req.params.i
 // registration helpers
 r.get('/registration', wrap((req) => B.reference(req.user)));
 r.post('/registration', wrap((req) => B.branchCreate(body(req), req.user, req.files || []), 201));
+// Complete state / city lists (country-state-city dataset) for the branch form's dependent dropdowns.
+const iso2 = (v) => String(v || '').trim().toUpperCase().slice(0, 3);
+r.get('/registration/geo-states', wrap((req) => State.getStatesOfCountry(iso2(req.query.country)).map((s) => ({ name: s.name, code: s.isoCode })).sort((a, b) => a.name.localeCompare(b.name))));
+r.get('/registration/geo-cities', wrap((req) => { const c = iso2(req.query.country), s = String(req.query.state || '').trim().toUpperCase().slice(0, 10); const list = s ? City.getCitiesOfState(c, s) : City.getCitiesOfCountry(c) || []; return [...new Set(list.map((x) => x.name))].sort((a, b) => a.localeCompare(b)); }));
 r.get('/registration/suggest-code', wrap((req) => B.codeSuggest(req.query).then((code) => ({ code }))));
 r.post('/registration/check-duplicate', wrap((req) => B.duplicateCheck(body(req), body(req).id)));
 // targets (static before /:id)

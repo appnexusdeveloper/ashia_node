@@ -56,7 +56,7 @@ test('lookups, availability, route/cargo calculators and slots', async () => {
   assert.equal((await api('POST', '/quotes/calculate', { body: { origin: 'Douala', destination: 'Yaoundé', vehicle_class: 'heavy', addons: ['bogus'] } })).status, 422);
 });
 
-test('draft wizard: validation, ownership, review gating, submit creates a Pending booking', async () => {
+test('draft wizard: validation, ownership, review gating, submit creates a Submitted booking', async () => {
   assert.equal((await api('POST', '/customer/bookings/drafts', { body: {} })).status, 401);
   const base0 = { service: 'domestic_road_freight_ftl', origin: 'Douala', destination: 'Yaoundé', pickup_address: 'Bonabéri', delivery_address: 'Mvan' };
   assert.equal((await api('POST', '/customer/bookings/drafts', { token: A, body: {} })).status, 422);
@@ -99,18 +99,28 @@ test('draft wizard: validation, ownership, review gating, submit creates a Pendi
   assert.equal(rv.cargo.quantity, 9);
 
   const sub = await api('POST', `${D(id)}/submit`, { token: A });
-  assert.equal(sub.status, 201, JSON.stringify(sub.body)); assert.equal(sub.body.data.status, 'Pending'); assert.equal(Number(sub.body.data.amount), 243000);
-  assert.equal((await api('POST', `${D(id)}/submit`, { token: A })).status, 409);          // already submitted
+  assert.equal(sub.status, 201, JSON.stringify(sub.body)); assert.equal(sub.body.data.status, 'Submitted'); assert.equal(sub.body.data.payment_status, 'unpaid'); assert.equal(Number(sub.body.data.amount), 243000);
+  assert.ok(sub.body.data.invoice); assert.ok(sub.body.data.invoice.id); assert.ok(sub.body.data.invoice.number); assert.equal(Number(sub.body.data.invoice.amount), 243000); assert.equal(sub.body.data.invoice.currency, 'XAF'); assert.equal(Number(sub.body.data.invoice.balance), 243000);
+  const invs = (await api('GET', '/customer/invoices', { token: A })).body.data; const il = Array.isArray(invs) ? invs : (invs.items || []);
+  const inv = il.find((i) => Number(i.booking_id) === Number(sub.body.data.id)); assert.ok(inv, 'a priced booking gets an invoice at submit so the customer can pay'); assert.equal(Number(inv.amount), 243000);
+  for (const field of ['id', 'number', 'booking_id', 'booking_number', 'status', 'currency', 'amount', 'balance', 'due_on', 'issued_on']) assert.ok(field in inv, `invoice response includes ${field}`);
+  assert.equal(inv.status, 'Unpaid'); assert.equal(Number(inv.booking_id), Number(sub.body.data.id)); assert.equal(inv.booking_number, sub.body.data.number);
+  const invDetail = await api('GET', `/customer/invoices/${inv.id}`, { token: A }); assert.equal(invDetail.status, 200); assert.equal(invDetail.body.data.booking_number, sub.body.data.number);
+  const paymentBooking = await api('GET', `/customer/bookings/${sub.body.data.id}`, { token: A }); assert.equal(paymentBooking.status, 200); assert.equal(paymentBooking.body.data.payment_status, 'unpaid');
+  const retry = await api('POST', `${D(id)}/submit`, { token: A }); assert.equal(retry.status, 200, JSON.stringify(retry.body)); assert.equal(retry.body.data.invoice.id, sub.body.data.invoice.id);
+  assert.equal(Number((await models.sequelize.query('SELECT COUNT(*) n FROM invoices WHERE booking_id=:b AND deleted_at IS NULL', { replacements: { b: sub.body.data.id }, type: 'SELECT' }))[0].n), 1);
+  const notifications = await api('GET', '/customer/notifications', { token: A }); assert.match(JSON.stringify(notifications.body), /Invoice ready/); assert.match(JSON.stringify(notifications.body), new RegExp(sub.body.data.invoice.number));
   assert.equal((await api('PUT', `${D(id)}/cargo`, { token: A, body: { category: 'food', description: 'x', weight_kg: 5 } })).status, 409);
   const dl = await api('GET', '/customer/bookings/drafts', { token: A }); assert.equal(dl.status, 200, 'drafts list is not shadowed by /bookings/:id'); assert.ok(Array.isArray(dl.body.data.items || dl.body.data));
   const det = await api('GET', `/customer/bookings/${sub.body.data.id}`, { token: A }); assert.equal(det.status, 200);
   assert.ok(Array.isArray(det.body.data.timeline) && det.body.data.timeline.length >= 1, 'booking detail has a timeline'); assert.ok(det.body.data.vehicle, 'booking detail has the vehicle class');
+  for (const k of ['pickup_point', 'delivery_point']) { const pt = det.body.data[k]; assert.ok(pt, `${k} is returned`); assert.deepEqual(Object.keys(pt).sort(), ['approximate', 'in_service_area', 'lat', 'lng', 'source']); assert.equal(pt.in_service_area, true); assert.ok(['city', 'geocoded'].includes(pt.source)); assert.equal(pt.approximate, pt.source === 'city'); }   // no pin sent: Google when a key is configured, else the city-centre estimate (flagged approximate)
   assert.equal((await api('GET', `/customer/bookings/${sub.body.data.id}`, { token: B })).status, 404, 'another customer cannot read it');
   assert.equal((await api('GET', '/customer/quotes', { token: A })).status, 200);
   const alerts = await (await require('../../src/services/ExecutiveDashboard').make({ query: {} }, null)).alerts(); assert.ok(alerts.some((x) => x[0] === 'New Bookings Awaiting Review'), 'admin bell lists new bookings');
   const nd = await api('GET', `/customer/bookings/${sub.body.data.id}/shipment`, { token: A }); assert.equal(nd.status, 200); assert.equal(nd.body.data.status, 'not_dispatched'); assert.equal(nd.body.data.shipment, null);
   assert.equal((await api('GET', `/customer/bookings/${sub.body.data.id}/shipment`, { token: B })).status, 404);
-  const mine = await api('GET', '/customer/bookings?status=Pending', { token: A });
+  const mine = await api('GET', '/customer/bookings?status=Submitted', { token: A });
   assert.equal(mine.body.data.items.find((b) => b.number === sub.body.data.number).origin, 'Douala');
   assert.equal((await api('GET', '/customer/bookings', { token: B })).body.data.meta.total, 0);
   const bid = sub.body.data.id; await sqlq("UPDATE bookings SET status = 'Approved' WHERE id = " + bid);
@@ -139,6 +149,34 @@ test('draft wizard: validation, ownership, review gating, submit creates a Pendi
   assert.equal(Number(adminDetail.cargo.weight), 9000);
   assert.equal(adminDetail.cargo.packages, 9);
   assert.equal(Number(adminDetail.pricing[0].total), 243000);
+});
+
+test("N'Djamena to Moundou fixed price creates one customer-payable invoice", async () => {
+  await run("INSERT INTO tariffs (route, distance_km, vehicle_class, base_rate, per_km, valid_from, status, created_at, updated_at) VALUES (:r, 480, 'Light', 336000, 0, :d, 'Active', :t, :t)", { r: "N'Djamena → Moundou", d: days(-1), t: new Date() });
+  const c = await api('POST', '/customer/bookings/drafts', { token: A, body: { service: 'domestic_road_freight_ftl', origin: "N'Djamena", destination: 'Moundou', pickup_address: 'Centre', delivery_address: 'Kelo Road' } });
+  assert.equal(c.status, 201, JSON.stringify(c.body)); const id = c.body.data.id; const path = D(id);
+  await api('PATCH', path, { token: A, body: { pickup_contact_name: 'Sender', pickup_contact_phone: '+235660000001', delivery_contact_name: 'Receiver', delivery_contact_phone: '+235660000002' } });
+  await api('PUT', `${path}/cargo`, { token: A, body: { category: 'food', description: 'Millet', weight_kg: 500, quantity: 1 } });
+  assert.equal((await api('PUT', `${path}/vehicle`, { token: A, body: { vehicle_class: 'light' } })).status, 200);
+  assert.equal((await api('PUT', `${path}/schedule`, { token: A, body: { pickup_date: days(3), slot: '08:00-10:00' } })).status, 200);
+  assert.equal((await api('PUT', `${path}/handling`, { token: A, body: { loading: 'manual', unloading: 'manual' } })).status, 200);
+  const sub = await api('POST', `${path}/submit`, { token: A });
+  assert.equal(sub.status, 201, JSON.stringify(sub.body)); assert.equal(sub.body.data.status, 'Submitted'); assert.equal(sub.body.data.payment_status, 'unpaid');
+  assert.equal(Number(sub.body.data.amount), 336000); assert.equal(Number(sub.body.data.invoice.amount), 336000); assert.equal(sub.body.data.invoice.currency, 'XAF');
+  const [inv] = await models.sequelize.query('SELECT id, booking_id, amount, paid, currency FROM invoices WHERE booking_id=:b AND deleted_at IS NULL', { replacements: { b: sub.body.data.id }, type: 'SELECT' });
+  assert.ok(inv); assert.equal(Number(inv.booking_id), Number(sub.body.data.id)); assert.equal(Number(inv.amount), 336000); assert.equal(Number(inv.paid), 0); assert.equal(inv.currency, 'XAF');
+  assert.equal((await api('GET', '/customer/invoices', { token: A })).body.data.items.some((x) => Number(x.id) === Number(inv.id)), true);
+  const Wallets = require('../../src/services/Wallets'); const previousGate = process.env.ENFORCE_PAYMENT_GATE; process.env.ENFORCE_PAYMENT_GATE = '1';
+  const gate = await Wallets.gate(sub.body.data.id); assert.equal(gate.blocked, true); assert.match(gate.reason, /Payment required/);
+  const t = new Date();
+  await models.sequelize.query("INSERT INTO payments (number, invoice_id, customer_id, method, amount, fee, paid_on, status, created_at, updated_at) VALUES (:n,:i,(SELECT customer_id FROM invoices WHERE id=:i),'Cash',:a,0,:d,'Success',:t,:t)", { replacements: { n: `TXN-${Date.now()}`, i: inv.id, a: 336000, d: days(0), t } });
+  await require('../../src/services/Billing').recalc(await models.Invoice.findByPk(inv.id));
+  const [paid] = await models.sequelize.query('SELECT status, payment_status FROM bookings WHERE id=:b', { replacements: { b: sub.body.data.id }, type: 'SELECT' });
+  assert.equal(paid.status, 'Pending Approval'); assert.equal(paid.payment_status, 'Paid'); assert.equal((await Wallets.gate(sub.body.data.id)).blocked, false);
+  if (previousGate === undefined) delete process.env.ENFORCE_PAYMENT_GATE; else process.env.ENFORCE_PAYMENT_GATE = previousGate;
+  const retryPaid = await api('POST', `${path}/submit`, { token: A }); assert.equal(retryPaid.status, 200); assert.equal(retryPaid.body.data.invoice.status, 'Paid'); assert.equal(retryPaid.body.data.payment_status, 'paid');
+  const [preserved] = await models.sequelize.query('SELECT amount, paid FROM invoices WHERE booking_id=:b AND deleted_at IS NULL', { replacements: { b: sub.body.data.id }, type: 'SELECT' });
+  assert.equal(Number(preserved.amount), 336000); assert.equal(Number(preserved.paid), 336000);
 });
 
 test('unsupported routes and zero-price tariffs never create a booking', async () => {

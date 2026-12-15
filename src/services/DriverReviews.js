@@ -25,7 +25,9 @@ async function list({ kind, status, driver, limit = 200 } = {}) {
   if (driver) where.driver_id = Number(driver);
   const rows = await R.findAll({ where, order: [['id', 'DESC']], limit });
   const drivers = await Driver.findAll({ where: { id: { [Op.in]: [...new Set(rows.map((r) => r.driver_id))] } } });
-  return rows.map((r) => { const d = drivers.find((x) => x.id === r.driver_id); const data = J(r.data); return { id: r.id, kind: r.kind, status: r.status, driver_id: r.driver_id, driver: d ? `${d.name} (${d.code})` : '-', dispatch_id: r.dispatch_id, summary: summary(r.kind, data), files: (data.files || []).length, created_at: r.created_at, open: KINDS[r.kind].open.includes(r.status) }; });
+  const profiles = {}; for (const p of await R.findAll({ where: { kind: 'profile', driver_id: { [Op.in]: [...new Set(rows.map((r) => r.driver_id))] } }, order: [['id', 'ASC']] })) profiles[p.driver_id] = J(p.data);
+  const oldValue = (d, data, prof) => (data.old_value !== undefined ? data.old_value : (d && d[data.field] !== undefined && d[data.field] !== null ? d[data.field] : ((prof || {})[data.field] ?? null)));
+  return rows.map((r) => { const d = drivers.find((x) => x.id === r.driver_id); const data = J(r.data); return { id: r.id, kind: r.kind, status: r.status, driver_id: r.driver_id, driver: d ? `${d.name} (${d.code})` : '-', dispatch_id: r.dispatch_id, summary: r.kind === 'change_request' ? `${data.field}: ${oldValue(d, data, profiles[r.driver_id])} → ${data.new_value}` : summary(r.kind, data), ...(r.kind === 'change_request' ? { driver_code: d ? d.code : null, field: data.field, old_value: oldValue(d, data, profiles[r.driver_id]), new_value: data.new_value, reason: data.reason || null } : {}), files: (data.files || []).length, created_at: r.created_at, open: KINDS[r.kind].open.includes(r.status) }; });
 }
 function summary(kind, d) {
   const pick = d.type || d.category || d.field || d.reason || d.subject || d.description || d.event_type || '';
@@ -43,7 +45,7 @@ async function decide(id, decision, reason, actor) {
   const extra = { decided_by: actor ? actor.id : null, decided_at: new Date().toISOString(), ...(approve ? {} : { rejection_reason: reason }) };
 
   if (approve) {
-    if (r.kind === 'change_request') await applyChange(d, data);
+    if (r.kind === 'change_request') { const pr = await R.findOne({ where: { driver_id: d.id, kind: 'profile' }, order: [['id', 'DESC']] }); extra.old_value = d[data.field] !== undefined && d[data.field] !== null ? d[data.field] : ((pr && J(pr.data)[data.field]) ?? null); await applyChange(d, data); }
     if (r.kind === 'verification_submission') { if (d.user_id) await User.update({ partner_status: 'approved' }, { where: { id: d.user_id } }); }
     if (r.kind === 'deactivation') {
       if (await Dispatch.count({ where: { driver_id: d.id, status: 'Assigned' } })) throw Object.assign(new Error('The driver still has open trips. Reassign or complete them first.'), { status: 409 });

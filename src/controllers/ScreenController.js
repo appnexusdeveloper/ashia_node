@@ -101,16 +101,46 @@ class ScreenController {
     return res.render('screens/vehicles', { module: 'fleet', mod: m, slug: 'all-vehicles', screen: { ...s, title: 'Vehicle ' + row.plate }, dash: null, sid: row.id });
   }
 
+  /** New international booking, opened inside the International Freight menu (same booking wizard as Bookings & Requests). */
+  static async intlNewBooking(req, res, next) {
+    if (!require('../support/Access').can(req.user, 'bookings')) return res.status(403).render('auth/denied', { code: 403 });
+    const m = await Portal.module('international'); const s = await Portal.screen('bookings', 'international-booking');
+    if (!m || !s) return next(new HttpError(404, 'Page not found'));
+    return res.render('screens/bookings', { module: 'international', mod: m, slug: 'international-booking', screen: { ...s, title: 'New International Booking' }, dash: null, mode: 'list', sid: null });
+  }
+
+  /** International Agents: list screens, new-application form and agent/application detail (SPA in screens/agents.ejs; data from /admin/api/international-agents). */
+  static async agentsPage(req, res, next, mode) {
+    if (!require('../support/Access').can(req.user, 'agents')) return res.status(403).render('auth/denied', { code: 403 });
+    const { HttpError } = require('../utils/HttpError'); const slug = req.params.slug || 'agent-onboarding'; const id = req.params.id || '';
+    if (mode === 'detail' && !/^[0-9]+$/.test(id)) return next(new HttpError(404, 'Not found'));
+    const m = await Portal.module('agents'); const s = await Portal.screen('agents', slug); if (!m || !s) return next(new HttpError(404, 'Not found'));
+    return res.render('screens/agents', { module: 'agents', mod: m, slug, screen: s, dash: null, sid: id, mode });
+  }
+
+  static async vendorsPage(req, res, next) {
+    if (!require('../support/Access').can(req.user, 'vendors')) return res.status(403).render('auth/denied', { code: 403 });
+    const { HttpError } = require('../utils/HttpError'); const id=req.params.id||''; if(id&&!/^\d+$/.test(String(id)))return next(new HttpError(404,'Vendor not found'));
+    const m=await Portal.module('vendors'), slug='vendor-directory', s=await Portal.screen('vendors',slug); if(!m||!s)return next(new HttpError(404,'Not found'));
+    if(id){const [row]=await require('../models').sequelize.query('SELECT id FROM vendors WHERE id=:i AND deleted_at IS NULL',{replacements:{i:id},type:'SELECT'});if(!row)return next(new HttpError(404,'Vendor not found'));}
+    return res.render('screens/vendors',{module:'vendors',mod:m,slug,screen:s,dash:null,sid:id,mode:id?'detail':'list'});
+  }
+
   static async show(req, res) {
     const { module, screen } = req.params;
     const m = await Portal.module(module);
     let s = await Portal.screen(module, screen);
     abort_unless(m && s, 404);
+    if (module === 'payments' && screen === 'wallet-admin') return res.redirect('/admin/payments/wallets');
     if (module === 'customers') return res.render('screens/customers', { module, mod: m, slug: screen, screen: s, dash: null, mode: 'list', sid: null, auth_user: req.user });
     if (module === 'shipments') return res.render('screens/shipments', { module, mod: m, slug: screen, screen: s, dash: null, mode: 'list', sid: null });
     if (module === 'dispatch') return res.render('screens/dispatch', { module, mod: m, slug: screen, screen: s, dash: null, auth_user: req.user });
     if (module === 'bookings') return res.render('screens/bookings', { module, mod: m, slug: screen, screen: s, dash: null, mode: 'list', sid: null });
-    if (module === 'drivers' && !(screen === 'driver-reviews' && req.query.legacy)) return res.render('screens/driver-admin', { module, mod: m, slug: screen, screen: s, dash: null });
+    // The driver-reviews slug is part of the new Driver Administration SPA by default.
+    // Keep the older application review page available through its explicit legacy/apps switch.
+    if (module === 'drivers' && !(screen === 'driver-reviews' && (req.query.legacy === '1' || req.query.apps === '1'))) return res.render('screens/driver-admin', { module, mod: m, slug: screen, screen: s, dash: null });
+    if (module === 'agents') return res.render('screens/agents', { module, mod: m, slug: screen, screen: s, dash: null, sid: '', mode: 'list' });
+    if (module === 'vendors') return res.render('screens/vendors', { module, mod: m, slug: screen, screen: s, dash: null, sid: '', mode: 'list' });
     if (module === 'branches') return res.render('screens/branches', { module, mod: m, slug: screen, screen: s, dash: null, sid: null });
     if (module === 'fleet') return res.render('screens/vehicles', { module, mod: m, slug: screen, screen: s, dash: null, sid: null });
     if (module === 'transporters') return res.render('screens/fleet-partners', { module, mod: m, slug: screen, screen: s, dash: null });
@@ -166,6 +196,15 @@ class ScreenController {
       const tab = ['overview', 'bookings', 'shipments', 'payments', 'wallet', 'documents', 'activity'].includes(req.query.tab) ? req.query.tab : 'overview';
       return res.render('screens/customer-profile', { module, mod: m, slug: screen, screen: s, dash, data: await require('../services/CustomerProfile').load(Number(req.query.customer) || 0), tab });
     }
+    if (module === 'master' && screen === 'currencies') {
+      return res.render('screens/currencies', { module, mod: m, slug: screen, screen: s, dash, cur: await require('./CurrencyAdminController').page() });
+    }
+    if (module === 'master' && screen === 'partner-options') {
+      return res.render('screens/partner-options', { module, mod: m, slug: screen, screen: s, dash, opt: await require('./PartnerOptionsAdminController').page(req.query) });
+    }
+    if (module === 'master' && screen === 'push-notifications') {
+      return res.render('screens/push-admin', { module, mod: m, slug: screen, screen: s, dash, push: await require('./PushAdminController').page(), q: req.query });
+    }
     if (module === 'customers' && screen === 'kyc-verification') {
       const out = await require('../services/CustomerKyc').list({ status: req.query.status, search: req.query.search });
       return res.render('screens/kyc-review', { module, mod: m, slug: screen, screen: s, dash, rows: out.rows, counts: out.counts, q: req.query });
@@ -173,6 +212,11 @@ class ScreenController {
     if (module === 'drivers' && screen === 'driver-reviews') {
       const Reviews = require('../services/DriverReviews');
       return res.render('screens/driver-reviews', { module, mod: m, slug: screen, screen: s, dash, rows: await Reviews.list({ kind: req.query.kind, status: req.query.status }), kinds: Object.keys(Reviews.KINDS), q: req.query, payouts: await Reviews.payouts(), partnerRows: await require('../services/PartnerReviews').list({ status: req.query.pstatus }), drivers: Object.fromEntries((await require('../models').Driver.findAll({ attributes: ['id', 'name'] })).map((d) => [d.id, d.name])) });
+    }
+    if (module === 'global-ops' && screen === 'live-tracking') {
+      // The "Shipments Near You" list shows real active shipments (their last reported location), not fixed demo rows.
+      const items = await require('../services/GlobalOpsLive').nearbyItems();
+      s = { ...s, blocks: (s.blocks || []).map((b) => (b.t === 'alerts' ? { ...b, title: 'Active Shipments', items } : b)) };
     }
     return res.render('screens/page', { module, mod: m, slug: screen, screen: s, dash, payment_mode: module === 'payments' ? require('../support/PaymentMode').mode() : null });
   }

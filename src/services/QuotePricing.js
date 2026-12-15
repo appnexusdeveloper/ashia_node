@@ -11,17 +11,19 @@ const VAT = 19.25;
 
 /** Quotes a customer is waiting on (Pending / Under Review), plus ones already sent that can be re-priced. */
 async function list() {
-  const rows = await q("SELECT t.id, t.number, t.status, t.service, t.route, t.amount, t.currency, t.valid_until, t.booking_id, t.lines, t.created_at, c.name customer, b.number booking_no, b.service booking_service, b.scope booking_scope, b.mode booking_mode, b.currency booking_currency FROM quotations t LEFT JOIN customers c ON c.id = t.customer_id LEFT JOIN bookings b ON b.id = t.booking_id WHERE t.deleted_at IS NULL AND t.status IN ('Pending', 'Under Review', 'Approved') ORDER BY CASE WHEN t.status = 'Approved' THEN 1 ELSE 0 END, t.id DESC LIMIT 100");
+  const rows = await q("SELECT t.id, t.number, t.status, t.service, t.route, t.amount, t.currency, t.valid_until, t.booking_id, t.lines, t.created_at, c.name customer, b.number booking_no, b.service booking_service, b.scope booking_scope, b.mode booking_mode, b.currency booking_currency FROM quotations t LEFT JOIN customers c ON c.id = t.customer_id LEFT JOIN bookings b ON b.id = t.booking_id WHERE t.deleted_at IS NULL AND t.workflow IS NULL AND t.status IN ('Pending', 'Under Review', 'Approved') ORDER BY CASE WHEN t.status = 'Approved' THEN 1 ELSE 0 END, t.id DESC LIMIT 100");
   const out = [];
   for (const r of rows) {
-    const l = parse(r.lines); let offer = null;
+    const l = parse(r.lines); let offer = null; let revision = null;
     if (r.status === 'Under Review') {   // a customer counter-offer is the last event, after the last staff quote
       const ev = await q("SELECT kind, amount, note, created_at FROM quote_events WHERE quotation_id=:i AND kind IN ('negotiate','quote') ORDER BY id DESC LIMIT 1", { i: r.id });
       if (ev[0] && ev[0].kind === 'negotiate') offer = { amount: Number(ev[0].amount) || 0, message: ev[0].note || '', at: ev[0].created_at };
+      const rv = await q("SELECT kind, note, created_at FROM quote_events WHERE quotation_id=:i AND kind IN ('revision','negotiate','quote') ORDER BY id DESC LIMIT 1", { i: r.id });
+      if (rv[0] && rv[0].kind === 'revision') revision = { note: rv[0].note || '', at: rv[0].created_at };   // the customer asked for changes (no counter-offer)
     }
     const cargo = l.cargo && ['Project & Heavy Lift', 'Specialised & Hazardous', 'Bulk Cargo'].includes(r.booking_service) ? { ...l.cargo, weight_kg: null } : (l.cargo || null);   // quote-only bookings: the kg is server-derived, not entered by the customer
     const FS = require('./FreightAdminSync'); const vat = l.vat_rate !== undefined && l.vat_rate !== null ? Number(l.vat_rate) : FS.defaultVatRate({ scope: r.booking_scope, mode: r.booking_mode });
-    out.push({ ...r, amount: Number(r.amount) || 0, cargo, line_items: l.line_items || [], offer, default_vat_rate: vat, customer_status: FS.quoteLabel(r.status === 'Approved' ? 'Approved' : r.status) });
+    out.push({ ...r, amount: Number(r.amount) || 0, cargo, line_items: l.line_items || [], offer, revision, default_vat_rate: vat, customer_status: FS.quoteLabel(r.status === 'Approved' ? 'Approved' : r.status) });
   }
   return out;
 }
@@ -30,6 +32,7 @@ async function list() {
 async function price(id, body, user) {
   const r = await one('SELECT * FROM quotations WHERE id=:i AND deleted_at IS NULL', { i: id });
   if (!r) throw err(404, 'Quote not found.');
+  if (r.workflow) throw err(409, 'This quotation is managed by the pricing engine (Pricing > Quotation Approval); it cannot be re-priced here.');
   if (!['Pending', 'Under Review', 'Approved'].includes(r.status)) throw err(409, `A ${String(r.status).toLowerCase()} quote cannot be priced.`);
   const errs = {};
   const n = (k, req) => {
@@ -41,13 +44,13 @@ async function price(id, body, user) {
   const base = n('base', true); const fuel = n('fuel'); const handling = n('handling');
   if (!errs.base && !(base > 0)) errs.base = ['Base freight must be greater than zero.'];
   const sub = base + fuel + handling;
-  const FS = require('./FreightAdminSync'); const bk = r.booking_id ? await one('SELECT id, number, scope, mode FROM bookings WHERE id=:i', { i: r.booking_id }) : null;
+  const FS = require('./FreightAdminSync'); const bk = r.booking_id ? await one('SELECT * FROM bookings WHERE id=:i', { i: r.booking_id }) : null;
   const rate = body.vat_rate === undefined || body.vat_rate === '' ? FS.defaultVatRate(bk) : Number(body.vat_rate);
   if (!(rate >= 0 && rate <= 100)) errs.vat_rate = ['The VAT rate must be between 0 and 100.'];
   const tax = body.tax === undefined || body.tax === '' ? Math.round(sub * rate / 100) : n('tax');
   const days = body.valid_days === undefined || body.valid_days === '' ? 7 : Number(body.valid_days);
   if (!Number.isInteger(days) || days < 1 || days > 90) errs.valid_days = ['Validity must be between 1 and 90 days.'];
-  const cur = (str(body.currency) || r.currency || 'XAF').toUpperCase(); if (!/^[A-Z]{3}$/.test(cur)) errs.currency = ['3-letter currency code required.'];
+  let cur = (str(body.currency) || '').toUpperCase(); try { cur = require('../support/CurrencyRule').forBooking(bk ? { ...bk, currency: bk.currency || r.currency } : { currency: r.currency, origin: r.route }, cur).currency; } catch (e) { if (e.fieldErrors) Object.assign(errs, e.fieldErrors); else throw e; }
   if (Object.keys(errs).length) throw err(422, 'The given data was invalid.', errs);
   const total = sub + tax; const t = new Date(); const valid = new Date(Date.now() + days * 86400000).toISOString().slice(0, 10);
   const lines = parse(r.lines);
@@ -65,6 +68,7 @@ async function price(id, body, user) {
 /** Staff answer to a customer counter-offer: accept (the offered amount becomes the quote) or reject (the quoted price stands). Reprice goes through price(). */
 async function respondOffer(id, body, user) {
   const r = await one('SELECT * FROM quotations WHERE id=:i AND deleted_at IS NULL', { i: id }); if (!r) throw err(404, 'Quote not found.');
+  if (r.workflow) throw err(409, 'This quotation is managed by the pricing engine.');
   if (r.status !== 'Under Review') throw err(409, 'There is no open counter-offer on this quote.');
   const [ev] = await q("SELECT kind, amount, note FROM quote_events WHERE quotation_id=:i AND kind IN ('negotiate','quote') ORDER BY id DESC LIMIT 1", { i: id });
   if (!ev || ev.kind !== 'negotiate') throw err(409, 'There is no open counter-offer on this quote.');

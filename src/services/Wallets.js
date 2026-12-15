@@ -77,11 +77,12 @@ async function list({ search = '', owner_type = '', page = 1, per = 30 } = {}) {
 const enforced = () => process.env.ENFORCE_PAYMENT_GATE !== '0';
 /** Booking payment gate: unpaid bookings cannot be approved / given a shipment unless finance put them on credit. Enforced unless ENFORCE_PAYMENT_GATE=0. */
 async function gate(bookingId, t) {
-  const [b] = await q('SELECT id, number, amount, on_credit FROM bookings WHERE id=:i', { i: bookingId }, t); if (!b) return { required: false, balance_due: 0, blocked: false };
+  const [b] = await q('SELECT id, number, amount, on_credit, source FROM bookings WHERE id=:i', { i: bookingId }, t); if (!b) return { required: false, balance_due: 0, blocked: false };
   const [p] = await q('SELECT COALESCE(SUM(i.paid),0) paid FROM invoices i WHERE i.booking_id=:i AND i.deleted_at IS NULL', { i: bookingId }, t);
   const total = num(b.amount); const due = Math.max(0, total - num(p.paid)); const on = b.on_credit === true || b.on_credit === 1;
   const enforce = enforced();
-  const required = total > 0 && due > 0 && !on;
+  const marketplace = b.source === 'marketplace'; /* an awarded marketplace load already has its price fixed by the award: no up-front payment gate */
+  const required = total > 0 && due > 0 && !on && !marketplace;
   return { required, balance_due: due, on_credit: on, blocked: enforce && required, reason: required ? `Payment required before this booking can move on: ${due} XAF is still due (or an admin must mark it "On credit").` : null };
 }
 async function assertPaid(bookingId, t) { const g = await gate(bookingId, t); if (g.blocked) throw err(409, g.reason); return g; }

@@ -81,6 +81,9 @@ route('GET', '/admin/export/screen/{module}/{screen}', 'export.screen', ...A, bi
 route('POST', '/admin/block', 'block.save', ...A, ensureAbility('write'), bind(DataController, 'block'));
 route('POST', '/admin/action', 'action.log', ...A, bind(DataController, 'action'));
 route('POST', '/admin/toggle', 'toggle', ...A, ensureAbility('admin'), bind(DataController, 'toggle'));
+// International Agents JSON API: mounted before the generic /admin/api/{ds} dataset route (its root listing would otherwise be shadowed)
+router.use('/admin/api/international-agents', require('./intlAgents'));
+router.use('/admin/api/vendors', require('./vendors'));
 route('GET', '/admin/api/{ds}/options', 'api.options', ...A, bind(DatasetController, 'options'));
 route('GET', '/admin/api/{ds}', 'api.index', ...A, bind(DatasetController, 'index'));
 // Route::prefix('workflow')->name('workflow.')
@@ -90,6 +93,16 @@ route('GET', '/admin/kyc-documents/{id}/file', 'kyc.file', ...A, bind(require('.
 route('POST', '/admin/kyc-documents/{id}/decision', 'kyc.decide', ...A, ensureAbility('write'), bind(require('../controllers/KycReviewController'), 'decide'));
 route('POST', '/admin/partner-reviews/{id}/decision', 'partner.reviews.decide', ...A, ensureAbility('write'), bind(require('../controllers/DriverReviewController'), 'partnerDecide'));
 route('POST', '/admin/driver-reviews/{id}/decision', 'driver.reviews.decide', ...A, ensureAbility('write'), bind(require('../controllers/DriverReviewController'), 'decide'));
+route('GET', '/admin/master/currencies/data', 'currency.data', ...A, bind(require('../controllers/CurrencyAdminController'), 'list'));
+route('GET', '/admin/master/currencies/{code}/history', 'currency.history', ...A, bind(require('../controllers/CurrencyAdminController'), 'history'));
+route('POST', '/admin/master/currencies/save', 'currency.save', ...A, ensureAbility('write'), bind(require('../controllers/CurrencyAdminController'), 'save'));
+route('POST', '/admin/master/currencies/base', 'currency.base', ...A, ensureAbility('write'), bind(require('../controllers/CurrencyAdminController'), 'base'));
+route('POST', '/admin/master/partner-options/save', 'partner.options.save', ...A, ensureAbility('write'), bind(require('../controllers/PartnerOptionsAdminController'), 'save'));
+route('POST', '/admin/master/partner-options/{id}/disable', 'partner.options.disable', ...A, ensureAbility('write'), bind(require('../controllers/PartnerOptionsAdminController'), 'remove'));
+route('GET', '/admin/push/devices', 'push.devices', ...A, bind(require('../controllers/PushAdminController'), 'devices'));
+route('POST', '/admin/push/settings', 'push.settings', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'saveSettings'));
+route('POST', '/admin/push/test-token', 'push.test.token', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'testToken'));
+route('POST', '/admin/push/test', 'push.test', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'test'));
 route('POST', '/admin/workflow/bookings', 'workflow.booking.store', ...A, bind(WorkflowController, 'storeBooking'));
 route('POST', '/admin/workflow/bookings/{booking}/approve', 'workflow.booking.approve', ...A, bind(WorkflowController, 'approveBooking'));
 route('GET', '/admin/workflow/dispatch/ready', 'workflow.dispatch.ready', ...A, bind(WorkflowController, 'readyForDispatch'));
@@ -113,6 +126,27 @@ route('GET', '/admin/orders-api/documents/{id}/file', 'ord.doc.file', ...A, SO.d
 route('GET', '/admin/orders-api/business/customers', 'ord.biz.customers', ...A, SO.listProfiles);
 route('POST', '/admin/orders-api/business/customers', 'ord.biz.customer.create', ...A, SO.businessCustomer);
 route('PUT', '/admin/orders-api/business/customers/{id}', 'ord.biz.customer.update', ...A, SO.updateProfile);
+route('GET', '/admin/orders-api/business/customers/{id}', 'ord.biz.customer.get', ...A, SO.profileDetail);
+route('POST', '/admin/orders-api/business/customers/{id}/status', 'ord.biz.customer.status', ...A, SO.profileStatus);
+route('POST', '/admin/orders-api/business/customers/{id}/credit', 'ord.biz.customer.credit', ...A, SO.profileCredit);
+route('GET', '/admin/orders-api/business/categories', 'ord.biz.cat.list', ...A, SO.bizCategories);
+route('POST', '/admin/orders-api/business/categories', 'ord.biz.cat.create', ...A, SO.bizCategorySave);
+route('POST', '/admin/orders-api/business/categories/{id}', 'ord.biz.cat.update', ...A, SO.bizCategorySave);
+route('GET', '/admin/orders-api/business/customers/{id}/contacts', 'ord.biz.contact.list', ...A, SO.bizContacts);
+route('POST', '/admin/orders-api/business/customers/{id}/contacts', 'ord.biz.contact.add', ...A, SO.bizContactSave);
+route('POST', '/admin/orders-api/business/customers/{id}/contacts/{child}', 'ord.biz.contact.update', ...A, SO.bizContactSave);
+route('POST', '/admin/orders-api/business/customers/{id}/contacts/{child}/delete', 'ord.biz.contact.delete', ...A, SO.bizContactDelete);
+route('GET', '/admin/orders-api/business/customers/{id}/addresses', 'ord.biz.addr.list', ...A, SO.bizAddresses);
+route('POST', '/admin/orders-api/business/customers/{id}/addresses', 'ord.biz.addr.add', ...A, SO.bizAddressSave);
+route('POST', '/admin/orders-api/business/customers/{id}/addresses/{child}', 'ord.biz.addr.update', ...A, SO.bizAddressSave);
+route('POST', '/admin/orders-api/business/customers/{id}/addresses/{child}/delete', 'ord.biz.addr.delete', ...A, SO.bizAddressDelete);
+route('GET', '/admin/orders-api/business/customers/{id}/documents', 'ord.biz.doc.list', ...A, SO.bizDocuments);
+route('POST', '/admin/orders-api/business/customers/{id}/documents', 'ord.biz.doc.add', ...A, SO.bizDocumentAdd);
+route('POST', '/admin/orders-api/business/documents/{doc}/verify', 'ord.biz.doc.verify', ...A, SO.bizDocumentVerify);
+route('GET', '/admin/orders-api/business/documents/{doc}/file', 'ord.biz.doc.file', ...A, SO.bizDocumentFile);
+route('GET', '/admin/orders-api/business/reports', 'ord.biz.reports', ...A, SO.bizReport);
+route('GET', '/admin/orders-api/business/reminders', 'ord.biz.reminders', ...A, SO.bizReminders);
+route('POST', '/admin/orders-api/business/reminders/send', 'ord.biz.reminders.send', ...A, SO.bizRemind);
 route('GET', '/admin/orders-api/transport', 'ord.tr.list', ...A, SO.listTransport);
 route('POST', '/admin/orders-api/transport', 'ord.tr.create', ...A, SO.createTransport);
 route('GET', '/admin/orders-api/transport/{id}', 'ord.tr.get', ...A, SO.getTransport);
@@ -200,6 +234,7 @@ route('GET', '/admin/marketplace/load-awards/{id}', 'marketplace.award', ...A, M
 // International Freight: JSON API + list / new / detail / edit pages (registered before the generic /admin/{module}/{screen})
 router.use('/admin/api/international-freight', require('./intlFreight'));
 const IP = (mode) => (req, res, next) => ScreenController.intlPage(req, res, next, mode);
+route('GET', '/admin/international/new-booking', 'intl.newbooking', ...A, (req, res, next) => ScreenController.intlNewBooking(req, res, next));
 route('GET', '/admin/international/{slug}', 'intl.list', ...A, IP('list'));
 route('GET', '/admin/international/{slug}/new', 'intl.create', ...A, ensureAbility('write'), IP('create'));
 route('GET', '/admin/international/{slug}/{id}', 'intl.show', ...A, IP('detail'));
@@ -209,6 +244,10 @@ route('GET', '/admin/trade/order/{id}', 'trade.order', ...A, IE('order'));
 route('GET', '/admin/trade/shipment/{id}', 'trade.shipment', ...A, IE('shipment'));
 // Branches & Regions: JSON API + detail page (registered before the generic /admin/{module}/{screen})
 router.use('/admin/branches-api', require('./branchOps'));
+// International Agents: JSON API + detail/new pages (before the generic /admin/{module}/{screen})
+route('GET', '/admin/agents/agent-onboarding/new', 'agents.new', ...A, (req, res, next) => ScreenController.agentsPage(req, res, next, 'new'));
+route('GET', '/admin/agents/{slug}/{id}', 'agents.show', ...A, (req, res, next) => ScreenController.agentsPage(req, res, next, 'detail'));
+route('GET', '/admin/vendors/vendor-directory/{id}', 'vendors.show', ...A, (req, res, next) => ScreenController.vendorsPage(req, res, next));
 route('GET', '/admin/branches/branch-directory/{id}', 'branches.show', ...A, (req, res, next) => ScreenController.branchPage(req, res, next));
 route('GET', '/admin/search', 'search', ...A, bind(ScreenController, 'search'));
 route('GET', '/admin/notifications/read', 'notifications.read', ...A, async (req, res) => {
@@ -227,6 +266,7 @@ route('GET', '/admin/notifications/read', 'notifications.read', ...A, async (req
   if (safe(q.m) && safe(q.s)) return res.redirect(`/admin/${q.m}/${q.s}`);
   return res.redirect('/admin/dashboard/business-alerts');
 });
+route('GET', '/admin', 'admin.root', (req, res) => res.redirect('/admin/dashboard'));
 route('GET', '/admin/dashboard', 'dashboard', ...A, bind(ScreenController, 'dashboard'));
 route('GET', '/admin/{module}', 'module', ...A, bind(ScreenController, 'module'));
 route('GET', '/admin/{module}/{screen}', 'screen', ...A, bind(ScreenController, 'show'));

@@ -43,7 +43,9 @@ test('admin approves/rejects transporter submissions with real effects', async (
   await decide(doc.id, { decision: 'reject', reason: '' }); assert.equal((await doc.reload()).status, 'pending_review');                    // reason required
   await decide(doc.id, { decision: 'reject', reason: 'Expired policy' }); assert.equal((await doc.reload()).status, 'rejected'); assert.equal(doc.data.rejection_reason, 'Expired policy');
   await decide(doc.id, { decision: 'approve', reason: '' }); assert.equal((await doc.reload()).status, 'rejected');                          // cannot re-decide
-  const reg = await rec('registration'); await decide(reg.id, { decision: 'approve', reason: '' });
+  const reg = await rec('registration'); await tr.update({ country: null, city: null, state: null });
+  await decide(reg.id, { decision: 'approve', reason: '' }); assert.equal((await reg.reload()).status, 'pending_review', 'no approval without country, city and state'); assert.notEqual((await tr.reload()).status, 'Active');
+  await tr.update({ country: 'Cameroon', city: 'Douala', state: 'Littoral' }); await decide(reg.id, { decision: 'approve', reason: '' });
   assert.equal((await reg.reload()).status, 'approved'); assert.equal((await tr.reload()).status, 'Active'); assert.equal((await usr.reload()).partner_status, 'approved');
   const pa = await rec('payout_account'); await decide(pa.id, { decision: 'approve', reason: '' }); assert.equal((await pa.reload()).data.verification, 'verified');
   r = await post(`/admin/partner-reviews/${pa.id}/decision`, { decision: 'reject', reason: 'x' }); assert.ok([403, 419].includes(r.status), `csrf blocked (${r.status})`);

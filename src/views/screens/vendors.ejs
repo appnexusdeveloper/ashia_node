@@ -1,0 +1,10 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs">Home <span>/</span> <%= mod.title %> <span>/</span> <b><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p><%= screen.desc || 'Manage vendor onboarding, contracts, service levels and performance.' %></p></div><div class="ph-actions" id="vendor-actions"></div></div>
+<link rel="stylesheet" href="/vendors/vendors.css?v=3">
+<div id="vendor-root" data-screen="<%= slug %>" data-id="<%= sid || '' %>" data-token="<%= csrf_token() %>"><div class="vendor-loading">Loading vendor records…</div></div>
+<div id="vendor-modal" class="vendor-modal" hidden></div><div id="vendor-toast" class="vendor-toast"></div>
+<script src="/vendors/vendors.js?v=4"></script>
+<% __output = end(__output) %>

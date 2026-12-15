@@ -124,7 +124,8 @@ function validate(b, draft) {
     if (String(p.city || '').trim().toLowerCase() === String(d.city || '').trim().toLowerCase() && String(p.country || '') === String(d.country || '') && String(p.address || '').trim().toLowerCase() === String(d.address || '').trim().toLowerCase()) e['delivery.address'] = 'Pickup and delivery locations must differ.';
   }
   if (type === 'Domestic Freight') {
-    for (const [k, pe] of [['pickup', p], ['delivery', d]]) if (pe.country && pe.country !== C.DOMESTIC_COUNTRY) e[k + '.country'] = `Domestic bookings are limited to ${C.DOMESTIC_COUNTRY}.`;
+    const domCountry = b.source === 'marketplace' && p.country && p.country === d.country ? p.country : C.DOMESTIC_COUNTRY; /* a marketplace load keeps its own country; other bookings stay limited to the home country */
+    for (const [k, pe] of [['pickup', p], ['delivery', d]]) if (pe.country && pe.country !== domCountry) e[k + '.country'] = `Domestic bookings are limited to ${domCountry}.`;
     if (b.transport_mode && !draft && b.transport_mode !== 'Road' && b.transport_mode !== 'Rail') e.transport_mode = 'Domestic freight moves by road or rail.';
   }
   if (type === 'International Freight' && !draft) {
@@ -317,18 +318,28 @@ S.list = async (qs = {}) => {
   const order = `${SORT[qs.sort] || 'b.id'} ${String(qs.dir).toLowerCase() === 'asc' ? 'ASC' : 'DESC'}, b.id DESC`; const where = w.join(' AND ');
   const total = Number((await one(`SELECT COUNT(*) n ${BASE} WHERE ${where}`, r)).n);
   const data = await rows(`SELECT ${COLS} ${BASE} WHERE ${where} ORDER BY ${order} LIMIT ${size} OFFSET ${(page - 1) * size}`, r);
-  for (const x of data) x.booking_type_label = x.service_label && (x.service_label === 'Air Freight' || x.service_label === 'Sea Freight') ? x.service_label : x.booking_type;   // same service name as the detail header
+  for (const x of data) x.booking_type_label = x.service_label && /^(Domestic )?(Air|Sea) Freight$/.test(x.service_label) ? x.service_label : x.booking_type;   // same service name as the detail header
   return { rows: data, total, page, size, pages: Math.max(1, Math.ceil(total / size)) };
 };
 S.pendingApproval = async (qs = {}) => S.list({ ...qs, pending_approval: 1 });
 
 // ───────────── single booking
 async function paymentSnapshot(t, b) {
-  const inv = await rows(`SELECT i.id, i.number, i.amount, i.paid, i.shipment_id FROM invoices i JOIN shipments s ON s.id = i.shipment_id WHERE s.booking_id = :id AND i.deleted_at IS NULL ORDER BY i.id`, { id: b.id }, t).then((l) => l.map((i) => ({ ...i, status: num(i.paid) >= num(i.amount) && num(i.amount) > 0 ? 'Paid' : num(i.paid) > 0 ? 'Partially Paid' : 'Unpaid' })));
+  const inv = await rows(`SELECT DISTINCT i.id, i.number, i.amount, i.paid, i.shipment_id FROM invoices i LEFT JOIN shipments s ON s.id = i.shipment_id WHERE (i.booking_id = :id OR s.booking_id = :id) AND i.deleted_at IS NULL ORDER BY i.id`, { id: b.id }, t).then((l) => l.map((i) => ({ ...i, status: num(i.paid) >= num(i.amount) && num(i.amount) > 0 ? 'Paid' : num(i.paid) > 0 ? 'Partially Paid' : 'Unpaid' })));
   const pay = inv.length ? await rows(`SELECT p.number, p.invoice_id, p.method, p.amount, p.paid_on, p.status FROM payments p WHERE p.invoice_id IN (${inv.map((i) => Number(i.id)).join(',')}) ORDER BY p.id`, {}, t).catch(() => []) : [];
   const amount = inv.reduce((s, i) => s + num(i.amount), 0); const paid = inv.reduce((s, i) => s + num(i.paid), 0);
   let status = b.payment_status; if (!['Refund Pending', 'Refunded'].includes(status) && inv.length) status = paid >= amount && amount > 0 ? 'Paid' : paid > 0 ? 'Partially Paid' : 'Unpaid';
-  return { invoices: inv, payments: pay, invoiced: r2(amount), paid: r2(paid), status };
+  // price, balance and the "On credit" release (who / when / why: the reason is kept in the booking history)
+  const pr = await one('SELECT total, currency FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id: b.id, c: true }, t).catch(() => null);
+  const total = r2(num(pr && pr.total, num(b.amount))); const currency = String(b.currency || (pr && pr.currency) || 'XAF').toUpperCase();
+  const onCredit = b.on_credit === true || b.on_credit === 1;
+  const who = onCredit && b.on_credit_by ? await one('SELECT id, name FROM users WHERE id = :i', { i: b.on_credit_by }, t).catch(() => null) : null;
+  const why = onCredit ? await one("SELECT remarks FROM booking_status_history WHERE booking_id = :id AND action = 'Marked on credit' ORDER BY id DESC", { id: b.id }, t).catch(() => null) : null;
+  const priced = total > 0 && !['Rejected', 'Cancelled', 'Draft'].includes(normStatus(b.status));
+  return { invoices: inv, payments: pay, invoiced: r2(amount), paid: r2(paid), status,
+    total, balance: r2(Math.max(0, total - paid)), currency,
+    on_credit: onCredit, on_credit_by: b.on_credit_by || null, on_credit_by_name: who ? who.name : null, on_credit_at: b.on_credit_at || null, on_credit_reason: why ? why.remarks : null,
+    needs_invoice: priced && !inv.length && !['international'].includes(b.scope || '') };   // priced but nothing invoiced yet: staff can create the invoice
 }
 /** Staff view of a booking's documents: staff uploads (booking_documents) plus the files the customer uploaded in the app (freight_documents, ids "f<id>"). */
 const FSTATUS = { approved: 'Verified', verified: 'Verified', accepted: 'Verified', rejected: 'Rejected', pending: 'Pending' };
@@ -352,6 +363,14 @@ S.get = async (id, c) => {
   const b = await one(`SELECT b.*, ${S.TYPE_SQL} booking_type_v, ${S.DATE_SQL} booking_date_v, ${S.MODE_SQL} transport_mode_v, ${S.LABEL_SQL} service_label, c.code customer_code, c.name customer_name, c.phone customer_phone, c.city customer_city, c.kyc_status customer_kyc, u.name created_by_name ${BASE} WHERE b.id = :id AND b.deleted_at IS NULL`, { id });
   if (!b) throw err(404, 'Booking not found.');
   b.status = normStatus(b.status); b.booking_type = b.booking_type_v; b.booking_date = b.booking_date_v; b.transport_mode = b.transport_mode_v; b.booking_type_label = b.service_label && require('./FreightAdminSync').isFreight(b) ? b.service_label : b.booking_type; if (!b.service_type && require('./FreightAdminSync').isFreight(b)) b.service_type = b.service_label; delete b.transport_mode_v; delete b.booking_type_v; delete b.booking_date_v;
+  { const FS0 = require('./FreightAdminSync'); b.freight_info = await FS0.syncDetails(b);
+    if (b.freight_info) {   // everything the customer app sent, plus the 4 (category-dependent) required documents with their upload status
+      const FC = require('../support/FreightConfig'); const dd = js(b.details) || {};
+      const up = await rows("SELECT id, doc_type, original_name, status, created_at FROM freight_documents WHERE owner_type = 'booking' AND owner_id = :id AND deleted_at IS NULL ORDER BY id DESC", { id: b.id }).catch(() => []);
+      Object.assign(b.freight_info, { mode: b.mode, scope: b.scope, pickup_date: b.pickup_date, weight_kg: b.weight_kg, packages: dd.packages || b.total_packages || null, container_size: dd.container_size || null, port_of_loading: dd.port_of_loading || null, port_of_discharge: dd.port_of_discharge || null,
+        transit_country: dd.transit_country || null, final_destination_country: dd.final_destination_country || null, category: (FC.CATEGORIES[dd.category] || {}).label || dd.category || null,
+        required_documents: FC.docList(FC.requiredDocs({ scope: b.scope, mode: b.mode, trade_type: b.trade_type, category: dd.category })).map((r) => { const f = up.find((x) => x.doc_type === r.id); return { id: r.id, label: r.label, uploaded: !!f, status: f ? f.status : 'Not uploaded', file: f ? f.original_name : null, uploaded_at: f ? f.created_at : null }; }) });
+    } }
   const a = await assess(id); const ps = await paymentSnapshot(null, b);
   const lq = await one('SELECT id, number, status, amount FROM quotations WHERE booking_id = :id AND deleted_at IS NULL ORDER BY id DESC', { id });
   if (lq) { b.quotation_id = b.quotation_id || lq.id; b.quotation_number = lq.number; b.quotation_status = lq.status; b.quoted_amount = lq.amount; }
@@ -412,9 +431,15 @@ async function writeChildren(t, id, b) {
       if (wh.status !== 'Operational') throw err(422, `${wh.name} is ${wh.status}; only operational warehouses can be linked.`, { [`${type.toLowerCase()}.warehouse_id`]: 'Warehouse is not operational.' });
     }
     const v = { id, type, name: str(p.name, 160), co: str(p.company, 160), ph: str(p.phone, 40), em: str(p.email, 160), country: str(p.country, 60), state: str(p.state, 80), city: str(p.city, 80), addr: str(p.address), pc: str(p.postal_code, 20), sd: ymd(p.scheduled_date || (type === 'Pickup' ? b.pickup_date : type === 'Delivery' ? b.expected_delivery_date : null)), st: str(p.time || p.scheduled_time, 10), ins: str(p.instructions, 500), tax: str(p.tax_id, 60), port: str(p.port, 120), wh: p.warehouse_id || null, at };
-    const ex = await one('SELECT id FROM booking_addresses WHERE booking_id = :id AND type = :type', v, t);
-    if (ex) await run('UPDATE booking_addresses SET name=:name, company=:co, phone=:ph, email=:em, country=:country, state=:state, city=:city, address=:addr, postal_code=:pc, scheduled_date=:sd, scheduled_time=:st, instructions=:ins, tax_id=:tax, port=:port, warehouse_id=:wh, updated_at=:at WHERE id=:eid', { ...v, eid: ex.id }, t);
-    else await run('INSERT INTO booking_addresses (booking_id, type, name, company, phone, email, country, state, city, address, postal_code, scheduled_date, scheduled_time, instructions, tax_id, port, warehouse_id, created_at, updated_at) VALUES (:id,:type,:name,:co,:ph,:em,:country,:state,:city,:addr,:pc,:sd,:st,:ins,:tax,:port,:wh,:at,:at)', v, t);
+    const ex = await one('SELECT id, latitude FROM booking_addresses WHERE booking_id = :id AND type = :type', v, t);
+    // map point: staff-entered coordinates win; otherwise look the address up (port / geocoder / city estimate) when the row has none yet
+    const GP = require('./GeoPoints'); let pt = null; const key = type.toLowerCase();
+    if ((p.latitude !== undefined && p.latitude !== null && p.latitude !== '') || (p.longitude !== undefined && p.longitude !== null && p.longitude !== '')) {
+      try { pt = { ...GP.parse(p.latitude, p.longitude), source: 'manual' }; } catch (e) { throw err(422, `${type} coordinates are invalid.`, { [`${key}.latitude`]: (e.errors && (e.errors.lat || e.errors.lng) || ['Invalid coordinates.'])[0] }); }
+    } else if (!ex || ex.latitude == null) pt = await GP.geocode({ address: v.addr, city: v.city, state: v.state, country: v.country, port: p.port }).catch(() => null);
+    v.la = pt ? pt.lat : null; v.lo = pt ? pt.lng : null; v.gs = pt ? pt.source : null;
+    if (ex) await run('UPDATE booking_addresses SET latitude=COALESCE(:la, latitude), longitude=COALESCE(:lo, longitude), geo_source=COALESCE(:gs, geo_source), name=:name, company=:co, phone=:ph, email=:em, country=:country, state=:state, city=:city, address=:addr, postal_code=:pc, scheduled_date=:sd, scheduled_time=:st, instructions=:ins, tax_id=:tax, port=:port, warehouse_id=:wh, updated_at=:at WHERE id=:eid', { ...v, eid: ex.id }, t);
+    else await run('INSERT INTO booking_addresses (booking_id, type, name, company, phone, email, country, state, city, address, postal_code, scheduled_date, scheduled_time, instructions, tax_id, port, warehouse_id, latitude, longitude, geo_source, created_at, updated_at) VALUES (:id,:type,:name,:co,:ph,:em,:country,:state,:city,:addr,:pc,:sd,:st,:ins,:tax,:port,:wh,:la,:lo,:gs,:at,:at)', v, t);
   }
   const g = b.cargo || {}; const cv = { id, d: str(g.description), cat: str(g.category || b.cargo_category, 60), pk: Math.max(1, Math.round(num(g.packages, 1))), w: num(g.weight), wu: ['kg', 't', 'lb'].includes(g.weight_unit) ? g.weight_unit : 'kg', l: g.length === '' ? null : g.length ?? null, wd: g.width === '' ? null : g.width ?? null, h: g.height === '' ? null : g.height ?? null, du: ['cm', 'm', 'in'].includes(g.dim_unit) ? g.dim_unit : 'cm',
     vol: g.volume === '' ? null : g.volume ?? null, pack: str(g.packaging, 60), dv: num(g.declared_value), fr: !!bool(g.fragile), hz: !!bool(g.hazardous) || g.special_category === 'Hazardous Cargo', hc: str(g.hazard_class, 60), tmp: str(g.temperature, 60), lr: str(g.loading_requirements, 500), ur: str(g.unloading_requirements, 500),
@@ -481,11 +506,12 @@ S.update = async (id, b, c) => {
 };
 /** Merge a partial update over the stored booking so validation sees the complete picture. */
 async function assembled(id, cur, b, t) {
-  const addr = {}; for (const a of await rows('SELECT * FROM booking_addresses WHERE booking_id = :id', { id }, t)) addr[a.type] = { ...a, time: a.scheduled_time };
+  const addr = {}; for (const a of await rows('SELECT * FROM booking_addresses WHERE booking_id = :id', { id }, t)) addr[a.type] = { ...a, time: a.scheduled_time, point: require('./GeoPoints').view(a.latitude, a.longitude, a.geo_source) };   // point.in_service_area=false flags an address outside CM/GA/CF/TD/CG/CD
   const cargo = (await one('SELECT * FROM booking_cargo_details WHERE booking_id = :id', { id }, t)) || {}; const tr = (await one('SELECT * FROM booking_transport_requirements WHERE booking_id = :id', { id }, t)) || {}; const pr = (await one('SELECT * FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true }, t)) || {};
-  const base = { customer_id: cur.customer_id, booking_type: cur.booking_type || (cur.service === 'International' ? 'International Freight' : 'Domestic Freight'), customer_type: cur.customer_type, transport_mode: cur.transport_mode, priority: cur.priority, service_type: cur.service_type, booking_date: ymd(cur.booking_date), pickup_date: ymd(cur.pickup_date), expected_delivery_date: ymd(cur.expected_delivery_date), special_instructions: cur.special_instructions, currency: cur.currency, cargo_category: cur.cargo_category,
+  const base = { source: cur.source, customer_id: cur.customer_id, booking_type: cur.booking_type || (cur.service === 'International' ? 'International Freight' : 'Domestic Freight'), customer_type: cur.customer_type, transport_mode: cur.transport_mode, priority: cur.priority, service_type: cur.service_type, booking_date: ymd(cur.booking_date), pickup_date: ymd(cur.pickup_date), expected_delivery_date: ymd(cur.expected_delivery_date), special_instructions: cur.special_instructions, currency: cur.currency, cargo_category: cur.cargo_category,
     pickup: addr.Pickup || {}, delivery: addr.Delivery || {}, exporter: addr.Exporter || {}, importer: addr.Importer || {}, customer_contact: addr.Customer || {}, cargo, transport: tr, pricing: { freight: pr.freight, loading: pr.loading, unloading: pr.unloading, handling: pr.handling, insurance: pr.insurance, additional: pr.additional, discount: pr.discount, tax_rate: pr.tax_rate, payment_terms: pr.payment_terms, quotation_id: pr.quotation_id, use_tariff: pr.source === 'tariff' ? true : undefined } };
   const out = { ...base, ...b }; for (const k of ['pickup', 'delivery', 'exporter', 'importer', 'customer_contact', 'cargo', 'transport', 'pricing']) out[k] = { ...base[k], ...(b[k] || {}) };
+  out.source = cur.source; /* the stored origin decides the marketplace exemption, never the request body */
   if (b.pricing && b.pricing.freight !== undefined && b.pricing.use_tariff === undefined) out.pricing.use_tariff = false;
   if (cur.status !== 'Draft' || b.draft === false) out.draft = false; return out;
 }
@@ -598,16 +624,25 @@ S.createShipment = async (id, b, c) => {
   if (cur.status !== 'Confirmed') throw err(409, `A shipment can only be created from a confirmed booking (this one is ${cur.status}).`);
   const d = await S.get(id, c); const a = d.addresses; const g = d.cargo || {}; const tr = d.transport || {}; const lastPrice = d.pricing.find((p) => p.is_current) || {};
   const party = (x) => ({ name: x.name, phone: x.phone, email: x.email, company: x.company, country: x.country, state: x.state, city: x.city, address: x.address, postal_code: x.postal_code });
+  // customer-app bookings carry their route on the booking itself; the address rows can be stale
   const payload = { customer_id: cur.customer_id, booking_id: id, shipment_type: C.SHIPMENT_TYPE[d.booking.booking_type] || 'Domestic', category: g.special_category ? 'Heavy / Oversized' : 'General Cargo', priority: d.booking.priority || 'Normal', expected_pickup_date: ymd(cur.pickup_date), expected_delivery_date: ymd(cur.expected_delivery_date) || ymd(cur.pickup_date),
-    transport_mode: d.booking.transport_mode || 'Road', pickup_location: a.Pickup && a.Pickup.city, destination: a.Delivery && a.Delivery.city, shipper: party(a.Exporter || a.Pickup || {}), consignee: party(a.Delivery || {}),
+    transport_mode: d.booking.transport_mode || 'Road', pickup_location: (cur.scope ? cur.origin : null) || (a.Pickup && a.Pickup.city) || cur.origin, destination: (cur.scope ? cur.destination : null) || (a.Delivery && a.Delivery.city) || cur.destination, shipper: party(a.Exporter || a.Pickup || {}), consignee: party(a.Delivery || {}),
     items: [{ description: g.description, packages: g.packages, weight: g.weight, weight_unit: g.weight_unit, length: g.length, width: g.width, height: g.height, dim_unit: g.dim_unit, volume: g.volume, packaging: g.packaging, declared_value: lastPrice.total ? g.declared_value : g.declared_value, fragile: !!g.fragile, hazardous: !!g.hazardous, temperature: g.temperature }],
     transporter_id: tr.transporter_id || undefined, vehicle_id: tr.vehicle_id || undefined, driver_id: tr.driver_id || undefined };
   if (!payload.shipper.name) payload.shipper = party(a.Pickup || {});
   const sh = await Ship.create(payload, c);   // ShipmentOps enforces eligibility of transporter/vehicle/driver and the one-shipment-per-booking rule
+  if (cur.source === 'marketplace') { await run('UPDATE marketplace_loads SET shipment_id = :s, updated_at = :n WHERE booking_id = :b', { s: sh.id, n: now(), b: id }); await run('UPDATE marketplace_awards SET shipment_id = :s, updated_at = :n WHERE booking_id = :b AND active_flag = 1', { s: sh.id, n: now(), b: id }); }   // keep the marketplace load/award pointing at the shipment
   await run('UPDATE shipments SET value = :v WHERE id = :id', { v: num(lastPrice.total), id: sh.id });
-  await sq.transaction(async (t) => move(t, await mustBook(id, t), 'Shipment Created', c, { action: 'Shipment created', remarks: sh.number }));
+  await sq.transaction(async (t) => { const nb = await mustBook(id, t); if (nb.status === 'Confirmed') await move(t, nb, 'Shipment Created', c, { action: 'Shipment created', remarks: sh.number }); });   // ShipmentOps.create may already have moved it (linkShipment)
   await notify(cur.customer_id, 'shipment', 'Shipment created', `Shipment ${sh.number} was created for booking ${cur.number}.`, { booking_id: id, shipment_id: sh.id });
   return { id, shipment: sh };
+};
+/** Called by ShipmentOps.create inside its transaction when a shipment is created for this booking from the Shipments module:
+ *  keeps the booking lifecycle in step (Approved → Confirmed → Shipment Created) using the same transition rules as the Bookings screens. */
+S.linkShipment = async (t, bookingId, shipmentNumber, c) => {
+  let cur = await mustBook(bookingId, t);
+  if (cur.status === 'Approved') { const patch = {}; if (!cur.booking_reference) patch.booking_reference = await genRef(t, cur); cur = await move(t, cur, 'Confirmed', c, { action: 'Booking confirmed (shipment created)', remarks: shipmentNumber, patch }); }
+  if (cur.status === 'Confirmed') await move(t, cur, 'Shipment Created', c, { action: 'Shipment created', remarks: shipmentNumber });
 };
 S.shipments = async (id) => { await mustBook(id); return rows('SELECT id, number, status, origin, destination, transporter_id, vehicle_id, driver_id, created_at FROM shipments WHERE booking_id = :id AND deleted_at IS NULL', { id }); };
 S.close = async (id, b, c) => { needWrite(c); return sq.transaction(async (t) => { const cur = await mustBook(id, t); await move(t, cur, 'Closed', c, { action: 'Booking closed', remarks: b && b.remarks }); return { id, status: 'Closed' }; }); };
@@ -630,14 +665,23 @@ async function saveDoc(t, id, file, docType, c, context) {
 S.documents = async (id) => { const b = await mustBook(id); return allDocuments(id, b); };
 S.addDocument = async (id, docType, file, c, context) => { needWrite(c); return sq.transaction(async (t) => { const b = await mustBook(id, t); if (['Cancelled', 'Closed'].includes(b.status)) throw err(409, `Documents cannot be added to a ${b.status} booking.`); const doc = await saveDoc(t, id, file, docType, c, context || 'Upload'); await hist(t, id, c, { kind: 'document', action: 'Document uploaded', remarks: `${docType}: ${file.originalname}` }); return { id: doc }; }); };
 S.verifyDocument = async (id, docId, b, c) => {
+  const out = await verifyDocumentCore(id, docId, b, c);
+  try {   // push + in-app notice to the booking's customer
+    const bk = await one('SELECT id, number, customer_id FROM bookings WHERE id = :id', { id });
+    if (bk) { const rej = out.status === 'Rejected'; const note = String((b || {}).note || '').trim().slice(0, 150);
+      await notify(bk.customer_id, 'document', rej ? 'Document rejected' : 'Document verified', `Booking ${bk.number}: ${out.label || 'a document'} was ${rej ? 'rejected' : 'verified'}${note ? ' - ' + note : ''}.`, { booking: bk.number, booking_id: bk.id, status: out.status }); }
+  } catch (e) { /* best effort */ }
+  return { id: out.id, status: out.status };
+};
+const verifyDocumentCore = async (id, docId, b, c) => {
   const user = needWrite(c); if (!isApprover(user)) throw err(403, 'Only a super admin or operations manager can verify documents.'); b = b || {};
   if (!['Verified', 'Rejected'].includes(b.status)) throw err(422, 'Status must be Verified or Rejected.', { status: 'Verified or Rejected' }); if (b.status === 'Rejected' && !String(b.note || '').trim()) throw err(422, 'Enter the reason for rejecting the document.', { note: 'Reason is required.' });
   if (/^f\d+$/.test(String(docId))) return sq.transaction(async (t) => {   // a file the customer uploaded in the app
     const d = await one("SELECT * FROM freight_documents WHERE id = :d AND owner_type = 'booking' AND owner_id = :b AND deleted_at IS NULL", { d: String(docId).slice(1), b: id }, t); if (!d) throw err(404, 'Document not found.');
     await run('UPDATE freight_documents SET status = :s, reviewer_note = :n, reviewed_by = :u, reviewed_at = :at, updated_at = :at WHERE id = :d', { s: b.status === 'Verified' ? 'Approved' : 'Rejected', n: str(b.note) || null, u: user.id, at: now(), d: d.id }, t);
-    const lbl = require('../support/FreightConfig').DOCS[d.doc_type] || d.doc_type; await hist(t, id, c, { kind: 'document', action: `Document ${b.status.toLowerCase()}`, remarks: `${lbl}${b.note ? ': ' + b.note : ''}` }); return { id: docId, status: b.status };
+    const lbl = require('../support/FreightConfig').DOCS[d.doc_type] || d.doc_type; await hist(t, id, c, { kind: 'document', action: `Document ${b.status.toLowerCase()}`, remarks: `${lbl}${b.note ? ': ' + b.note : ''}` }); return { id: docId, status: b.status, label: lbl };
   });
-  return sq.transaction(async (t) => { const d = await one('SELECT * FROM booking_documents WHERE id = :d AND booking_id = :b', { d: docId, b: id }, t); if (!d) throw err(404, 'Document not found.'); await run('UPDATE booking_documents SET status = :s, review_note = :n, reviewed_by = :u, reviewed_at = :at, updated_at = :at WHERE id = :d', { s: b.status, n: str(b.note), u: user.id, at: now(), d: docId }, t); await hist(t, id, c, { kind: 'document', action: `Document ${b.status.toLowerCase()}`, remarks: `${d.doc_type}${b.note ? ': ' + b.note : ''}` }); return { id: docId, status: b.status }; });
+  return sq.transaction(async (t) => { const d = await one('SELECT * FROM booking_documents WHERE id = :d AND booking_id = :b', { d: docId, b: id }, t); if (!d) throw err(404, 'Document not found.'); await run('UPDATE booking_documents SET status = :s, review_note = :n, reviewed_by = :u, reviewed_at = :at, updated_at = :at WHERE id = :d', { s: b.status, n: str(b.note), u: user.id, at: now(), d: docId }, t); await hist(t, id, c, { kind: 'document', action: `Document ${b.status.toLowerCase()}`, remarks: `${d.doc_type}${b.note ? ': ' + b.note : ''}` }); return { id: docId, status: b.status, label: d.doc_type }; });
 };
 S.documentFile = async (id, docId) => {
   if (/^f\d+$/.test(String(docId))) {   // customer-app upload
@@ -653,6 +697,16 @@ S.markOnCredit = async (id, b, c) => {
   const reason = String((b || {}).reason || '').trim(); if (!reason) throw err(422, 'Enter the reason for releasing this booking on credit.', { reason: 'Reason is required.' });
   return sq.transaction(async (t) => { const cur = await mustBook(id, t); await run('UPDATE bookings SET on_credit = :y, on_credit_by = :u, on_credit_at = :at, updated_at = :at WHERE id = :id', { y: true, u: user.id, at: now(), id }, t); await hist(t, id, c, { kind: 'payment', action: 'Marked on credit', remarks: reason }); return { id, number: cur.number, on_credit: true }; });
 };
+/** Raise the invoice for a priced booking that has none (so the customer can pay in the app). Super admin / finance / booking staff with write access. */
+S.createInvoice = async (id, b, c) => {
+  const user = needWrite(c); const bk = await mustBook(id);
+  if (await one('SELECT id FROM invoices WHERE booking_id = :id AND deleted_at IS NULL', { id })) throw err(409, 'This booking already has an invoice.');
+  if (!(num(bk.amount) > 0)) throw err(422, 'This booking has no price yet; price it (or accept a quotation) before invoicing.');
+  const r = await require('./FreightAdminSync').raiseInvoiceForPriced(id);
+  if (!r) throw err(422, 'An invoice cannot be created here for this booking (air/sea freight is invoiced when its quote is accepted; rejected or cancelled bookings are not invoiced).');
+  await hist(null, id, c, { kind: 'payment', action: 'Invoice created', remarks: `Invoice ${r.number} created by ${user.name}.` });
+  return { id, number: bk.number, invoice: r.number };
+};
 S.history = async (id) => { await mustBook(id); return rows('SELECT * FROM booking_status_history WHERE booking_id = :id ORDER BY id DESC', { id }); };
 
 // ───────────── modification requests
@@ -662,7 +716,7 @@ const fieldsOf = async (t, id, b) => {
 };
 const norm2 = (v) => (v === null || v === undefined ? '' : String(v));
 S.requestModification = async (id, b, c) => {
-  b = b || {}; const user = needWrite(c); const e = {};
+  b = b || {}; const user = c && c.system ? c.user : needWrite(c); const e = {};
   if (!String(b.reason || '').trim()) e.reason = 'Modification reason is required.'; const ch = b.changes && typeof b.changes === 'object' ? b.changes : {}; const keys = Object.keys(ch).filter((k) => k in C.MODIFIABLE);
   if (!keys.length) e.changes = 'Provide at least one change.'; if (Object.keys(ch).some((k) => !(k in C.MODIFIABLE))) e.changes = 'One or more fields cannot be modified.'; if (Object.keys(e).length) throw err(422, 'Please correct the request.', e);
   const out = await sq.transaction(async (t) => {
@@ -716,6 +770,7 @@ S.decideModification = async (id, rid, decision, b, c) => {
     await run("UPDATE booking_modifications SET status='Approved', decided_by=:u, decision_note=:n, decided_at=:at, price_after=:pa, updated_at=:at WHERE id=:r", { u: user.id, n: str(b.note, 500), at: now(), pa: pr ? pr.total : m.price_after, r: rid }, t);
     await hist(t, id, c, { kind: 'modification', action: 'Modification applied', remarks: m.request_no, old: ov, new: nv }); await resume(t, cur, c, 'Modification approved', m.request_no); return { number: cur.number, customer_id: cur.customer_id, status: 'Approved' };
   });
+  await run("UPDATE booking_changes SET status = :s, updated_at = :at WHERE booking_id = :id AND change_type IN ('Modification','Reschedule') AND status = 'Requested'", { s: out.status === 'Approved' ? 'Approved' : 'Rejected', at: now(), id }).catch(() => {});
   await notify(out.customer_id, 'booking', out.status === 'Approved' ? 'Booking modified' : 'Modification rejected', `The change request on booking ${out.number} was ${out.status.toLowerCase()}.`, { booking_id: id }); return { id, status: out.status };
 };
 
@@ -727,7 +782,7 @@ async function cancelFinance(t, b) {
 }
 S.cancellationQuote = async (id) => { const b = await mustBook(id); return cancelFinance(null, b); };
 S.requestCancellation = async (id, b, c) => {
-  b = b || {}; const user = needWrite(c); const e = {}; if (!C.CANCEL_REASONS.includes(b.reason)) e.reason = 'Select a cancellation reason.'; if (b.reason === 'Other' && !String(b.description || '').trim()) e.description = 'Describe the reason when selecting "Other".'; if (Object.keys(e).length) throw err(422, 'Please complete the cancellation request.', e);
+  b = b || {}; const user = c && c.system ? c.user : needWrite(c); const e = {}; if (!C.CANCEL_REASONS.includes(b.reason)) e.reason = 'Select a cancellation reason.'; if (b.reason === 'Other' && !String(b.description || '').trim()) e.description = 'Describe the reason when selecting "Other".'; if (Object.keys(e).length) throw err(422, 'Please complete the cancellation request.', e);
   const out = await sq.transaction(async (t) => {
     const cur = await mustBook(id, t); if (['Cancelled', 'Closed', 'Rejected'].includes(cur.status)) throw err(409, `A ${cur.status} booking cannot be cancelled.`);
     if (cur.status === 'Draft') { await move(t, cur, 'Cancelled', c, { action: 'Draft cancelled', remarks: b.reason }); return { id, status: 'Cancelled', direct: true, number: cur.number, customer_id: cur.customer_id }; }
@@ -763,6 +818,7 @@ S.decideCancellation = async (id, decision, b, c) => {
       await hist(t, id, c, { from: cur.status, to: 'Cancelled', action: 'Cancellation approved', remarks: `${x.request_no}; charge ${charge}, refund due ${refund}` }); return { number: cur.number, customer_id: cur.customer_id, status: 'Approved', refund };
     });
   })();
+  await run("UPDATE booking_changes SET status = :s, updated_at = :at WHERE booking_id = :id AND change_type = 'Cancellation' AND status = 'Requested'", { s: out.status === 'Approved' ? 'Approved' : 'Rejected', at: now(), id }).catch(() => {});
   await notify(out.customer_id, 'booking', out.status === 'Approved' ? 'Cancellation approved' : 'Cancellation rejected', `The cancellation request for booking ${out.number} was ${out.status.toLowerCase()}.`, { booking_id: id }); return { id, status: out.status === 'Approved' ? 'Cancelled' : cur0.prev_status || 'Approved', refund_amount: out.refund || 0 };
 };
 /** Finance confirms the refund was actually paid through the payment channel (no payment rows are invented here). */

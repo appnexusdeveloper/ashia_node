@@ -20,6 +20,23 @@ module.exports = (authApi, limit) => {
   const sec = (m, p, ...h) => r[m](p, authApi, ...h.map(wrap));
   const lim = (m, p, h) => r[m](p, limit, wrap(h));
 
+  // Whatever the driver saves in the app (profile, photo, licence, documents) is copied into the admin driver record once the request succeeds.
+  r.use((q, s, next) => {
+    if (['PUT', 'POST'].includes(q.method) && /^\/(profile|licence|documents|verification|auth\/activate\/confirm)/.test(q.path)) {
+      s.on('finish', () => { if (s.statusCode < 300 && q.driver && q.driver.id) require('../services/driver/AppSync').syncDriver(q.driver.id).catch(() => {}); });
+    }
+    next();
+  });
+  // "How do you drive with ASHIA?" step: stored on the profile and shown to admin with the employment type it maps to.
+  sec('put', '/profile/driver-type', async (q, s) => {
+    await H.driverOf(q); const A = require('../services/driver/AppSync'); const code = String((q.body || {}).driver_type || (q.body || {}).type || '').toLowerCase().replace(/[\s-]+/g, '_');
+    if (!A.DRIVER_TYPES[code]) throw E('driver_type', `The driver type must be one of: ${Object.keys(A.DRIVER_TYPES).join(', ')}.`);
+    const me = await H.driverOf(q);
+    if (me.driver_type_locked && me.driver_type && me.driver_type !== code) throw new ApiError(409, `Your transporter set your driver type to ${me.driver_type}; it cannot be changed here.`, {}, 'DRIVER_TYPE_LOCKED');
+    if (!me.driver_type_locked) await me.update({ driver_type: code });
+    await H.kv(q, 'profile', { driver_type: code }); ok(s, { driver_type: code, locked: !!me.driver_type_locked, ...A.DRIVER_TYPES[code], note: 'Admin confirms the employment record; Partner and Co-driver need a transporter.' }, 'Saved.');
+  });
+  sec('get', '/profile/driver-type', async (q, s) => { await H.driverOf(q); const A = require('../services/driver/AppSync'); const me = await H.driverOf(q); ok(s, { driver_type: (me.driver_type_locked && me.driver_type) || (await H.kv(q, 'profile')).driver_type || null, locked: !!me.driver_type_locked, options: Object.entries(A.DRIVER_TYPES).map(([code, v]) => ({ code, label: v.label })) }); });
   // Base path: /api/v1/driver/ (no 404 when hit directly)
   r.all('/', (q, s) => ok(s, { name: 'ASHIA Driver App API', version: 'v1', endpoints: 247, acknowledge: 'POST /api/v1/driver/app/legal/acknowledge' }));
   // 1 Splash & onboarding
@@ -32,7 +49,7 @@ module.exports = (authApi, limit) => {
   // 2 Language & country (public masters + preferences)
   pub('get', '/master/languages', H.master('languages'));
   pub('get', '/master/countries', C.countries);
-  sec('put', '/driver/preferences/language', async (q, s) => { await H.driverOf(q); const l = (q.body || {}).language; if (!M.languages.some((x) => x.code === l)) throw E('language', 'The language must be one of: en, fr, ar.'); ok(s, await H.kv(q, 'settings', { language: l }), 'Language updated.'); });
+  sec('put', '/driver/preferences/language', async (q, s) => { await H.driverOf(q); const l = (q.body || {}).language; if (!M.languages.some((x) => x.code === l)) throw E('language', `The language must be one of: ${M.languages.map((x) => x.code).join(', ')}.`); ok(s, await H.kv(q, 'settings', { language: l }), 'Language updated.'); });
   sec('put', '/driver/preferences/country', async (q, s) => { await H.driverOf(q); const c = String((q.body || {}).country || '').toUpperCase(); if (!/^[A-Z]{2}$/.test(c)) throw E('country', 'Provide a 2-letter country code.'); ok(s, await H.kv(q, 'settings', { country: c }), 'Country updated.'); });
   // 3 Auth
   lim('post', '/auth/login', H.login);
@@ -56,13 +73,13 @@ module.exports = (authApi, limit) => {
   sec('put', '/profile/contact', H.profilePart('contact', [], []));
   sec('put', '/profile/emergency-contact', H.profilePart('emergency_contact', ['name', 'phone', 'relationship'], ['name', 'phone', 'relationship']));
   sec('put', '/profile/address', H.profilePart('address', ['street', 'city', 'region', 'country', 'nationality'], ['city']));
-  sec('post', '/profile/photo', H.photo); sec('post', '/profile/change-requests', H.changeRequestCreate); sec('get', '/profile/change-requests', H.lister('change_request', 'd'));
+  sec('post', '/profile/photo', H.photo); sec('get', '/profile/photo', H.photoGet); sec('post', '/profile/change-requests', H.changeRequestCreate); sec('get', '/profile/change-requests', H.lister('change_request', 'd'));
   pub('get', '/master/blood-groups', H.master('bloodGroups')); pub('get', '/master/nationalities', H.master('nationalities')); pub('get', '/master/relationships', H.master('relationships'));
   // 6 Licence & compliance
   sec('get', '/licence', async (q, s) => { await H.driverOf(q); ok(s, await H.kv(q, 'licence')); }); sec('put', '/licence', H.licenceSave);
   pub('get', '/master/licence-categories', H.master('licenceCategories')); pub('get', '/master/vehicle-types', H.master('vehicleTypes'));
   sec('put', '/licence/categories', H.licenceCategories); sec('post', '/licence/documents', H.licenceDocs);
-  sec('post', '/documents', H.docUpload); sec('get', '/documents', H.lister('document', 'd')); sec('get', '/documents/:id', H.docShow); sec('delete', '/documents/:id', H.docDelete); sec('post', '/documents/:id/renew', H.docRenew);
+  sec('post', '/documents', H.docUpload); sec('get', '/documents', H.documentsAll); sec('get', '/documents/:id', H.docShow); sec('delete', '/documents/:id', H.docDelete); sec('post', '/documents/:id/renew', H.docRenew);
   sec('get', '/medical-certificates', H.certificates); sec('post', '/medical-certificates', H.certUpload);
   sec('get', '/training-records', async (q, s) => { await H.driverOf(q); ok(s, (await R.findAll({ where: { driver_id: q.driver.id, kind: 'document' }, order: [['id', 'DESC']] })).filter((x) => ['training', 'defensive_driving'].includes(J(x.data).type)).map(H.out)); });
   sec('get', '/permits', H.permits); sec('get', '/compliance/status', H.compliance); sec('get', '/compliance/expiry-alerts', H.expiryAlerts); sec('put', '/compliance/reminder-preferences', H.reminderPrefs);
@@ -103,7 +120,7 @@ module.exports = (authApi, limit) => {
   sec('post', '/inspections/:inspId/submit', async (q, s) => { const x = await draft(q); const d = J(x.data); if ((q.body || {}).declaration !== true) throw E('declaration', 'You must accept the declaration.'); if (!(d.checklist || []).length) throw E('checklist', 'Complete the checklist first.'); if (d.odometer === undefined) throw E('odometer', 'Record the fuel level and odometer first.'); const a = await R.sequelize.models.Dispatch.findByPk(x.dispatch_id); const crit = (d.defects || []).some((y) => y.severity === 'critical') || (d.checklist || []).some((y) => y.result === 'fail' && /brake/i.test(y.item)); await x.update({ status: crit ? 'under_review' : 'submitted' }); if (!crit && (await H.stateOf(a)) === 'accepted') await H.add(q, 'state', {}, { a, status: 'inspected' }); ok(s, { ...H.out(x), trip_state: crit ? 'accepted' : 'inspected', blocked: crit }, crit ? 'Inspection submitted for review. A critical defect blocks departure.' : 'Inspection submitted.'); });
   sec('get', '/inspections', H.lister('inspection', 'd')); sec('get', '/inspections/:inspId', async (q, s) => ok(s, H.out(await insp(q))));
   // 11 Pickup & loading
-  sec('get', '/assignments/:id/pickup', async (q, s) => { const a = await H.asg(q); const sh = await require('../models').Shipment.findByPk(a.shipment_id); ok(s, { address: sh && sh.origin, instructions: M.defaultInstructions, trip_state: await H.stateOf(a) }); });
+  sec('get', '/assignments/:id/pickup', async (q, s) => { const a = await H.asg(q); const sh = await require('../models').Shipment.findByPk(a.shipment_id); ok(s, { address: sh && sh.origin, pickup_location: (await H.places(a, sh)).pickup, instructions: M.defaultInstructions, trip_state: await H.stateOf(a) }); });
   sec('post', '/assignments/:id/navigation/start', cr({ kind: 'navigation_log', scope: 'a', status: 'started', geo: true, from: ['accepted', 'inspected'], to: undefined }));
   sec('post', '/assignments/:id/arrival', cr({ kind: 'arrival', scope: 'a', status: 'confirmed', geo: true, from: ['accepted', 'inspected'], to: 'at_pickup', repeat: false }));
   sec('post', '/assignments/:id/arrival/photos', cr({ kind: 'arrival_photo', scope: 'a', files: true, status: 'uploaded' }));
@@ -146,7 +163,7 @@ module.exports = (authApi, limit) => {
   sec('post', '/assignments/:id/border/exit', H.borderExit);
   // 14 Expenses & incidents
   sec('get', '/assignments/:id/expenses', H.expenses);
-  sec('post', '/assignments/:id/expenses', cr({ kind: 'expense', scope: 'a', need: ['type', 'amount'], num: ['amount'], status: 'submitted', files: 'optional', check: (b) => { if (!M.expenseTypes.some((t) => t.code === b.type)) throw E('type', 'Unknown expense type.'); if (Number(b.amount) <= 0) throw E('amount', 'The amount must be greater than zero.'); } }));
+  sec('post', '/assignments/:id/expenses', cr({ kind: 'expense', scope: 'a', need: ['type', 'amount'], num: ['amount'], status: 'submitted', files: 'optional', check: async (b, req) => { if (!M.expenseTypes.some((t) => t.code === b.type)) throw E('type', 'Unknown expense type.'); if (Number(b.amount) <= 0) throw E('amount', 'The amount must be greater than zero.'); await H.expenseCurrency(b, req); } }));
   sec('put', '/expenses/:expenseId', H.expenseUpdate); sec('delete', '/expenses/:expenseId', H.expenseDelete); sec('post', '/expenses/:expenseId/receipts', H.expenseReceipt);
   pub('get', '/master/expense-types', async (q, s) => ok(s, { expense_types: M.expenseTypes, fuel_types: M.fuelTypes }));
   sec('get', '/safety/centre', async (q, s) => { await H.driverOf(q); ok(s, { ...M.safetyCentre, contacts: M.emergencyContacts }); });
@@ -190,7 +207,7 @@ module.exports = (authApi, limit) => {
   sec('get', '/announcements', H.announcements); sec('get', '/announcements/:id', H.announcement);
   // 19 Support
   sec('get', '/support/contacts', async (q, s) => { await H.driverOf(q); ok(s, { contacts: M.supportContacts, phone: process.env.SUPPORT_PHONE || null, emergency: M.emergencyContacts }); });
-  sec('get', '/support/tickets', H.tickets); sec('post', '/support/tickets', H.ticketCreate); sec('get', '/support/tickets/:id', H.ticketShow); sec('post', '/support/tickets/:id/replies', H.ticketReply); sec('post', '/support/tickets/:id/attachments', H.ticketAttach);
+  sec('get', '/support/tickets', H.tickets); sec('post', '/support/tickets', H.ticketCreate); sec('get', '/support/tickets/:id', H.ticketShow); sec('post', '/support/tickets/:id/replies', H.ticketReply); sec('post', '/support/tickets/:id/attachments', H.ticketAttach); sec('get', '/support/files/:id', H.ticketFile);
   pub('get', '/master/ticket-categories', H.master('ticketCategories'));
   sec('get', '/help/articles', H.helpArticles); sec('get', '/help/faqs', async (q, s) => { await H.driverOf(q); ok(s, M.faqs); }); sec('get', '/help/videos', async (q, s) => { await H.driverOf(q); ok(s, M.videos); }); sec('get', '/help/about', async (q, s) => { await H.driverOf(q); ok(s, M.about); });
   // 20 Settings & security

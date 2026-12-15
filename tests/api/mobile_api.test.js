@@ -17,7 +17,7 @@ async function api(method, path, { body, token, headers } = {}) {
 }
 const sql = (q, r = {}) => models.sequelize.query(q, { replacements: r, type: 'SELECT' });
 const run = (q, r = {}) => models.sequelize.query(q, { replacements: r });
-const stamp = Date.now().toString().slice(-7);
+const stamp = Date.now().toString().slice(-6);
 const today = new Date().toISOString().slice(0, 10);
 const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
 
@@ -67,6 +67,20 @@ test('customer endpoints require a customer account', async () => {
   assert.equal((await api('GET', '/customer/bookings', { token: tr.token })).status, 403);   // wrong account type
 });
 
+test('partner registration, address phones and vehicle compliance follow app contract', async () => {
+  const prevOtp = process.env.ALLOW_DEBUG_OTP; process.env.ALLOW_DEBUG_OTP = '0'; const prevEnv = process.env.NODE_ENV; process.env.NODE_ENV = 'test';   // this contract check runs with debug codes disabled, as in production
+  let reg; try { reg = await api('POST', '/partner/register', { body: { name: `Partner ${stamp}`, phone: `+23760${stamp}4`, email: `partner${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'company' } }); } finally { if (prevOtp === undefined) delete process.env.ALLOW_DEBUG_OTP; else process.env.ALLOW_DEBUG_OTP = prevOtp; if (prevEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevEnv; }
+  assert.equal(reg.status, 201, JSON.stringify(reg.body)); assert.equal(reg.body.data.user.role, 'transporter'); assert.equal(reg.body.data.debug_otp, undefined);
+  const token = reg.body.data.access_token; await models.sequelize.query('UPDATE users SET phone_verified_at=CURRENT_TIMESTAMP WHERE id=:i', { replacements: { i: reg.body.data.user.id } });   // onboarding needs a verified phone
+  const prof = await api('GET', '/partner/profile', { token }); assert.equal(prof.status, 200);
+  const invalidPhone = await api('PUT', '/partner/onboarding/address', { token, body: { city: 'N\'Djamena', state: 'Test State', country: 'TD', phone: '+2356612345656' } });
+  assert.equal(invalidPhone.status, 422); assert.ok(invalidPhone.body.error.field_errors.phone);
+  assert.equal((await api('PUT', '/partner/onboarding/address', { token, body: { city: 'N\'Djamena', state: 'Test State', country: 'TD', phone: '+23566123456' } })).status, 200);
+  const badVehicle = await api('POST', '/partner/vehicles', { token, body: { plate: `TD${stamp}X`, type: 'rigid_truck', capacity: '-5t' } }); assert.equal(badVehicle.status, 422);
+  const vehicle = await api('POST', '/partner/vehicles', { token, body: { plate: `TD${stamp}Y`, type: 'rigid_truck', capacity: '5t' } });
+  assert.equal(vehicle.status, 201, JSON.stringify(vehicle.body)); assert.equal(vehicle.body.data.verification_status, 'Pending'); assert.equal(vehicle.body.data.assignable, false);
+});
+
 test('customer: profile, bookings, shipments, invoices are scoped to the caller', async () => {
   const a = await register('individual', 2); const b = await register('company', 3);
   const pa = await api('GET', '/customer/profile', { token: a.token });
@@ -84,8 +98,8 @@ test('customer: profile, bookings, shipments, invoices are scoped to the caller'
     delivery_address: 'Mvan', delivery_contact_name: 'Receiver', delivery_contact_phone: '+237600000002',
     cargo_category: 'general', cargo_description: 'Test cargo', weight_kg: 1200, quantity: 1, vehicle_class: 'light',
   } });
-  assert.equal(created.status, 201, JSON.stringify(created.body)); assert.equal(created.body.data.status, 'Pending');
-  assert.ok(created.body.data.amount > 0);
+  assert.equal(created.status, 201, JSON.stringify(created.body)); assert.equal(created.body.data.status, 'Submitted'); assert.equal(created.body.data.payment_status, 'unpaid');
+  assert.ok(created.body.data.amount > 0); assert.ok(created.body.data.invoice); assert.equal(Number(created.body.data.invoice.amount), Number(created.body.data.amount));
   const bid = created.body.data.id;
   const adminDetail = await require('../../src/services/BookingOps').get(bid);
   assert.deepEqual(adminDetail.missing, []);
@@ -105,7 +119,7 @@ test('customer: profile, bookings, shipments, invoices are scoped to the caller'
   assert.equal((await api('GET', `/customer/bookings/${bid}`, { token: b.token })).status, 404);      // other customer's booking
   assert.equal((await api('GET', '/customer/bookings/abc', { token: a.token })).status, 404);
   assert.equal((await api('GET', '/customer/bookings', { token: b.token })).body.data.meta.total, 0);
-  assert.equal((await api('GET', '/customer/bookings?status=Pending', { token: a.token })).body.data.meta.total, 1);
+  assert.equal((await api('GET', '/customer/bookings?status=Submitted', { token: a.token })).body.data.meta.total, 1);
 
   // shipment + invoice + payment for customer A
   const [cust] = await sql('SELECT id FROM customers WHERE user_id=:u', { u: a.userId });
@@ -131,8 +145,8 @@ test('customer: profile, bookings, shipments, invoices are scoped to the caller'
   assert.equal((await api('GET', `/customer/invoices/${inv.id}`, { token: b.token })).status, 404);
   assert.equal((await api('GET', '/customer/payments', { token: a.token })).body.data.meta.total, 1);
   const st = await api('GET', '/customer/account-statement', { token: a.token });
-  assert.equal(st.body.data.outstanding_balance, 600); assert.equal(st.body.data.open_invoices.length, 1);
+  assert.equal(st.body.data.outstanding_balance, 600 + Number(created.body.data.invoice.balance)); assert.equal(st.body.data.open_invoices.length, 2);
   const dash = await api('GET', '/customer/dashboard', { token: a.token });
-  assert.equal(dash.body.data.shipments.in_transit, 1); assert.equal(dash.body.data.outstanding_balance, 600);
+  assert.equal(dash.body.data.shipments.in_transit, 1); assert.equal(dash.body.data.outstanding_balance, 600 + Number(created.body.data.invoice.balance));
   assert.equal((await api('GET', '/customer/dashboard', { token: b.token })).body.data.shipments.total, 0);
 });

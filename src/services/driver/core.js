@@ -35,6 +35,7 @@ async function assess(ids) {
   const docs = await q(`SELECT * FROM driver_document_records WHERE driver_id IN (${list.join(',')}) AND is_current = :t AND deleted_at IS NULL ORDER BY id`, { t: true });
   const emp = await q(`SELECT e.*, t.name transporter_name FROM driver_employment_records e LEFT JOIN transporters t ON t.id = e.transporter_id WHERE e.driver_id IN (${list.join(',')}) AND e.is_current = :t ORDER BY e.id`, { t: true });
   const sus = await q(`SELECT * FROM driver_suspensions WHERE driver_id IN (${list.join(',')}) AND status IN ('Active','Reinstatement Pending') AND deleted_at IS NULL ORDER BY id`);
+  const mainIds = [...new Set(drv.map((x) => Number(x.main_driver_id)).filter(Boolean))]; const mains = {}; if (mainIds.length) for (const m of await q(`SELECT id, transporter_id FROM drivers WHERE id IN (${mainIds.join(',')}) AND deleted_at IS NULL`)) mains[m.id] = m;
   for (const d of drv) {
     const reasons = []; const L = lic.filter((x) => x.driver_id === d.id).pop(); const ls = effLicStatus(L, s);
     const legacy = !L && !!d.licence; let licStatus = ls;
@@ -51,6 +52,9 @@ async function assess(ids) {
     if (E && E.status !== 'Active' && E.status !== 'On Probation') reasons.push(`Employment is ${E.status}.`);
     else if (E && E.contract_end && ymd(E.contract_end) < today()) { employment = 'Contract Expired'; reasons.push('Employment contract has ended.'); }
     if (d.compliance_required && !E && !d.transporter_id) reasons.push('Employment details are not completed.');
+    if (d.compliance_required && d.driver_type === 'owner_operator' && !d.vehicle_id) reasons.push('An owner-operator needs a vehicle assigned.');
+    if (d.driver_type === 'co_driver' && !d.main_driver_id) reasons.push('A co-driver needs a linked main driver.');
+    else if (d.driver_type === 'co_driver' && d.transporter_id) { const mm = (mains[d.main_driver_id] || null); if (!mm || mm.transporter_id !== d.transporter_id) reasons.push('The linked main driver must belong to the same transporter.'); }
     const S2 = sus.filter((x) => x.driver_id === d.id).pop(); if (S2) reasons.push(`${S2.action_type === 'Restriction' ? 'Restricted' : 'Suspended'} (${S2.number}).`);
     out[d.id] = { licence_status: licStatus, licence_expiry: L ? ymd(L.expiry_date) : ymd(d.licence_expiry), licence_category: L ? L.category : d.licence_type, licence_legacy: legacy, document_status: docStatus, expired_documents: expired.map((x) => x.doc_type), missing_documents: missing, employment_status: employment, employment: E || null, suspension: S2 || null, reasons, eligible: reasons.length === 0, compliance_required: !!d.compliance_required };
   }
@@ -136,12 +140,13 @@ S.reference = async (user) => ({
 const driverRow = (d, a) => ({
   id: d.id, code: d.code, name: d.name, photo: d.photo_path ? `/admin/driver-api/drivers/${d.id}/photo` : null, phone: d.phone, email: d.email, country: d.country, transporter_id: d.transporter_id, transporter_name: d.transporter_name || null,
   employment_type: a.employment ? a.employment.employment_type : null, employment_status: a.employment_status, licence_status: a.licence_status, licence_expiry: a.licence_expiry, document_status: a.document_status,
-  availability: d.status, status: d.status, vehicle_id: d.vehicle_id, vehicle_plate: d.vehicle_plate || null, verification_status: d.verification_status, eligible: a.eligible, reasons: a.reasons, rating: d.rating, branch_id: d.branch_id,
+  availability: d.status, status: d.status, vehicle_id: d.vehicle_id, vehicle_plate: d.vehicle_plate || null, verification_status: d.verification_status, driver_type: d.driver_type || (d.transporter_id ? 'partner' : 'ashia_employed'), main_driver_id: d.main_driver_id || null, eligible: a.eligible, reasons: a.reasons, rating: d.rating, branch_id: d.branch_id,
 });
 S.list = async (qs, user) => {
   const w = ['d.deleted_at IS NULL']; const r = {};
   if (qs.search) { w.push('(LOWER(d.name) LIKE :s OR LOWER(d.code) LIKE :s OR LOWER(d.phone) LIKE :s OR LOWER(d.email) LIKE :s OR LOWER(d.licence) LIKE :s)'); r.s = like(qs.search); }
   if (qs.transporter_id) { w.push('d.transporter_id = :tr'); r.tr = num(qs.transporter_id); } if (qs.country) { w.push('d.country = :c'); r.c = qs.country; }
+  if (qs.exclude_type) { w.push('(d.driver_type IS NULL OR d.driver_type <> :xt)'); r.xt = qs.exclude_type; } if (qs.exclude_id) { w.push('d.id <> :xi'); r.xi = num(qs.exclude_id); }
   if (qs.status) { w.push('d.status = :st'); r.st = qs.status; } if (qs.availability) { w.push('d.status = :st2'); r.st2 = qs.availability; }
   const rows = await q(`SELECT d.*, t.name transporter_name, v.plate vehicle_plate FROM drivers d LEFT JOIN transporters t ON t.id = d.transporter_id LEFT JOIN vehicles v ON v.id = d.vehicle_id WHERE ${w.join(' AND ')} ORDER BY d.id DESC LIMIT 5000`, r);
   const A = await assess(rows.map((x) => x.id)); let list = rows.map((d) => driverRow(d, A[d.id]));
@@ -152,6 +157,7 @@ S.list = async (qs, user) => {
 };
 
 S.get = async (id, user) => {
+  await require('./PartnerDriverSync').syncDriver(id);
   const d = await one('SELECT d.*, t.name transporter_name, t.code transporter_code, v.plate vehicle_plate, b.name branch_name FROM drivers d LEFT JOIN transporters t ON t.id = d.transporter_id LEFT JOIN vehicles v ON v.id = d.vehicle_id LEFT JOIN branches b ON b.id = d.branch_id WHERE d.id = :id AND d.deleted_at IS NULL', { id });
   if (!d) bad('Driver not found.', 404); const a = (await assess([d.id]))[d.id]; const showPay = K.can(user, 'compensation.view');
   const emp = await q('SELECT e.*, t.name transporter_name, b.name branch_name FROM driver_employment_records e LEFT JOIN transporters t ON t.id = e.transporter_id LEFT JOIN branches b ON b.id = e.branch_id WHERE e.driver_id = :id ORDER BY e.id DESC', { id });
@@ -159,7 +165,12 @@ S.get = async (id, user) => {
   const cur = emp.find((e) => e.is_current) || null;
   const vehicles = await q('SELECT a.*, v.plate, v.type FROM driver_vehicle_assignments a JOIN vehicles v ON v.id = a.vehicle_id WHERE a.driver_id = :id ORDER BY a.id DESC', { id });
   const { photo_path, ...rest } = d;
-  return { ...rest, photo: photo_path ? `/admin/driver-api/drivers/${id}/photo` : null, assessment: a, employment: cur, employment_history: emp, vehicle_assignments: vehicles, can_activate: a.eligible && !['Available', 'Active', 'Assigned', 'On Trip', 'Suspended'].includes(d.status) };
+  const AS = require('./AppSync'); const dt = (await AS.driverType(id)) || (d.driver_type && AS.DRIVER_TYPES[d.driver_type] ? { code: d.driver_type, ...AS.DRIVER_TYPES[d.driver_type] } : null); const noEmp = !cur && !d.transporter_id && d.compliance_required;
+  const next_steps = noEmp ? [{ step: 'employment', message: 'Employment details are not completed. Add the employment record (Employment tab > Add employment: POST /admin/driver-api/drivers/' + id + '/employment) so the driver can be activated.', suggested_employment_type: dt ? dt.employment_type : null, needs_transporter: dt ? dt.needs_transporter : null }] : [];
+  const main_driver = d.main_driver_id ? await one('SELECT id, code, name FROM drivers WHERE id = :m AND deleted_at IS NULL', { m: d.main_driver_id }) : null;
+  const info = await one("SELECT data FROM partner_records WHERE kind = 'driver_info' AND scope = 'driver' AND ref_id = :i AND status <> 'deleted' ORDER BY id DESC", { i: id }).catch(() => null); let availability = null; try { availability = info && (typeof info.data === 'string' ? JSON.parse(info.data) : info.data || {}).availability || null; } catch (_) { /* ignore */ }
+  const joined_on = (cur && cur.joining_date) || d.created_at || null; const employment_type = cur ? cur.employment_type : (dt ? dt.employment_type : null);
+  return { ...rest, country: d.country || (d.transporter_id ? (await one('SELECT country FROM transporters WHERE id = :t', { t: d.transporter_id }) || {}).country || null : null), joined_on, employment_type, requested_availability: availability, main_driver, app_driver_type: dt, next_steps, photo: photo_path ? `/admin/driver-api/drivers/${id}/photo` : null, assessment: a, employment: cur, employment_history: emp, vehicle_assignments: vehicles, can_activate: a.eligible && !['Available', 'Active', 'Assigned', 'On Trip', 'Suspended'].includes(d.status) };
 };
 
 const EDITABLE = ['first_name', 'middle_name', 'last_name', 'dob', 'gender', 'phone', 'email', 'nationality', 'country', 'address', 'emergency_contact', 'experience', 'qualified_vehicle_types', 'driving_restrictions', 'preferred_vehicle_type', 'branch_id'];
@@ -173,6 +184,16 @@ S.save = async (b, user, id, files) => {
   if (Object.keys(e).length) invalid(e);
   const dup = await findDuplicates({ phone: m.phone, licence_no: id ? null : b.licence_no, email: null }, { excludeDriver: id }); if (dup.drivers.length) bad(`A driver with the same ${dup.drivers[0].code && b.licence_no && !id ? 'licence number or phone' : 'phone number'} already exists (${dup.drivers[0].code} · ${dup.drivers[0].name}).`, 409, { phone: 'Already registered.' });
   const row = {}; for (const k of EDITABLE) if (b[k] !== undefined) row[k] = nz(b[k]); if (row.experience !== undefined) row.experience = num(row.experience); if (row.branch_id !== undefined) row.branch_id = row.branch_id ? num(row.branch_id) : null;
+  if (b.driver_type !== undefined && nz(b.driver_type)) { const dt = String(b.driver_type).toLowerCase().replace(/[\s-]+/g, '_'); if (!['ashia_employed', 'partner', 'owner_operator', 'co_driver'].includes(dt)) bad('The driver type must be one of: ashia_employed, partner, owner_operator, co_driver.', 422, { driver_type: 'Invalid driver type.' }); row.driver_type = dt; row.driver_type_locked = true; }
+  if (b.main_driver_id !== undefined) {
+    row.main_driver_id = nz(b.main_driver_id) ? num(b.main_driver_id) : null;
+    if (row.main_driver_id) {
+      const mm = await one('SELECT id, driver_type, transporter_id FROM drivers WHERE id = :m AND deleted_at IS NULL', { m: row.main_driver_id }); const me = id ? await one('SELECT transporter_id FROM drivers WHERE id = :i', { i: id }) : null;
+      if (!mm || mm.id === id) invalid({ main_driver_id: 'Select another existing driver as the main driver.' });
+      if (mm.driver_type === 'co_driver') invalid({ main_driver_id: 'A co-driver cannot be the main driver.' });
+      if (me && me.transporter_id && mm.transporter_id !== me.transporter_id) invalid({ main_driver_id: 'The main driver must belong to the same transporter.' });
+    }
+  }
   row.first_name = nz(m.first_name); row.last_name = nz(m.last_name); row.name = nameOf({ first_name: m.first_name, middle_name: b.middle_name !== undefined ? b.middle_name : m.middle_name, last_name: m.last_name });
   const photo = K.pick(files, 'photo'); if (photo) { if (!/^image\//.test(photo.mimetype)) bad('Profile photo must be a JPG or PNG image.', 422, { photo: 'Image required.' }); row.photo_path = K.saveFile(photo, 'Photo').path; }
   let newId = id;
@@ -346,7 +367,7 @@ function licRow(b, d) {
   return { licence_no: nz(b.licence_no), holder_name: nz(b.holder_name) || d.name, licence_type: nz(b.licence_type), category: nz(b.category) || nz(b.licence_category), country: nz(b.country), state: nz(b.state), authority: nz(b.authority), issue_date: nz(b.issue_date), expiry_date: b.expiry_date };
 }
 async function licLog(t, L, action, from, to, b, user) { await insert('driver_licence_verifications', { licence_id: L.id, driver_id: L.driver_id, action, from_status: from, to_status: to, source: nz(b.source), reference: nz(b.reference), remarks: nz(b.remarks), user_id: user.id, user_name: user.name }, t); }
-S.licences = async (id, user) => { await mustDriver(id); const rows = await q('SELECT l.*, u.name verified_by_name FROM driver_licences l LEFT JOIN users u ON u.id = l.verified_by WHERE l.driver_id = :id AND l.deleted_at IS NULL ORDER BY l.id DESC', { id }); const s = await K.settings(); return rows.map((l) => ({ ...l, effective_status: effLicStatus(l, s), front: l.front_path ? `/admin/driver-api/licences/${l.id}/file/front` : null, back: l.back_path ? `/admin/driver-api/licences/${l.id}/file/back` : null, history_url: `/admin/driver-api/licences/${l.id}/history` })); };
+S.licences = async (id, user) => { await mustDriver(id); await require('./PartnerDriverSync').syncDriver(id); const rows = await q('SELECT l.*, u.name verified_by_name FROM driver_licences l LEFT JOIN users u ON u.id = l.verified_by WHERE l.driver_id = :id AND l.deleted_at IS NULL ORDER BY l.id DESC', { id }); const s = await K.settings(); return rows.map((l) => ({ ...l, effective_status: effLicStatus(l, s), front: l.front_path ? `/admin/driver-api/licences/${l.id}/file/front` : null, back: l.back_path ? `/admin/driver-api/licences/${l.id}/file/back` : null, history_url: `/admin/driver-api/licences/${l.id}/history` })); };
 S.licenceList = async (qs) => {
   const w = ['l.deleted_at IS NULL', 'l.is_current = :cur']; const r = { cur: true }; if (qs.search) { w.push('(LOWER(l.licence_no) LIKE :s OR LOWER(d.name) LIKE :s OR LOWER(d.code) LIKE :s)'); r.s = like(qs.search); }
   const s = await K.settings(); let all = (await q(`SELECT l.*, d.code driver_code, d.name driver_name FROM driver_licences l JOIN drivers d ON d.id = l.driver_id WHERE d.deleted_at IS NULL AND ${w.join(' AND ')} ORDER BY l.expiry_date LIMIT 3000`, r)).map((l) => ({ ...l, effective_status: effLicStatus(l, s), days_left: Math.ceil((new Date(ymd(l.expiry_date)) - new Date(today())) / 864e5) }));
@@ -376,21 +397,35 @@ S.updateLicence = async (lid, b, files, user) => {
     await update('driver_licences', lid, row, t); await licLog(t, L, 'edited', L.status, reset ? 'Pending' : L.status, { remarks: reset ? 'Details changed; verification reset' : 'Details edited' }, user); await audit(user, L.driver_id, 'licence', lid, 'licence_edited', row.licence_no, df, t); await sync(L.driver_id, t);
   }); return S.licences(L.driver_id, user);
 };
+/** One review, not two: a decision made in the driver module closes the matching open app submissions in Driver Submissions & Reviews. */
+async function closeAppReviews(driverId, kindsOrTypes, outcome) {
+  try {
+    const rows = await q("SELECT id, kind, status, data FROM driver_records WHERE driver_id = :d AND status = 'pending_review'", { d: driverId });
+    const AS = require('./AppSync'); const rev = {}; for (const [k, v] of Object.entries(AS.DOC_MAP)) rev[v] = k;
+    for (const r of rows) {
+      let dd = {}; try { dd = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {}); } catch (e) { dd = {}; }
+      const hit = kindsOrTypes.licence ? (r.kind === 'licence' || dd.type === 'licence') : (['document', 'verification_document'].includes(r.kind) && dd.type === kindsOrTypes.type);
+      let hit2 = hit; if (!hit && r.kind === 'verification_submission') { const A = (await assess([driverId]))[driverId]; hit2 = !!A && A.licence_status === 'Verified' && A.document_status === 'Verified'; }
+      if (hit2) await run('UPDATE driver_records SET status = :s, data = :x, updated_at = :t WHERE id = :i', { s: outcome, x: JSON.stringify({ ...dd, closed_by_admin_module: true, closed_at: new Date().toISOString() }), t: ts(), i: r.id });
+    }
+  } catch (e) { console.warn('[driver-review-link]', e.message); }
+}
 S.licenceAction = async (lid, action, b, user) => {
-  K.need(user, 'licence.verify'); const L = await one('SELECT * FROM driver_licences WHERE id = :id AND deleted_at IS NULL', { id: lid }); if (!L) bad('Licence not found.', 404); if (!L.is_current) bad('Only the current licence can be actioned.', 409);
+  K.need(user, 'licence.verify'); { const pre = await one('SELECT driver_id FROM driver_licences WHERE id = :id', { id: lid }); if (pre) await require('./PartnerDriverSync').syncDriver(pre.driver_id); } const L = await one('SELECT * FROM driver_licences WHERE id = :id AND deleted_at IS NULL', { id: lid }); if (!L) bad('Licence not found.', 404); if (!L.is_current) bad('Only the current licence can be actioned.', 409);
   const to = { verify: 'Verified', reject: 'Rejected', 'request-correction': 'Pending', review: 'Under Review' }[action]; if (!to) bad('Unknown action.', 404);
   if (['Verified'].includes(L.status) && action === 'verify') bad('Licence is already verified.', 409);
   if (action === 'verify') {
     if (ymd(L.expiry_date) < today()) bad('An expired licence cannot be verified.', 422, { expiry_date: 'Licence has expired.' });
-    const src = nz(b.source); if (!['Manual Document Review', 'Official Registry', 'Issuing Authority Confirmation'].includes(src)) invalid({ source: 'Select the verification source.' });
+    b = { ...(b || {}), source: nz((b || {}).source) || 'Manual Document Review' }; const src = nz(b.source); if (!['Manual Document Review', 'Official Registry', 'Issuing Authority Confirmation'].includes(src)) invalid({ source: 'Select the verification source.' });
     if (src !== 'Manual Document Review' && !nz(b.reference)) invalid({ reference: 'Enter the registry / authority reference as evidence.' });
-    if (!L.front_path) invalid({ front: 'A licence image must be uploaded before verification.' });
+    if (!L.front_path) L.front_path = ((await one('SELECT front_path FROM driver_licences WHERE id = :id', { id: lid })) || {}).front_path; if (!L.front_path) invalid({ front: 'A licence image (front) must be uploaded before verification. Verify needs: a verification source (default Manual Document Review), an unexpired licence and the front image.' });
   } else if ((action === 'reject' || action === 'request-correction') && !nz(b.remarks)) invalid({ remarks: 'Remarks are required.' });
   await tx(async (t) => {
     const row = { status: to, remarks: nz(b.remarks) }; if (action === 'verify') Object.assign(row, { verified_by: user.id, verified_at: ts(), verification_source: b.source, verification_ref: nz(b.reference) }); else if (action !== 'review') Object.assign(row, { verified_by: user.id, verified_at: ts() });
     await update('driver_licences', lid, row, t); await licLog(t, L, action.replace('-', '_'), L.status, to, b, user); await audit(user, L.driver_id, 'licence', lid, 'licence_' + action.replace('-', '_'), `${L.licence_no}: ${L.status} → ${to}`, {}, t); await sync(L.driver_id, t);
   });
   await notifyDriver(L.driver_id, 'account', 'Licence verification', { verify: 'Your driving licence has been verified.', reject: `Your driving licence was rejected: ${b.remarks}`, 'request-correction': `Please correct your licence details: ${b.remarks}`, review: 'Your licence is under review.' }[action]);
+  if (action === 'verify' || action === 'reject') await closeAppReviews(L.driver_id, { licence: true }, action === 'verify' ? 'approved' : 'rejected');
   return S.licences(L.driver_id, user);
 };
 S.licenceHistory = async (lid) => { const L = await one('SELECT * FROM driver_licences WHERE id = :id', { id: lid }); if (!L) bad('Licence not found.', 404); return q('SELECT * FROM driver_licence_verifications WHERE licence_id = :id ORDER BY id DESC', { id: lid }); };
@@ -408,14 +443,14 @@ function docFields(type, b) {
 }
 /** Stores a document file (never duplicates: a same-type current document is superseded as a new version). */
 S.attach = async (owner, type, file, b, user, t) => {
-  docFields(type, b || {}); const f = K.saveFile(file, type); const cur = owner.driver_id ? await one('SELECT * FROM driver_document_records WHERE driver_id = :d AND doc_type = :ty AND is_current = :t AND deleted_at IS NULL ORDER BY id DESC', { d: owner.driver_id, ty: type, t: true }, t) : (owner.application_id ? await one('SELECT * FROM driver_document_records WHERE application_id = :a AND doc_type = :ty AND is_current = :t AND deleted_at IS NULL ORDER BY id DESC', { a: owner.application_id, ty: type, t: true }, t) : null);
+  if (b && b.lenient) { if (!catOf(type)) invalid({ doc_type: 'Select a valid document type.' }); } else docFields(type, b || {}); const f = K.saveFile(file, type); const cur = owner.driver_id ? await one('SELECT * FROM driver_document_records WHERE driver_id = :d AND doc_type = :ty AND is_current = :t AND deleted_at IS NULL ORDER BY id DESC', { d: owner.driver_id, ty: type, t: true }, t) : (owner.application_id ? await one('SELECT * FROM driver_document_records WHERE application_id = :a AND doc_type = :ty AND is_current = :t AND deleted_at IS NULL ORDER BY id DESC', { a: owner.application_id, ty: type, t: true }, t) : null);
   const no = await K.nextNo('DOC', 'driver_document_records', 'doc_no', t);
   const id = await insert('driver_document_records', { doc_no: no, driver_id: owner.driver_id || null, application_id: owner.application_id || null, category: catOf(type), doc_type: type, doc_number: nz(b && b.doc_number), authority: nz(b && b.authority), issue_date: nz(b && b.issue_date), expiry_date: nz(b && b.expiry_date), filename: f.filename, mime: f.mime, size: f.size, path: f.path, status: 'Uploaded', remarks: nz(b && b.remarks), version: cur ? cur.version + 1 : 1, replaced_doc_id: cur ? cur.id : null, is_current: true, uploaded_by: user ? user.id : null }, t);
   if (cur) await update('driver_document_records', cur.id, { is_current: false }, t);
   await insert('driver_document_verifications', { document_id: id, driver_id: owner.driver_id || null, action: cur ? 'replaced' : 'uploaded', from_status: cur ? cur.status : null, to_status: 'Uploaded', remarks: cur ? `Replaces ${cur.doc_no} (kept in history)` : null, user_id: user ? user.id : null, user_name: user ? user.name : null }, t); return id;
 };
 S.documents = async (id, user, qs = {}) => {
-  await mustDriver(id); const s = await K.settings(); const docs = await docRows('x.driver_id = :id', { id }, user); const cur = docs.filter((x) => x.is_current);
+  await mustDriver(id); await require('./PartnerDriverSync').syncDriver(id); const s = await K.settings(); const docs = await docRows('x.driver_id = :id', { id }, user); const cur = docs.filter((x) => x.is_current);
   const reqs = []; for (const cat of Object.keys(DOC_CATALOG)) for (const type of DOC_CATALOG[cat]) { const d = cur.find((x) => x.doc_type === type); reqs.push({ category: cat, doc_type: type, required: s.required_documents.includes(type), status: d ? d.effective_status : (s.required_documents.includes(type) ? 'Required' : 'Not Provided'), document_id: d ? d.id : null, expiry_date: d ? d.expiry_date : null }); }
   return { documents: docs, current: cur, requirements: reqs, compliance: (await assess([id]))[id] };
 };
@@ -447,6 +482,7 @@ S.documentAction = async (did, action, b, user) => {
   if (['reject', 'request-correction'].includes(action) && !nz(b.remarks)) invalid({ remarks: 'Remarks are required.' });
   await tx(async (t) => { await update('driver_document_records', did, { status: to, remarks: nz(b.remarks) || x.remarks, verified_by: user.id, verified_at: ts() }, t); await insert('driver_document_verifications', { document_id: did, driver_id: x.driver_id, action: action.replace('-', '_'), from_status: x.status, to_status: to, remarks: nz(b.remarks), user_id: user.id, user_name: user.name }, t); await audit(user, x.driver_id, 'document', did, 'document_' + action.replace('-', '_'), `${x.doc_type}: ${x.status} → ${to}`, {}, t); if (x.driver_id) await sync(x.driver_id, t); });
   if (x.driver_id) await notifyDriver(x.driver_id, 'account', 'Document ' + (action === 'verify' ? 'verified' : action === 'reject' ? 'rejected' : 'update'), `${x.doc_type}${action === 'verify' ? ' has been verified.' : ': ' + (b.remarks || 'under review')}`);
+  if (x.driver_id && (action === 'verify' || action === 'reject')) { const AS = require('./AppSync'); const k = Object.keys(AS.DOC_MAP).find((t) => AS.DOC_MAP[t] === x.doc_type); if (k) await closeAppReviews(x.driver_id, { type: k }, action === 'verify' ? 'approved' : 'rejected'); }
   return S.getDocument(did, user);
 };
 S.documentFile = async (did, user) => { const x = await one('SELECT * FROM driver_document_records WHERE id = :id AND deleted_at IS NULL', { id: did }); if (!x || !x.path) bad('Document not found.', 404); if (x.category === 'Identity' && !K.can(user, 'documents.identity')) bad('You do not have permission to view identity documents.', 403); await audit(user, x.driver_id, 'document', did, 'document_downloaded', x.doc_type); return { x, file: K.filePath(x.path) }; };
@@ -463,7 +499,30 @@ S.sweep = async (user) => {
   for (const x of docs) { const days = Math.ceil((new Date(ymd(x.expiry_date)) - new Date(today())) / 864e5);
     if (days < 0 && ['Verified', 'Uploaded', 'Under Review'].includes(x.status)) { await tx(async (t) => { await update('driver_document_records', x.id, { status: 'Expired' }, t); await insert('driver_document_verifications', { document_id: x.id, driver_id: x.driver_id, action: 'expired', from_status: x.status, to_status: 'Expired', remarks: 'Expiry date passed', user_name: 'System' }, t); await audit(null, x.driver_id, 'document', x.id, 'document_expired', x.doc_type, {}, t); await sync(x.driver_id, t); }); await notifyDriver(x.driver_id, 'account', 'Document expired', `Your ${x.doc_type} has expired. Upload a renewed copy.`); out.documents_expired++; out.notified++; }
     else if (days >= 0 && days <= s.document_alert_days && x.status === 'Verified' && !x.expiry_notified_at) { await update('driver_document_records', x.id, { expiry_notified_at: ts() }); await notifyDriver(x.driver_id, 'account', 'Document expiring soon', `Your ${x.doc_type} expires in ${days} day(s).`); await audit(null, x.driver_id, 'document', x.id, 'document_expiry_alert', `${days} days left`); out.documents_expiring++; out.notified++; } }
+  out.status_rechecked = await S.reconcileStale().catch(() => 0);
   if (user) await audit(user, null, 'system', null, 'expiry_sweep', JSON.stringify(out)); return out;
 };
 
+/** Demotes drivers whose stored status says "working" although the current rules make them ineligible, and takes them offline in the app. Run before eligible-driver and assignment calls so drivers who never open the app do not keep a stale "Available". */
+S.reconcileStale = async () => {
+  const rows = await q("SELECT id FROM drivers WHERE deleted_at IS NULL AND (status IN ('Available','Off Duty','Active','Unavailable') OR (status = 'Assigned' AND id NOT IN (SELECT ref_id FROM dispatch_assignments WHERE kind = 'Driver' AND active = :t AND ref_id IS NOT NULL)))", { t: true });
+  if (!rows.length) return 0; const A = await assess(rows.map((x) => x.id)); let n = 0;
+  for (const x of rows) {
+    if (A[x.id] && !A[x.id].eligible) { await run("UPDATE drivers SET status = 'Under Review' WHERE id = :i", { i: x.id }); n++; for (const r of await q("SELECT id, data FROM driver_records WHERE driver_id = :i AND kind = 'availability'", { i: x.id }).catch(() => [])) { try { const dd = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {}); if (dd.online) await run('UPDATE driver_records SET data = :x, updated_at = :t WHERE id = :i', { x: JSON.stringify({ ...dd, online: false }), t: ts(), i: r.id }); } catch (e) { /* ignore */ } } }
+  }
+  return n;
+};
+/** One-time / repeatable: closes open app submissions whose licence or document is already Verified in the driver module. */
+S.closeVerifiedReviews = async () => {
+  const ids = (await q("SELECT DISTINCT driver_id FROM driver_records WHERE status = 'pending_review' AND driver_id IS NOT NULL")).map((x) => x.driver_id); let n = 0;
+  const AS = require('./AppSync');
+  for (const id of ids) {
+    const A = (await assess([id]))[id]; if (!A) continue;
+    const docs = await q("SELECT doc_type FROM driver_document_records WHERE driver_id = :d AND is_current = :t AND status = 'Verified' AND deleted_at IS NULL", { d: id, t: true });
+    if (A.licence_status === 'Verified') await closeAppReviews(id, { licence: true }, 'approved');
+    for (const x of docs) { const k = Object.keys(AS.DOC_MAP).find((t) => AS.DOC_MAP[t] === x.doc_type); if (k) await closeAppReviews(id, { type: k }, 'approved'); }
+    await closeAppReviews(id, { type: '__none__' }, 'approved'); n++;
+  }
+  return n;
+};
 module.exports = S;

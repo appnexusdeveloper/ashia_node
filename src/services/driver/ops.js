@@ -105,16 +105,19 @@ O.assignments = async (qs) => {
 };
 O.assignment = async (aid) => { const a = (await q(`${asgSql} AND a.id = :id`, { id: aid }))[0]; if (!a) bad('Assignment not found.', 404); a.status = asgStatus(a); a.acknowledgement = await ackOf(aid); a.events = await q('SELECT e.*, u.name user_name FROM driver_assignment_events e LEFT JOIN users u ON u.id = e.user_id WHERE e.job_id = :j AND e.driver_id = :d ORDER BY e.id DESC', { j: a.job_id, d: a.driver_id }); return a; };
 O.dispatchRequests = async (qs) => { const w = [`j.status NOT IN ('Cancelled','Completed','Rejected')`, 'j.driver_id IS NULL']; const r = {}; if (qs.search) { w.push('(LOWER(j.number) LIKE :s OR LOWER(s.number) LIKE :s)'); r.s = like(qs.search); } return q(`SELECT j.id, j.number, j.status, j.priority, j.transporter_id, j.vehicle_id, j.pickup_date, j.pickup_location, j.destination, j.required_vehicle_type, j.plan_start_at, j.plan_end_at, s.number shipment_number, b.number booking_number, t.name transporter_name, v.plate vehicle_plate FROM dispatch_jobs j LEFT JOIN shipments s ON s.id = j.shipment_id LEFT JOIN bookings b ON b.id = j.booking_id LEFT JOIN transporters t ON t.id = j.transporter_id LEFT JOIN vehicles v ON v.id = j.vehicle_id WHERE ${w.join(' AND ')} ORDER BY j.id DESC LIMIT 200`, r); };
-O.eligibleDrivers = async (jobId, qs) => { const r = await Disp().candidates(num(jobId), 'Driver', { size: 100, ...qs }); return { ...r, rows: r.rows.map((x) => ({ id: x.id, code: x.code, name: x.name, status: x.status, transporter_id: x.transporter_id, licence_type: x.licence_type, licence_expiry: x.licence_expiry, eligible: x.eligible, reasons: x.reasons, current_assignment: x.current_assignment })) }; };
+O.eligibleDrivers = async (jobId, qs) => { await C.reconcileStale().catch(() => {}); const r = await Disp().candidates(num(jobId), 'Driver', { size: 100, ...qs }); return { ...r, rows: r.rows.map((x) => ({ id: x.id, code: x.code, name: x.name, status: x.status, transporter_id: x.transporter_id, licence_type: x.licence_type, licence_expiry: x.licence_expiry, eligible: x.eligible, reasons: x.reasons, current_assignment: x.current_assignment })) }; };
 O.eligibleVehicles = async (jobId, qs) => { const r = await Disp().candidates(num(jobId), 'Vehicle', { size: 100, ...qs }); return { ...r, rows: r.rows.map((x) => ({ id: x.id, plate: x.plate, type: x.type, status: x.status, eligible: x.eligible, reasons: x.reasons, warnings: x.warnings })) }; };
 const evt = (driverId, job, event, detail, user, aid, t) => insert('driver_assignment_events', { driver_id: driverId, job_id: job.id || job, shipment_id: job.shipment_id || null, vehicle_id: job.vehicle_id || null, event, detail: String(detail || event).slice(0, 480) + (aid ? ` [a${aid}]` : ''), user_id: user ? user.id : null }, t);
 const activeAsg = async (jobId, driverId) => (await one("SELECT id FROM dispatch_assignments WHERE job_id = :j AND kind = 'Driver' AND ref_id = :d AND active = :t ORDER BY id DESC", { j: jobId, d: driverId, t: true }) || {}).id;
 O.assign = async (b, user) => {
+  await C.reconcileStale().catch(() => {});
   K.need(user, 'assign'); const jobId = num(b.job_id); const driverId = num(b.driver_id); const e = {}; if (!jobId) e.job_id = 'Select a dispatch request.'; if (!driverId) e.driver_id = 'Select a driver.'; if (Object.keys(e).length) invalid(e);
   const D = Disp(); let job = await D.mustJob(jobId); const c = ctx(user); const driver = await mustDriver(driverId).catch(() => bad('Driver not found.', 404, { driver_id: 'Select an existing driver.' }));
   if (job.driver_id) bad('This dispatch already has a driver. Use Reassign to change it.', 409);
+  const requestedTransporter = num(b.transporter_id);
+  if (!job.transporter_id && !requestedTransporter) invalid({ transporter_id: 'Select the transporter for this dispatch first.' });
   if (job.status === 'Pending') { await D.startAllocation(jobId, c); job = await D.mustJob(jobId); }
-  if (!job.transporter_id) { if (!num(b.transporter_id)) invalid({ transporter_id: 'Select the transporter for this dispatch first.' }); await D.assign(jobId, 'Transporter', { transporter_id: num(b.transporter_id) }, c); job = await D.mustJob(jobId); }
+  if (!job.transporter_id) { await D.assign(jobId, 'Transporter', { transporter_id: requestedTransporter }, c); job = await D.mustJob(jobId); }
   if (num(b.vehicle_id) && num(b.vehicle_id) !== Number(job.vehicle_id)) { await (job.vehicle_id ? D.change : D.assign)(jobId, 'Vehicle', { vehicle_id: num(b.vehicle_id) }, c); job = await D.mustJob(jobId); }
   await D.assign(jobId, 'Driver', { driver_id: driverId, remarks: nz(b.remarks), start_at: nz(b.start_at), end_at: nz(b.end_at) }, c); job = await D.mustJob(jobId); const aid = await activeAsg(jobId, driverId);
   await evt(driverId, job, 'Notified', `Assigned to ${job.number}`, user, aid); await audit(user, driverId, 'assignment', aid, 'assignment_created', `${job.number}`); await O.recalc([driverId]);
@@ -126,6 +129,13 @@ O.respond = async (aid, b, user) => {
   if (b.response === 'reject') { if (!nz(b.reason)) invalid({ reason: 'A reason is required when an assignment is rejected.' }); await Disp().remove(a.job_id, 'Driver', { reason: `Driver rejected: ${b.reason}` }, ctx(user)); await evt(a.driver_id, a, 'Rejected', b.reason, user, aid); await audit(user, a.driver_id, 'assignment', aid, 'assignment_rejected', b.reason); await O.recalc([a.driver_id]); }
   else { await evt(a.driver_id, a, 'Accepted', 'Driver accepted the assignment', user, aid); await audit(user, a.driver_id, 'assignment', aid, 'assignment_accepted', a.job_number); }
   return O.assignment(aid);
+};
+/** The driver answered in the app: record it on the admin assignment (and release the driver from the job on a rejection) so admin and app agree. */
+O.driverResponded = async (driverId, shipmentId, response, reason) => {
+  const job = await one('SELECT * FROM dispatch_jobs WHERE shipment_id = :s ORDER BY id DESC', { s: shipmentId }); if (!job) return;
+  const aid = await activeAsg(job.id, driverId); if (!aid) return; if (['Accepted', 'Rejected'].includes(await ackOf(aid))) return;
+  if (response === 'reject') { await Disp().remove(job.id, 'Driver', { reason: `Driver rejected: ${reason || 'no reason given'}` }, ctx(null)).catch(() => {}); await evt(driverId, job, 'Rejected', reason || 'Rejected in the driver app', null, aid); }
+  else await evt(driverId, job, 'Accepted', 'Driver accepted in the driver app', null, aid);
 };
 O.cancel = async (aid, b, user) => {
   K.need(user, 'assign'); const a = await O.assignment(aid); if (!a.active) bad('This assignment is already released.', 409); if (!nz(b.reason)) invalid({ reason: 'A cancellation reason is required.' });

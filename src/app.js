@@ -24,6 +24,7 @@ require('./providers/AppServiceProvider').boot();     // Gate::define('portal.*'
 require('./events').register();                       // event -> listener wiring
 
 const app = express();
+require('./services/FleetGeo').init();   // geofence enter/exit detection on every driver location ping
 app.disable('x-powered-by');
 if (config.app.trust_proxy !== false) app.set('trust proxy', config.app.trust_proxy);
 app.set('query parser', (str) => bodyParsers.parseQs(str)); // PHP-style `a[0]=x` in query strings
@@ -46,7 +47,10 @@ app.get('/up', (req, res) => {
 });
 
 // Mobile/API routes (routes/api.php equivalent): no cookies, session or CSRF.
+app.use('/api', require('./middleware/apiTiming'));
+app.use('/api/locations', require('./routes/locations'));   // public Country > State > City reference data
 app.use('/api/gps', require('./routes/gpsIngest'));   // GPS tracker feed (shared-key auth, no session/CSRF)
+app.use('/api/maps', require('./routes/maps'));   // Google Maps proxy (geocode, places, directions)
 app.use('/api', require('./routes/api'));
 
 app.use(cookieParser());
@@ -62,6 +66,10 @@ app.use(loadUser);
 app.use(require('./middleware/apiLog'));
 app.use(csrf);
 
+app.use(require('./routes/finance'));   // Finance & Accounting pages + API (before the generic /admin/{module}/{screen})
+app.use(require('./routes/pricing'));   // Pricing, Tariffs & Quotations screens + API before the generic /admin/{module}/{screen}
+app.use(require('./routes/supportDesk').web);   // Support & Claims screens + API before the generic /admin/{module}/{screen}
+app.use(require('./routes/crm'));       // CRM & Marketing screens + API before the generic /admin/{module}/{screen}
 app.use(require('./routes/wallets'));   // Finance -> Wallets (admin) before the generic /admin/{module}/{screen}
 app.use(require('./routes/web'));
 
