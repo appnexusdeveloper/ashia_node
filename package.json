@@ -5,6 +5,7 @@
   "description": "ASHIA Logistics Super Admin Portal - Node.js + Express.js + PostgreSQL",
   "main": "server.js",
   "scripts": {
+    "prestart": "node database/scripts/migrate.js up || echo [migrate] FAILED - starting anyway",
     "start": "node server.js",
     "predev": "node scripts/free-port.js",
     "invoices:backfill": "node scripts/raise-missing-invoices.js",
