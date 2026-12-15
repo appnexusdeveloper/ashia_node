@@ -239,13 +239,14 @@ const H = {
     let u = await models.User.findOne({ where: { phone } });
     if (u && u.account_type !== 'driver') throw new ApiError(409, 'This phone number belongs to another account type.');
     if (!u) u = await models.User.create({ name: d.name, phone, email: `${phone.replace('+', '')}@phone.ashia.local`, password: crypto.randomBytes(12).toString('hex'), role: 'driver', is_active: true, partner_status: 'pending', account_type: 'driver' });
-    await d.update({ user_id: u.id });
+    // the driver is NOT linked to the account (activated) here: that happens only after the code is verified (driverOf links by phone for a verified, signed-in user)
     await sequelize.query("UPDATE partner_records SET status = 'active', updated_at = :n WHERE kind = 'driver_invite' AND scope = 'driver' AND ref_id = :i", { replacements: { n: new Date(), i: d.id } }).catch(() => {});   // transporter's invite: Pending -> Active
     const code = await createOtp(phone, 'verify');
     return ok(res, { driver: { code: d.code, name: d.name }, otp_sent: true, ...devOtp(code) }, 'Verification code sent.');
   },
   async setCredentials(req, res) {
     await driverOf(req); const b = req.body || {};
+    if (!req.apiUser.phone_verified_at) throw new ApiError(403, 'Verify the code we sent to your phone before setting your password.', {}, 'PHONE_NOT_VERIFIED');
     need(b, ['password', 'pin']); if (String(b.password).length < 8) throw E('password', 'The password must be at least 8 characters.');
     if (!/^\d{4,6}$/.test(String(b.pin))) throw E('pin', 'The PIN must be 4 to 6 digits.');
     await req.apiUser.update({ password: b.password });
@@ -253,7 +254,9 @@ const H = {
     return ok(res, { password_set: true, pin_set: true }, 'Credentials saved.');
   },
   async activateConfirm(req, res) {
-    await driverOf(req); const sec = await kv(req, 'security');
+    await driverOf(req);
+    if (!req.apiUser.phone_verified_at) throw new ApiError(403, 'Verify the code we sent to your phone before activating your account.', {}, 'PHONE_NOT_VERIFIED');
+    const sec = await kv(req, 'security');
     if (!sec.pin_hash) throw new ApiError(409, 'Set your password and PIN first.');
     // Same eligibility rules as admin POST /admin/driver-api/drivers/:id/activate (licence, documents, employment, suspension).
     await require('../../services/driver/AppSync').syncDriver(req.driver.id);   // admin sees the latest app uploads before eligibility is judged
@@ -498,7 +501,7 @@ const H = {
   async borderClearance(req, res) { const a = await asg(req); const docs = await R.count({ where: { dispatch_id: a.id, kind: 'border_document' } }); const ex = await R.findOne({ where: { dispatch_id: a.id, kind: 'border_exception', status: 'open' } }); const ext = await latest(req, 'border_exit', { dispatch_id: a.id }); return ok(res, { status: ext ? 'cleared' : ex ? 'on_hold' : docs ? 'under_review' : 'not_started', documents: docs, open_exception: ex ? out(ex) : null }); },
   async borderExit(req, res) { const a = await asg(req); if (!(await R.findOne({ where: { dispatch_id: a.id, kind: 'border_arrival' } }))) throw new ApiError(409, 'Record border arrival first.'); if (await R.findOne({ where: { dispatch_id: a.id, kind: 'border_exception', status: 'open' } })) throw new ApiError(409, 'Resolve the open border exception before exiting.'); geo(req.body || {}); const r = await add(req, 'border_exit', req.body || {}, { a, status: 'cleared' }); return ok(res, out(r), 'Border exit confirmed.', 201); },
   // ── expenses / incidents ──
-  async expenses(req, res) { const a = await asg(req); const rows = (await R.findAll({ where: { dispatch_id: a.id, kind: 'expense' }, order: [['id', 'DESC']] })).map(out); const total = rows.reduce((s, r) => s + Number(r.amount || 0), 0); const byType = {}; rows.forEach((r) => { byType[r.type] = (byType[r.type] || 0) + Number(r.amount || 0); }); return ok(res, { total, currency: 'XAF', by_type: byType, items: rows }); },
+  async expenses(req, res) { const a = await asg(req); const rows = (await R.findAll({ where: { dispatch_id: a.id, kind: 'expense' }, order: [['id', 'DESC']] })).map(out); const total = rows.reduce((s, r) => s + Number(r.amount || 0), 0); const byType = {}; rows.forEach((r) => { byType[r.type] = (byType[r.type] || 0) + Number(r.amount || 0); }); return ok(res, { total, currency: rows.length && new Set(rows.map((r) => r.currency).filter(Boolean)).size === 1 ? rows.find((r) => r.currency).currency : await driverCurrency(req), by_type: byType, items: rows }); },
   async expenseOwn(req, allowed) { await driverOf(req); const r = await R.findOne({ where: { id: parseInt(req.params.expenseId, 10) || 0, driver_id: req.driver.id, kind: 'expense' } }); if (!r) throw new ApiError(404, 'Expense not found.'); if (allowed && !['draft', 'submitted'].includes(r.status)) throw new ApiError(409, 'Only draft or submitted expenses can be changed.'); return r; },
   async expenseUpdate(req, res) { const r = await H.expenseOwn(req, true); const b = req.body || {}; num(b, 'amount'); if (b.amount !== undefined && Number(b.amount) <= 0) throw E('amount', 'The amount must be greater than zero.'); if (b.type && !M.expenseTypes.some((t) => t.code === b.type)) throw E('type', 'Unknown expense type.'); if (b.currency !== undefined) await H.expenseCurrency(b, req, J(r.data).currency); await r.update({ data: { ...J(r.data), ...b } }); return ok(res, out(r), 'Expense updated.'); },
   async expenseDelete(req, res) { const r = await H.expenseOwn(req, true); await r.destroy(); return ok(res, {}, 'Expense deleted.'); },
@@ -546,7 +549,7 @@ const H = {
     const exp = await R.findAll({ where: { driver_id: req.driver.id, kind: 'reimbursement' } });
     return { trips, pay, reimb: exp };
   },
-  async earningsSummary(req, res) { const { trips, pay, reimb } = await H.earningsRows(req); const sum = (f, rows) => rows.reduce((s, r) => s + Number(r[f] || 0), 0); const paid = pay.filter((p) => /paid|approved/i.test(p.status || '')); const pending = pay.filter((p) => !/paid|approved|rejected/i.test(p.status || '')); return ok(res, { currency: 'XAF', trips_completed: trips.length, allowances: sum('allowance', pay), bonus: sum('bonus', pay), paid: sum('allowance', paid) + sum('bonus', paid), pending: sum('allowance', pending) + sum('bonus', pending), reimbursements_requested: reimb.length }); },
+  async earningsSummary(req, res) { const { trips, pay, reimb } = await H.earningsRows(req); const sum = (f, rows) => rows.reduce((s, r) => s + Number(r[f] || 0), 0); const paid = pay.filter((p) => /paid|approved/i.test(p.status || '')); const pending = pay.filter((p) => !/paid|approved|rejected/i.test(p.status || '')); return ok(res, { currency: await driverCurrency(req), trips_completed: trips.length, allowances: sum('allowance', pay), bonus: sum('bonus', pay), paid: sum('allowance', paid) + sum('bonus', paid), pending: sum('allowance', pending) + sum('bonus', pending), reimbursements_requested: reimb.length }); },
   async earningsTrips(req, res) { const { trips, pay } = await H.earningsRows(req); return ok(res, pager(req, trips.map((a) => ({ assignment_id: a.id, completed_at: a.completed_at, payout: pay.filter((p) => p.id === a.driver_payout_id || p.id === a.payout_id).map((p) => ({ number: p.number, allowance: p.allowance, bonus: p.bonus, status: p.status }))[0] || null })))); },
   async earningsTrip(req, res) { const a = await asg(req); const p = a.driver_payout_id ? await DriverPayout.findByPk(a.driver_payout_id) : null; const ex = await R.findAll({ where: { dispatch_id: a.id, kind: 'expense' } }); return ok(res, { assignment_id: a.id, payout: p ? { number: p.number, allowance: p.allowance, bonus: p.bonus, method: p.method, status: p.status } : null, expenses: ex.map(out), expenses_total: ex.reduce((s, r) => s + Number(J(r.data).amount || 0), 0) }); },
   async allowances(req, res) { const { pay } = await H.earningsRows(req); return ok(res, pay.map((p) => ({ id: p.id, number: p.number, allowance: p.allowance, bonus: p.bonus, status: p.status }))); },
@@ -601,6 +604,13 @@ const H = {
   },
 };
 function pinHash(p) { return crypto.createHmac('sha256', String(config.session.secret || config.app.key || 'dev')).update(String(p)).digest('hex'); }
+/** The driver's own currency: drivers.country, else the employing transporter's country, else the account's country (INR for an Indian driver, never a blanket XAF). */
+async function driverCurrency(req) {
+  const CR = require('../../support/CurrencyRule'); const d = req.driver || await driverOf(req);
+  let country = d.country; if (!country && d.id) { const r = await sequelize.query('SELECT d.country, t.country AS tcountry FROM drivers d LEFT JOIN transporters t ON t.id = d.transporter_id WHERE d.id = :i', { replacements: { i: d.id }, type: 'SELECT' }).catch(() => []); country = (r[0] && (r[0].country || r[0].tcountry)) || null; }
+  if (!country && req.apiUser) country = CR.userCountry(req.apiUser);
+  return CR.currencyOfCountry(country) || CR.currencyOfCountry(CR.defaultCountry()) || 'XAF';
+}
 /** Expense currency: the driver's country currency + USD / EUR / CNY; defaults to the country currency, stored per expense. */
 async function expenseCurrency(b, req, current) {
   const CR = require('../../support/CurrencyRule');
