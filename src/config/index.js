@@ -24,7 +24,7 @@ if (!secret) {
 }
 
 const dialect = env('DB_DIALECT', env('DB_CONNECTION') === 'mysql' ? 'mysql' : (env('DB_CONNECTION') === 'sqlite' ? 'sqlite' : 'postgres')).trim().toLowerCase().replace(/^pgsql$/, 'postgres');
-const preferLocalDb = ['local', 'dev', 'development', 'testing'].includes(String(appEnv).toLowerCase()) && !!env('DB_HOST');
+const preferLocalDb = ['local', 'dev', 'development', 'testing'].includes(String(appEnv).toLowerCase()) && !!env('DB_HOST') && !process.env.RENDER;   // never ignore DATABASE_URL on Render (a copied local .env with DB_HOST must not win)
 const databaseUrl = preferLocalDb ? '' : env('DATABASE_URL_POOLED', env('DATABASE_URL'));
 let databaseUrlRequiresSsl = false;
 // Hosted Postgres (Render etc.) needs TLS: enable it for any non-local URL host unless DB_SSL=false is set explicitly.
