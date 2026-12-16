@@ -23,7 +23,7 @@ const dialect = (env.DB_DIALECT || env.DB_CONNECTION || 'postgres').trim().toLow
 // Prefer the provider's pooled URL for app traffic (serverless/hosted Postgres).
 // Fall back to the direct URL, then the individual DB_* settings used locally.
 // In local/dev with DB_HOST set, ignore any DATABASE_URL leaked from the shell/system env so the local DB is used.
-const preferLocalDb = /^(local|dev|development|testing)$/i.test(env.APP_ENV || '') && !!env.DB_HOST;
+const preferLocalDb = /^(local|dev|development|testing)$/i.test(env.APP_ENV || '') && !!env.DB_HOST && !env.RENDER;   // never ignore DATABASE_URL on Render
 const databaseUrl = preferLocalDb ? '' : (env.DATABASE_URL_POOLED || env.DATABASE_URL || '');
 
 const options = { dialect };
