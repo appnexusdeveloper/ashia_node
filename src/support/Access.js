@@ -3,7 +3,10 @@
 /** Role → portal module access. '*' = every module. Dashboard is open to all signed-in users. */
 class Access {
   static canWrite(u) {
-    return Boolean(u && u.is_active && !Access.READ_ONLY.includes(u.role));
+    if (!(u && u.is_active)) return false;
+    const dbw = u.role === 'super_admin' ? null : Access.iam().canWriteRole(u.role);   // DB-defined roles (IAM) decide when known
+    if (dbw !== null && dbw !== undefined) return dbw;
+    return !Access.READ_ONLY.includes(u.role);
   }
 
   static can(u, module) {
@@ -13,12 +16,15 @@ class Access {
     if (module === 'dashboard') {
       return true;
     }
+    if (u.role !== 'super_admin') { const dbv = Access.iam().moduleAllowed(u.role, module); if (dbv !== null && dbv !== undefined) return dbv; }
     const role = (u.role !== undefined && u.role !== null) ? u.role : 'super_admin';
     const def = Object.prototype.hasOwnProperty.call(Access.ROLES, role) ? Access.ROLES[role] : null;
     const mods = (def && def.modules !== undefined && def.modules !== null) ? def.modules : [];
     return mods === '*' || mods.includes(module);
   }
 }
+
+Access.iam = () => { try { return require('../services/Iam'); } catch (_) { return { moduleAllowed: () => null, canWriteRole: () => null }; } };
 
 Access.ROLES = {
   super_admin: { label: 'Super Admin', modules: '*' },
@@ -32,6 +38,9 @@ Access.ROLES = {
   sales_executive: { label: 'Sales Executive', modules: ['crm', 'customers', 'pricing'] },
   marketing_executive: { label: 'Marketing Executive', modules: ['crm'] },
   hr_manager: { label: 'HR Manager', modules: ['hr', 'drivers', 'branches'] },
+  hr_executive: { label: 'HR Executive', modules: ['hr'] },
+  department_manager: { label: 'Department Manager', modules: ['hr'] },
+  employee: { label: 'Employee', modules: ['hr'] },
   branch_manager: { label: 'Branch Manager', modules: ['global-ops', 'shipments', 'bookings', 'customers', 'branches', 'warehouse', 'smart-wms', 'reports'] },
   warehouse_admin: { label: 'Warehouse Administrator', modules: ['smart-wms', 'warehouse', 'reports'] },
   warehouse_manager: { label: 'Warehouse Manager', modules: ['smart-wms', 'warehouse', 'reports'] },

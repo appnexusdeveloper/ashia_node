@@ -12,8 +12,8 @@ async function tell(d, title, body, data) {
   if (d.transporter_id) await run("INSERT INTO partner_records (transporter_id, kind, status, data, created_at, updated_at) VALUES (:t,'notification','unread',:data,:n,:n)", { t: d.transporter_id, data: JSON.stringify({ type: 'driver_verification', driver_id: d.id, title, body, ...(data || {}) }), n: ts() }).catch(() => {});
   try {
     const Push = require('../Push'); const sends = [];
-    for (const r of await q("SELECT data FROM driver_records WHERE driver_id = :d AND kind = 'device' AND status <> 'revoked'", { d: d.id })) { const x = J(r.data); if (x.fcm_token) sends.push({ token: x.fcm_token, platform: x.platform }); }
-    if (d.transporter_id) for (const r of await q("SELECT ref, data FROM partner_records WHERE transporter_id = :t AND kind = 'device' AND status = 'active'", { t: d.transporter_id })) if (r.ref) sends.push({ token: r.ref, platform: J(r.data).platform });
+    for (const r of await q("SELECT data FROM driver_records WHERE driver_id = :d AND kind = 'device' AND status NOT IN ('revoked','inactive','removed')", { d: d.id })) { const x = J(r.data); if (x.fcm_token && !sends.some((z) => z.token === x.fcm_token)) sends.push({ token: x.fcm_token, platform: x.platform }); }
+    if (d.transporter_id) for (const r of await q("SELECT ref, data FROM partner_records WHERE transporter_id = :t AND kind = 'device' AND status = 'active'", { t: d.transporter_id })) if (r.ref && !sends.some((z) => z.token === r.ref)) sends.push({ token: r.ref, platform: J(r.data).platform });
     await Promise.all(sends.map((s) => Push.send(s, title, String(body), null, { type: 'driver_verification', driver_id: String(d.id), ...(data || {}) }).catch(() => false)));
   } catch (_) { /* push is best-effort */ }
 }

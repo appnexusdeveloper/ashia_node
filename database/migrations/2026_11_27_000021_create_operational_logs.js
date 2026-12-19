@@ -11,7 +11,7 @@ module.exports = {
     });
     // JSON/API-style requests handled by the portal (method, path, status, latency).
     await S.create('api_requests', {
-      id: S.id(), method: S.string(8), path: S.string(190), status: S.uint().index(), duration_ms: S.uint(), user_id: S.fk('users').nullable(), created_at: S.timestamp().nullable().index(),
+      id: S.id(), method: S.string(8), path: S.string(190), status: S.uint().index(), duration_ms: S.uint(), user_id: S.bigint().nullable().index(), created_at: S.timestamp().nullable().index(),
     });
     // Outbound webhook attempts.
     await S.create('webhook_deliveries', {

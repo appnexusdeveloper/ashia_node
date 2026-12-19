@@ -23,56 +23,13 @@ class Part1 extends Presets {
         const svc = Part1.donut({'Road Freight' : 56, 'International Freight' : 18, 'Air Freight' : 12, 'Sea Freight' : 8, 'Warehousing' : 6});
         return Part1.mod('Executive Dashboard', 'layout-dashboard', {
             'enterprise-overview' : Part1.s('Executive Overview Dashboard', [{'t' : 'executive', 'span' : 12}], 'Real-time business performance and operational summary', []),
-            'revenue-financial' : Part1.s('Revenue & Financial Performance', [
-                B.kpis('Total Revenue|$1,284,320|+18.9%|coins|yellow', 'Gross Profit|$438,110|+26.4%|trending-up|green', 'Receivables|$212,480|−3.1%|receipt|pink', 'Collections (30d)|$1,071,840|+11.2%|wallet|blue', 'Operating Cost|$846,210|+6.4%|credit-card|purple', 'Net Margin|18.7%|+2.1%|percent|sky'),
-                B.chart('Revenue vs Cost (12 months)', 'line', 8, {'labels' : Mock().months(11), 'series' : ['Revenue', 'Cost'], 'base' : 95, 'var' : 18, 'n' : 11}),
-                B.chart('Revenue by Service', 'donut', 4, {'items' : svc, 'sub' : '$1.28M'}),
-                B.bars('Revenue by Branch (USD)', B.barItems('Douala (HQ)|$486,320|92', 'Yaoundé|$282,150|58', 'Bafoussam|$164,900|34', 'Garoua|$72,140|16', 'Ngaoundéré|$68,760|14'), 5),
-                B.table('Recent Invoices', 'invoices', 7, {'n' : 6, 'search' : false}),
-            ], 'Revenue, margin, receivables and cash-flow performance', ['Export PDF|download', 'Schedule Report|calendar|primary']),
-            'shipment-booking-analytics' : Part1.s('Shipment & Booking Analytics', [
-                B.kpis('Total Shipments|8,642|+12.6%|truck|blue', 'Total Bookings|9,128|+14.2%|calendar-check|green', 'Conversion Rate|94.7%|+1.8%|repeat|yellow', 'Avg. Delivery Time|2.4 days|−0.3|timer|purple', 'Cancellation Rate|3.2%|−0.6%|ban|pink'),
-                B.chart('Shipment Trend', 'line', 8, {'labels' : Mock().days(8)}),
-                B.chart('Shipments by Status', 'donut', 4, {'items' : Part1.donut({'In Transit' : 4762, 'Delivered' : 3612, 'Delayed' : 184, 'At Risk' : 96}), 'sub' : '8,654'}),
-                B.chart('Bookings by Service (weekly)', 'bar', 6, {'labels' : ['W1', 'W2', 'W3', 'W4', 'W5', 'W6'], 'series' : ['Road', 'International', 'Air'], 'n' : 6, 'base' : 300, 'var' : 90}),
-                B.chart('Top Routes by Volume', 'hbar', 6, {'items' : Part1.donut({'Douala → Yaoundé' : 1840, 'Douala → N\'Djamena' : 1120, 'Yaoundé → Libreville' : 880, 'Douala → Bangui' : 640, 'Kribi → Brazzaville' : 420})}),
-            ], 'Volumes, conversion and route-level insights', ['This Month|calendar', 'Export|download|primary']),
-            'fleet-performance' : Part1.s('Fleet & Vehicle Performance', [
-                B.kpis('Active Vehicles|2,346|+6.8%|truck|purple', 'Utilisation|84.5%|+4.9%|gauge|green', 'In Maintenance|141|+9|wrench|yellow', 'Fuel Cost / km|$0.42|−2.3%|fuel|pink', 'Idle Vehicles|198|−12|pause-circle|sky'),
-                B.chart('Fleet Utilisation (%)', 'line', 7, {'series' : ['Utilisation'], 'base' : 82, 'var' : 6}),
-                B.chart('Fleet by Type', 'donut', 5, {'items' : Part1.donut({'Flatbed' : 880, 'Reefer' : 310, 'Tanker' : 260, 'Box Truck' : 640, 'Container' : 256}), 'sub' : '2,346'}),
-                B.table('Top Utilised Vehicles', 'vehicles', 12, {'n' : 6}),
-            ], 'Utilisation, maintenance load and fuel efficiency', ['Fleet Report|download|primary']),
-            'driver-transporter-performance' : Part1.s('Driver & Transporter Performance', [
-                B.kpis('Active Drivers|3,892|+7.5%|user|blue', 'Active Transporters|412|+5.1%|building-2|pink', 'Avg. Driver Rating|4.6 / 5|+0.1|star|yellow', 'On-time Rate|96.7%|+2.4%|clock|green'),
-                B.table('Top Drivers', 'driver_analytics', 6, {'n' : 6, 'search' : false}),
-                B.table('Top Transporters', 'perf_transporter', 6, {'n' : 6, 'search' : false}),
-                B.chart('On-time Performance Trend', 'line', 12, {'series' : ['Drivers', 'Transporters'], 'base' : 92, 'var' : 4}),
-            ], 'Rankings and quality indicators for drivers and fleet partners', ['Export|download|primary']),
-            'customer-analytics' : Part1.s('Customer Analytics', [
-                B.kpis('Total Customers|12,486|+8.2%|users|blue', 'Corporate Accounts|1,204|+5.6%|building|purple', 'Retention Rate|91.4%|+1.2%|heart|green', 'Avg. Revenue / Customer|$2,860|+7.8%|coins|yellow', 'NPS|62|+4|smile|sky'),
-                B.chart('New vs Returning Customers', 'bar', 7, {'labels' : Mock().months(8), 'series' : ['New', 'Returning'], 'n' : 8, 'base' : 420, 'var' : 100}),
-                B.chart('Customer Segments', 'donut', 5, {'items' : Part1.donut({'Enterprise' : 22, 'SME' : 44, 'Key Account' : 14, 'Individual' : 20}), 'sub' : '12,486'}),
-                B.table('Top Customers by Revenue', 'customer_analytics', 12, {'n' : 6}),
-            ], 'Customer growth, segmentation and lifetime value', ['Export|download|primary']),
-            'branch-regional' : Part1.s('Branch & Regional Performance', [
-                B.kpis('Active Branches|18|+2|map-pin|blue', 'Regions|6|0|globe|purple', 'Top Branch|Douala (HQ)|$486k|trophy|yellow', 'Target Achievement|96.2%|+3.4%|target|green'),
-                B.map('Branch Footprint', 7),
-                B.bars('Target Achievement', B.barItems('Douala (HQ)|112%|100', 'Yaoundé|104%|92', 'Bafoussam|96%|84', 'Garoua|81%|68', 'Ngaoundéré|74%|60'), 5),
-                B.table('Branch Performance (Top 5)', 'branches', 12, {'n' : 5}),
-            ], 'Performance across branches and regions', ['Export|download|primary']),
-            'business-alerts' : Part1.s('Business Alerts & Executive Notifications', [
-                B.kpis('Critical Alerts|7|+2|alert-triangle|pink', 'Warnings|23|−4|alert-circle|yellow', 'Approvals Waiting|18|+3|check-square|blue', 'Resolved Today|41|+9|check-circle|green'),
-                B.alerts('Live Alerts', [
-                    ['Shipment Delay Alert', 'TRP-78532 (Douala → Libreville) delayed by 4 hours.', '10 mins ago', 'red', 'alert-triangle'],
-                    ['Vehicle Maintenance Due', '14 vehicles are due for scheduled maintenance.', '35 mins ago', 'amber', 'wrench'],
-                    ['New Transporter Onboarded', 'Equatorial Cargo SA has been approved and activated.', '1 hour ago', 'blue', 'info'],
-                    ['Compliance Update', 'Insurance documents for 26 vehicles verified.', '3 hours ago', 'green', 'check-circle'],
-                    ['Credit Limit Breach', 'ABC Industries exceeded 96% of credit limit.', '5 hours ago', 'red', 'credit-card'],
-                    ['Payment Gateway Degraded', 'Orange Money success rate dropped to 91%.', 'Yesterday', 'amber', 'zap'],
-                ], 7),
-                B.table('Pending Executive Approvals', 'approvals', 5, {'n' : 6, 'search' : false}),
-            ], 'Everything that needs executive attention', ['Mark All Read|check|primary']),
+            'revenue-financial' : Part1.s('Revenue & Financial Performance', [{'t' : 'analytics', 'src' : 'revenue', 'span' : 12}], 'Booked revenue, invoices, collections and receivables from live data', []),
+            'shipment-booking-analytics' : Part1.s('Shipment & Booking Analytics', [{'t' : 'analytics', 'src' : 'bookings', 'span' : 12}], 'Volumes, status mix and top routes from live data', []),
+            'fleet-performance' : Part1.s('Fleet & Vehicle Performance', [{'t' : 'analytics', 'src' : 'fleet', 'span' : 12}], 'Fleet status, type and utilisation from live data', []),
+            'driver-transporter-performance' : Part1.s('Driver & Transporter Performance', [{'t' : 'analytics', 'src' : 'people', 'span' : 12}], 'Driver and transporter counts, status and ratings from live data', []),
+            'customer-analytics' : Part1.s('Customer Analytics', [{'t' : 'analytics', 'src' : 'customers', 'span' : 12}], 'Customer growth, KYC status and top customers from live data', []),
+            'branch-regional' : Part1.s('Branch & Regional Performance', [{'t' : 'analytics', 'src' : 'branches', 'span' : 12}], 'Branches by country from live data', []),
+            'business-alerts' : Part1.s('Business Alerts & Executive Notifications', [{'t' : 'analytics', 'src' : 'alerts', 'span' : 12}], 'Everything that needs attention, counted from live data', []),
         }, 'blue');
     }
 
@@ -81,27 +38,18 @@ class Part1 extends Presets {
     {
         return Part1.mod('Global Operations', 'globe', {
             'global-overview' : Part1.s('Global Shipment Overview', [
-                B.kpis('In Transit|4,762|+9.1%|truck|blue', 'Delivered|3,612|+14.2%|check-circle|green', 'Delayed|184|−8.0%|alert-triangle|pink', 'At Risk|96|+4|clock|yellow', 'Countries Active|9|0|globe|purple'),
-                B.map('Live Operations Map', 8),
-                B.chart('Shipments by Country', 'hbar', 4, {'items' : Part1.donut({'Cameroon' : 5210, 'Gabon' : 1120, 'Chad' : 880, 'CAR' : 620, 'Congo' : 540}), 'h' : 330}),
-                B.table('Active Shipments', 'shipments', 12),
-            ], 'Worldwide view of every shipment in motion', ['Refresh|refresh-cw', 'Export|download|primary']),
+                {'t' : 'globalboard', 'span' : 12},
+            ], 'Live view of every shipment in motion, from the shipments and vehicle tracking data', []),
             'live-tracking' : Part1.s('Live Shipment Tracking Map', [
                 B.map('Live Fleet Map', 9, {'h' : 560, 'live' : true}),
-                B.alerts('Shipments Near You', [
-                    ['TRP-78532', 'Douala → Libreville · 68% · ETA 14:20', 'Live', 'blue', 'truck'],
-                    ['TRP-78501', 'Yaoundé → N\'Djamena · border queue', '12 min', 'amber', 'truck'],
-                    ['TRP-78476', 'Douala → Bangui · on schedule', '3 min', 'green', 'truck'],
-                    ['TRP-78455', 'Douala → Bafoussam · delayed 4h', '1 min', 'red', 'truck'],
-                    ['TRP-78441', 'Kribi → Brazzaville · loading', '9 min', 'blue', 'truck'],
-                ], 3),
+                Object.assign(B.alerts('Vehicles on the Road', [], 3), { live_list: true }),
             ], 'Real-time vehicle and shipment positions', ['Filters|filter', 'Full Screen|maximize|primary']),
-            'delayed-at-risk' : Part1.lst('Delayed & At-Risk Shipments', 'delayed', [
-                'Delayed|184|−8.0%|alert-triangle|pink', 'At Risk|96|+4|clock|yellow', 'Avg. Delay|5h 40m|−22m|timer|purple', 'Penalty Exposure|$18,420|+6%|coins|blue',
-            ], {'desc' : 'Shipments that need intervention to meet their ETA', 'actions' : ['Notify Customers|bell', 'Reassign|shuffle|primary']}),
-            'exceptions' : Part1.lst('Shipment Exception Management', 'exceptions', [
-                'Open Exceptions|47|+5|alert-circle|pink', 'Critical|9|+2|siren|red', 'Resolved (7d)|132|+18|check-circle|green', 'Avg. Resolution|6.2 h|−0.8h|timer|blue',
-            ], {'desc' : 'Damage, route deviation, missing documents and other incidents', 'actions' : ['Export|download', 'Log Exception|plus|primary']}),
+            'delayed-at-risk' : Part1.s('Delayed & At-Risk Shipments', [
+                {'t' : 'delayboard', 'title' : 'Shipments Needing Attention', 'span' : 12},
+            ], 'Live from shipments on the road: past their expected delivery date, due soon, on hold or with a tracking exception'),
+            'exceptions' : Part1.s('Shipment Exception Management', [
+                {'t' : 'exboard', 'title' : 'Trip Exceptions', 'span' : 12},
+            ], 'Live trip exceptions from vehicle tracking: off route, stopped too long, GPS lost, late and missed checkpoints'),
         });
     }
 

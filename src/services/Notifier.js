@@ -20,7 +20,7 @@ async function pushData(type, data) {
 }
 async function pushTo(customerId, type, title, body, data) {
   if (String(process.env.NOTIFY_PUSH || 'on').toLowerCase() === 'off') return;
-  await require('./Push').sendToCustomer(customerId, String(title), String(body || ''), await pushData(type, data));
+  await require('./Push').sendToCustomer(customerId, String(title), String(body || ''), { ...(await pushData(type, data)), ...(data && data.entity ? { entity: String(data.entity), id: String(data.id), status: String(data.status) } : {}) });
 }
 async function notify(customerId, type, title, body, data) {
   if (!customerId) return;
@@ -30,7 +30,7 @@ async function notify(customerId, type, title, body, data) {
   try {
     const wantMail = String(process.env.NOTIFY_EMAIL || 'on').toLowerCase() !== 'off'; const wantSms = String(process.env.NOTIFY_SMS || 'on').toLowerCase() !== 'off' && !!process.env.SMS_GATEWAY_URL;
     if (!wantMail && !wantSms) return;
-    const [c] = await q('SELECT c.phone, u.email FROM customers c LEFT JOIN users u ON u.id=c.user_id WHERE c.id=:i', { i: customerId }); if (!c) return;
+    const [c] = await q('SELECT c.phone, u.email FROM customers c LEFT JOIN app_accounts u ON u.id=c.user_id WHERE c.id=:i', { i: customerId }); if (!c) return;
     if (wantMail && c.email) await require('../utils/mailer').send({ to: c.email, subject: `ASHIA Logistics: ${title}`, text: `${title}\n\n${body}\n\n- ASHIA Logistics` }).catch(() => {});
     if (wantSms && c.phone) await require('./Sms').send(c.phone, `ASHIA Logistics: ${title} - ${body}`.slice(0, 300)).catch(() => {});
   } catch (e) { /* external channels are best effort */ }

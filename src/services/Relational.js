@@ -33,11 +33,11 @@ class Relational {
 
   /** Column index => allowed values, loaded from the database where relevant. */
   static async options(ds) {
-    const cust = async () => (await Customer.findAll({ where: { status: 'Active' }, order: [['name', 'ASC']], attributes: ['name'] })).map((c) => c.name);
+    const cust = async () => (await Customer.findAll({ where: { status: 'Active' }, order: [['name', 'ASC']], attributes: ['name'] })).map((c) => c.name).filter((n, i, all) => all.indexOf(n) === i);
     switch (ds) {
       case 'customers': return { 6: Relational.KYC, 7: Relational.CUSTOMER_STATUS };
       case 'bookings': return { 1: await cust(), 2: Relational.SERVICES, 6: Relational.BOOKING_STATUS };
-      case 'shipments': return { 1: await cust(), 3: Relational.SERVICES, 4: Relational.SHIPMENT_STATUS };
+      case 'shipments': return { 1: await cust(), 3: Relational.SHIPMENT_SERVICES, 4: Relational.SHIPMENT_STATUS };
       case 'invoices': return { 1: await cust() };
       default: return {};
     }
@@ -281,12 +281,16 @@ class Relational {
     const was = m.status ?? null;
     const cust = await Relational.customer(f, 1, t);
     const [o, dst] = Relational.route(f, 2);
-    const status = Relational.oneOf(f, 4, 'Status', Relational.SHIPMENT_STATUS);
+    // Statuses owned by the shipment workflow (dispatch, hold, cancel...) are kept as-is when editing, but cannot be set here.
+    const keep = id && m.status && !Relational.SHIPMENT_STATUS.includes(m.status) && php.trim(k.str(k.nn(f[4], ''))) === m.status;
+    const wanted = php.trim(k.str(k.nn(f[4], '')));
+    if (!keep && Relational.WORKFLOW_STATUS.includes(wanted)) fail(`Status "${wanted}" is set by the shipment workflow (dispatch / milestone / cancel actions), not from this form.`);
+    const status = keep ? m.status : Relational.oneOf(f, 4, 'Status', Relational.SHIPMENT_STATUS);
     if (id && (await Invoice.count(tx(t, { where: { shipment_id: m.id } }))) > 0) {
       status !== 'Delivered' && fail('An invoiced shipment must stay Delivered.');
       !k.sameId(cust.id, m.customer_id) && fail('The customer cannot be changed once the shipment is invoiced.');
     }
-    const service = Relational.oneOf(f, 3, 'Service', Relational.SERVICES);
+    const service = Relational.oneOf(f, 3, 'Service', Relational.SHIPMENT_SERVICES);
     m.status !== 'Delivered' && await Customs.assertDeliverable(m, service, status, t);   // cross-border shipments need customs clearance
     m.set({
       number: m.number || await Relational.nextNumber(Shipment, 'TRP-', 78000, t),
@@ -375,6 +379,10 @@ class Relational {
 }
 
 Relational.SERVICES = ['Road Freight', 'International', 'Air Freight', 'Sea Freight', 'Warehousing'];
+// Shipments also carry the domestic (in-country) service; bookings do not.
+Relational.SHIPMENT_SERVICES = [...Relational.SERVICES, 'Domestic'];
+// Lifecycle statuses managed by the shipment workflow; shown (read-only intent) on edit so existing shipments keep their status.
+Relational.WORKFLOW_STATUS = ['Created', 'Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched', 'Arrived at Hub', 'Out for Delivery', 'Delivery Attempted', 'On Hold', 'Cancelled', 'Failed'];
 Relational.BOOKING_STATUS = ['Pending', 'Under Review', 'Approved', 'Confirmed', 'Rejected'];
 Relational.SHIPMENT_STATUS = ['Pending', 'In Transit', 'Delayed', 'Delivered'];
 Relational.KYC = ['Pending', 'Verified', 'Expired'];

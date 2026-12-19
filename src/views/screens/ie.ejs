@@ -36,7 +36,10 @@
   async function call(method, url, body, form) {
     const h = { Accept: 'application/json', 'X-CSRF-TOKEN': tok() }; if (!form) h['Content-Type'] = 'application/json';
     const r = await fetch(API + url, { method, headers: h, body: form || (body ? JSON.stringify(body) : undefined) }); const j = await r.json().catch(() => ({}));
-    if (!r.ok) { const e = new Error(j.errors ? Object.values(j.errors).flat().join(' ') : (j.message || 'Request failed')); e.status = r.status; throw e; } return j.data;
+    // `errors` can be present but empty (e.g. a plain conflict like "shipment already has an open transit
+    // record" has no per-field errors) — treating a truthy-but-empty object as "has field errors" swallowed
+    // j.message entirely and left the user with a blank error box and no explanation of what went wrong.
+    if (!r.ok) { const fieldMsg = j.errors && Object.keys(j.errors).length ? Object.values(j.errors).flat().join(' ') : ''; const e = new Error(fieldMsg || j.message || 'Request failed'); e.status = r.status; throw e; } return j.data;
   }
   const pill = (s) => '<span class="pill" style="background:#EAF1FA;color:#123B78;padding:2px 8px;border-radius:10px;font-size:12px">' + esc(s) + '</span>';
   const table = (cols, rows, empty) => '<div class="card" style="overflow:auto"><table class="tbl" style="width:100%"><thead><tr>' + cols.map((c) => '<th>' + esc(c) + '</th>').join('') + '</tr></thead><tbody>' +

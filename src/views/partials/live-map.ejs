@@ -1,0 +1,71 @@
+<div class="live-map-wrap">
+  <div id="live-map" style="height:<%= locals.h || 560 %>px;border-radius:12px;background:#eaf1fa"></div>
+  <div id="live-map-status" class="text-xs" style="margin-top:6px;font-weight:600;color:#64748b">Connecting to live positions…</div>
+</div>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+(function () {
+  var COLORS = { moving: '#22A559', idle: '#F5B800', offline: '#94A3B8' };
+  var statusEl = document.getElementById('live-map-status');
+  if (!window.L) { statusEl.textContent = 'Map library could not be loaded (network blocked).'; return; }
+  var map = L.map('live-map').setView([4.5, 13], 5);
+  var tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+  var osmFallback = false; tiles.on('tileerror', function () { if (osmFallback) return; osmFallback = true; map.removeLayer(tiles); L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: 'Tiles &copy; Esri' }).addTo(map); });   // basemap blocked or blank: switch source
+  var BtnAll = L.Control.extend({ options: { position: 'topright' }, onAdd: function () { var b = L.DomUtil.create('button', 'leaflet-bar'); b.type = 'button'; b.textContent = 'Show all'; b.style.cssText = 'background:#fff;padding:6px 10px;font-weight:700;font-size:12px;cursor:pointer;border:0;border-radius:6px'; L.DomEvent.disableClickPropagation(b); b.onclick = function () { map.invalidateSize(); if (window.__lmAll && window.__lmAll.length) map.fitBounds(window.__lmAll, { padding: [40, 40], maxZoom: 12 }); }; return b; } });
+  map.addControl(new BtnAll());
+  var BtnTrips = L.Control.extend({ options: { position: 'topright' }, onAdd: function () { var b = L.DomUtil.create('button', 'leaflet-bar'); b.type = 'button'; b.textContent = 'Active trips'; b.style.cssText = 'background:#1765C0;color:#fff;padding:6px 10px;font-weight:700;font-size:12px;cursor:pointer;border:0;border-radius:6px'; L.DomEvent.disableClickPropagation(b); b.onclick = function () { map.invalidateSize(); if (window.__lmTrips && window.__lmTrips.length) map.fitBounds(window.__lmTrips, { padding: [40, 40], maxZoom: 12 }); }; return b; } });
+  map.addControl(new BtnTrips());
+  var layer = L.layerGroup().addTo(map); var fitted = false;
+  var css = document.createElement('style'); css.textContent = '.leaflet-container img.leaflet-tile,.leaflet-container .leaflet-marker-icon,.leaflet-container .leaflet-marker-shadow{max-width:none!important;max-height:none!important;width:auto;height:auto;padding:0;margin:0}.leaflet-container .leaflet-tile{border:0;box-shadow:none;border-radius:0}.leaflet-container{z-index:0}@keyframes lmp{0%{stroke-width:3px;stroke-opacity:1}100%{stroke-width:14px;stroke-opacity:.15}}.lm-pulse{animation:lmp 1.4s ease-out infinite}'; document.head.appendChild(css);
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  function pin(p, color, label) { return L.circleMarker([p.lat, p.lng], { radius: 6, color: '#fff', weight: 2, fillColor: color, fillOpacity: 1 }).bindTooltip(label); }
+  function doFit() { if (window.__lmUser) return; map.invalidateSize(); var f = window.__lmFit; if (f && f.length) map.fitBounds(f, { padding: [40, 40], maxZoom: 12 }); }
+  window.addEventListener('load', function () { map.invalidateSize(); if (window.__lmFit && !window.__lmUser) doFit(); });
+  map.on('dragstart zoomstart', function (e) { if (e && e.originalEvent !== undefined) window.__lmUser = true; }); map.on('mousedown touchstart wheel', function () { window.__lmUser = true; });
+  var routeLayer = L.layerGroup().addTo(map); var marks = {};
+  function decode(str) { var i = 0, lat = 0, lng = 0, out = []; while (i < str.length) { var r = 0, sh = 0, c; do { c = str.charCodeAt(i++) - 63; r |= (c & 31) << sh; sh += 5; } while (c >= 32); lat += (r & 1) ? ~(r >> 1) : (r >> 1); r = 0; sh = 0; do { c = str.charCodeAt(i++) - 63; r |= (c & 31) << sh; sh += 5; } while (c >= 32); lng += (r & 1) ? ~(r >> 1) : (r >> 1); out.push([lat / 1e5, lng / 1e5]); } return out; }
+  function glide(m, to) {   // move the vehicle marker smoothly to its new fix instead of jumping
+    var from = m.getLatLng(), t0 = performance.now(), D = 2500; if (m._raf) cancelAnimationFrame(m._raf);
+    (function step(now) { var k = Math.min(1, (now - t0) / D); m.setLatLng([from.lat + (to[0] - from.lat) * k, from.lng + (to[1] - from.lng) * k]); if (k < 1) m._raf = requestAnimationFrame(step); })(t0);
+  }
+  function render(vs, at) {
+    layer.clearLayers(); routeLayer.clearLayers(); var b = []; var trips = []; var allp = []; var live = []; var n = { moving: 0, idle: 0, offline: 0 }; var seen = {};
+    vs.forEach(function (v) {
+      n[v.state] = (n[v.state] || 0) + 1;
+      if (v.lat == null || v.lng == null) return;
+      var ll = [v.lat, v.lng]; b.push(ll); allp.push(ll); var active = !!(v.trip_id || v.booking_id) && v.state !== 'offline'; if (active) trips.push(ll); if (v.state !== 'offline') live.push(ll); var id = String(v.vehicle_id || v.plate); seen[id] = 1;
+      var eta = v.eta && (v.eta.minutes != null ? Math.round(v.eta.minutes) + ' min' : (v.eta.eta_at || v.eta.at || ''));
+      var html = '<b>' + esc(v.plate) + '</b> · ' + esc(v.state) + '<br>' + esc(v.transporter) + (v.driver ? '<br>Driver: ' + esc(v.driver.name) : '') +
+          (v.speed != null ? '<br>Speed: ' + Math.round(v.speed) + ' km/h' : '') + (v.booking_id ? '<br>Booking #' + esc(v.booking_id) : '') +
+          (v.next_checkpoint ? '<br>Next: ' + esc(v.next_checkpoint.kind) + ' ' + esc(v.next_checkpoint.name) : '') + (eta ? '<br>ETA: ' + esc(eta) : '') +
+          (v.route && v.route.distance_km != null ? '<br>Remaining: ' + v.route.distance_km + ' km' + (v.route.minutes != null ? ' · ' + Math.floor(v.route.minutes / 60) + ' h ' + (v.route.minutes % 60) + ' min' : '') : '') +
+          '<br><span style="color:#64748b">' + (off ? 'Last seen ' + esc(v.updated_at ? new Date(v.updated_at).toLocaleString() : 'never') + ' (signal lost)' : 'Updated ' + esc(v.updated_at ? new Date(v.updated_at).toLocaleTimeString() : 'never')) + '</span>';
+      var off = v.state === 'offline'; var st = { radius: 10, color: '#fff', weight: 3, fillColor: COLORS[v.state] || COLORS.offline, fillOpacity: off ? 0.45 : 1, opacity: off ? 0.6 : 1 };
+      var m = marks[id];
+      if (m) { m.setStyle(st); m.setPopupContent(html); glide(m, ll); } else { m = marks[id] = L.circleMarker(ll, st).bindPopup(html); }
+      m.addTo(map); if (v.state === 'moving' && m._path) m._path.classList.add('lm-pulse'); else if (m._path) m._path.classList.remove('lm-pulse');
+      if (v.pickup && v.pickup.lat != null) pin(v.pickup, '#E5484D', 'Pickup · ' + v.plate).addTo(layer);
+      if (v.delivery && v.delivery.lat != null) pin(v.delivery, '#1765C0', 'Delivery · ' + v.plate).addTo(layer);
+      var pts = v.route && v.route.polyline ? decode(v.route.polyline) : null;
+      if (pts && pts.length > 1) { L.polyline(pts, { color: '#fff', weight: 8, opacity: 0.9 }).addTo(routeLayer); L.polyline(pts, { color: '#1765C0', weight: 5, opacity: 0.95 }).addTo(routeLayer); pts.forEach(function (p) { trips.push(p); }); }
+      else if (v.delivery && v.delivery.lat != null) L.polyline([ll, [v.delivery.lat, v.delivery.lng]], { color: '#1765C0', weight: 2, dashArray: '6 6' }).addTo(routeLayer);
+      if (v.pickup && v.pickup.lat != null && !(pts && pts.length > 1)) L.polyline([ll, [v.pickup.lat, v.pickup.lng]], { color: '#E5484D', weight: 1, dashArray: '4 4' }).addTo(routeLayer);
+    });
+    Object.keys(marks).forEach(function (k) { if (!seen[k]) { map.removeLayer(marks[k]); delete marks[k]; } });
+    var pins = []; vs.forEach(function (v) { if (v.state === 'offline') return; if (v.pickup && v.pickup.lat != null) pins.push([v.pickup.lat, v.pickup.lng]); if (v.delivery && v.delivery.lat != null) pins.push([v.delivery.lat, v.delivery.lng]); });
+    window.__lmAll = allp.concat(pins); window.__lmTrips = trips.concat(pins);
+    var fit = trips.length ? trips.concat(pins) : (live.length ? live : allp.concat(pins)); window.__lmFit = fit;
+    if (fit.length && !fitted) { fitted = true; doFit(); setTimeout(doFit, 600); setTimeout(doFit, 2000); }
+    statusEl.textContent = vs.length ? (n.moving + ' moving · ' + n.idle + ' idle · ' + n.offline + ' offline — updated ' + new Date(at).toLocaleTimeString()) : 'No vehicles with a GPS position yet.';
+  }
+  function poll() {
+    fetch('/admin/smart-alert-api/live-positions', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (j) { render(j.data.vehicles || [], j.data.server_time); })
+      .catch(function (e) { statusEl.textContent = 'Live positions unavailable (' + e.message + '). Retrying…'; });
+  }
+  poll(); var t = setInterval(poll, 5000);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
+})();
+</script>

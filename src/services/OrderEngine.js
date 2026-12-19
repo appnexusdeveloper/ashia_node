@@ -343,7 +343,7 @@ async function tripStatus(o, tripId, b, user) {
     });
     await history('TransportOrder', o.id, o.stage, o.stage, `Delivered ${qd} ${o.unit || ''}${num(o.quantity) && num(o.delivered_qty) + qd < num(o.quantity) ? ' (partial)' : ''}`, user && user.id);
     await notify(o.customer_id, 'shipment', 'Delivery recorded', `${o.ref}: ${qd} ${o.unit || ''} delivered`, { order: o.ref });
-  } else { await run('UPDATE transport_trips SET status=:s, dispatched_at=COALESCE(dispatched_at,:t), updated_at=:t WHERE id=:i', { s: to, t: new Date(), i: trip.id }); await require('./BusinessLinks').sync(trip, to); await history('TransportOrder', o.id, o.stage, o.stage, `Trip ${to}`, user && user.id); }
+  } else { await sequelize.transaction(async (t) => { await run('UPDATE transport_trips SET status=:s, dispatched_at=COALESCE(dispatched_at,:t), updated_at=:t WHERE id=:i', { s: to, t: new Date(), i: trip.id }, t); await require('./BusinessLinks').sync(trip, to, t); }); await history('TransportOrder', o.id, o.stage, o.stage, `Trip ${to}`, user && user.id); }
   return transportView(await one('SELECT * FROM transport_orders WHERE id=:i', { i: o.id }));
 }
 

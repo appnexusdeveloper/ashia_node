@@ -19,7 +19,7 @@ function plainPage(code, title, detail) {
     + `<body><div class="c"><span class="b">${code}</span><span>${esc(title)}</span></div>${detail ? `<pre>${esc(detail)}</pre>` : ''}</body></html>`;
 }
 
-function statusOf(err) { return err.status || err.statusCode || (err.type === 'entity.parse.failed' ? 400 : 500); }
+function statusOf(err) { return err.status || err.statusCode || (err.type === 'entity.parse.failed' ? 400 : (/^LIMIT_/.test(String(err.code || '')) ? 413 : 500)); }
 
 // eslint-disable-next-line no-unused-vars
 module.exports = function errorHandler(err, req, res, next) {
@@ -32,11 +32,12 @@ module.exports = function errorHandler(err, req, res, next) {
   }
 
   const status = statusOf(err);
-  const wantsJson = req.expectsJson && req.expectsJson();
+  // expectsJson() is attached after the multipart parser, so upload errors (file too large) must also honour the Accept header.
+  const wantsJson = (req.expectsJson && req.expectsJson()) || /application\/json/.test(String((req.headers && req.headers.accept) || ''));
   if (status >= 500) console.error(`[error] ${req.method} ${req.originalUrl}`, err);
 
   if (wantsJson) {
-    const body = { message: status >= 500 && !config.app.debug ? 'Server Error' : (err.message || TITLES[status] || 'Error') };
+    const body = { message: status >= 500 && !config.app.debug ? 'Server Error' : (status === 413 && /^LIMIT_/.test(String(err.code || '')) ? 'The uploaded file is too large.' : (err.message || TITLES[status] || 'Error')) };
     if (status === 419 && !err.message) body.message = 'CSRF token mismatch.';
     if (status >= 500 && config.app.debug) { body.exception = err.name; body.trace = String(err.stack || '').split('\n').slice(0, 15); }
     return res.status(status).json(body);

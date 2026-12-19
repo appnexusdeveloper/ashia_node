@@ -391,7 +391,7 @@ const CHART = {
 
 // ───────────────────────── figures fed by the operational logs and safety events
 const since = (h) => ago(h / 24);
-const hoursOf = (h) => (h < 1 ? Math.round(h * 60) + ' min' : D1(h) + ' h');
+const hoursOf = (h) => (h < 1 ? (Math.round(h * 60) < 1 ? '< 1 min' : Math.round(h * 60) + ' min') : D1(h) + ' h');
 /** Average hours between a dataset row's creation and its last update, for rows whose status cell matches. */
 const durH = (name, col, cond) => async () => {
   const recs = await H.db().DatasetRecord.findAll({ where: { dataset: name }, raw: true });

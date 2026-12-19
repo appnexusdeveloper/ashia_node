@@ -89,7 +89,7 @@ async function syncDocuments(d) {
 async function syncDriver(driverId) {
   try {
     const d = await K.one('SELECT * FROM drivers WHERE id = :id AND deleted_at IS NULL', { id: driverId }); if (!d) return null;
-    const user = d.user_id ? await K.one('SELECT id, email FROM users WHERE id = :i', { i: d.user_id }) : null;
+    const user = d.user_id ? await K.one('SELECT id, email FROM app_accounts WHERE id = :i', { i: d.user_id }) : null;
     const out = { profile: await syncProfile(d, user), licence: await syncLicence(d), documents: await syncDocuments(d) };
     await require('./core').sync(driverId); return out;
   } catch (e) { console.warn('[driver-app-sync]', driverId, e.message); return null; }

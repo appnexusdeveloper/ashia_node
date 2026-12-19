@@ -133,6 +133,15 @@ class DataController {
     };
   }
 
+  /** Optional password typed in the modal (f[7]); '' = unchanged. */
+  static passwordFromInput(f) {
+    const p = f[7] === undefined || f[7] === null ? '' : String(f[7]);
+    if (p === '') return null;
+    if (p.length < 8) throw new ValidationError({ f: ['The password must be at least 8 characters.'] });
+    if (Buffer.byteLength(p) > 72) throw new ValidationError({ f: ['The password may not be longer than 72 bytes.'] });
+    return p;
+  }
+
   static async guardLastAdmin(u, nw) {
     const role = nw.role === undefined || nw.role === null ? 'super_admin' : nw.role;
     const act = nw.is_active === undefined || nw.is_active === null ? true : nw.is_active;
@@ -168,13 +177,15 @@ class DataController {
       await DataController.check(req, ds);
       DataController.guardAccessDs(req, ds);
       if (ds === 'users') {
-        const d = DataController.userFromInput(toArray(input(req, 'f', [])));
+        const fin = toArray(input(req, 'f', []));
+        const d = DataController.userFromInput(fin);
         await DataController.validateUser(d);
+        const given = DataController.passwordFromInput(fin);
         const rounds = parseInt(process.env.BCRYPT_ROUNDS, 10) || 12;
-        const password = await bcrypt.hash(DataController.randomString(32), rounds);
+        const password = await bcrypt.hash(given || DataController.randomString(32), rounds);
         const u = await User.create({ ...d, password });
         await DataController.audit(req, 'create', ds, u.id);
-        req.flash('ok', 'User created. They must use "Forgot password" to set a password.');
+        req.flash('ok', given ? 'User created.' : 'User created. They must use "Forgot password" to set a password.');
         return back(req, res);
       }
       if (await Domain.handles(ds)) {
@@ -209,7 +220,10 @@ class DataController {
       if (ds === 'users') {
         const u = await User.findByPk(id);
         abort_unless(u, 404);
-        const d = DataController.userFromInput(toArray(input(req, 'f', [])));
+        const fin = toArray(input(req, 'f', []));
+        const d = DataController.userFromInput(fin);
+        const newPassword = DataController.passwordFromInput(fin);
+        if (newPassword) d.password = newPassword; // User model's beforeSave hook bcrypt-hashes it
         await DataController.validateUser(d, u.id);
         abort_if(String(u.id) === String(req.user.id) && !d.is_active, 422, 'You cannot disable your own account.');
         await DataController.guardLastAdmin(u, d);

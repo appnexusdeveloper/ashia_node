@@ -43,6 +43,7 @@ class User extends Base {
     const o = { ...super.toJSON() };
     delete o.password;
     delete o.remember_token;
+    delete o.tfa_secret_enc; delete o.tfa_pending_enc; delete o.invite_token_hash;
     return o;
   }
 }
@@ -54,6 +55,7 @@ module.exports = (sequelize) => {
     email: { type: D.STRING(255) },
     email_verified_at: { type: D.DATE },
     phone_verified_at: { type: D.DATE },
+    firebase_verified_at: { type: D.DATE },
     password: { type: D.STRING(255) },
     remember_token: { type: D.STRING(100) },
     role: { type: D.STRING(40) },
@@ -65,6 +67,9 @@ module.exports = (sequelize) => {
     locale: { type: D.STRING(10) },
     country: { type: D.STRING(2) },
     account_type: { type: D.STRING(30) },
+    username: { type: D.STRING(60) }, designation: { type: D.STRING(100) }, department_id: { type: D.BIGINT }, user_type: { type: D.STRING(40) },
+    account_status: { type: D.STRING(20), defaultValue: 'active' }, failed_logins: { type: D.INTEGER, defaultValue: 0 }, locked_until: { type: D.DATE }, last_login_at: { type: D.DATE },
+    must_change_password: { type: D.BOOLEAN, defaultValue: false }, require_2fa: { type: D.BOOLEAN, defaultValue: false }, tfa_enabled: { type: D.BOOLEAN, defaultValue: false }, expires_at: { type: D.DATE },
   }, { sequelize, modelName: 'User', tableName: 'users' });
 
   // 'hashed' cast: hash on assignment unless the value is already a bcrypt hash.
@@ -76,3 +81,4 @@ module.exports = (sequelize) => {
   });
   return User;
 };
+module.exports.User = User;

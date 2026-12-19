@@ -1,0 +1,20 @@
+<% layout('layouts/auth') %>
+<% section('page', 'Set Your Password') %>
+<% begin('content', __output) %>
+<div style="text-align:center">
+    <h2 style="margin:0;font-size:22px;color:var(--navy);font-weight:800">Set Your Password</h2>
+    <p style="color:var(--muted);margin:6px 0 20px">Complete your ASHIA admin account setup.</p>
+    <% if (locals.error) { %><div style="padding:10px;border-radius:10px;background:#fde8e8;color:#b4232a;font-weight:600;margin-bottom:14px;font-size:13px"><%= locals.error %></div><% } %>
+    <form method="POST" action="/setup-account"><%- csrf_field() %>
+    <input type="hidden" name="token" value="<%= locals.token ?? '' %>"><input type="hidden" name="email" value="<%= locals.email ?? '' %>">
+    <div style="text-align:left">
+        <label class="lbl">New Password <span style="color:var(--red)">*</span></label>
+        <div class="field"><input class="inp" type="password" name="password" required minlength="8" autocomplete="new-password"></div>
+        <label class="lbl" style="margin-top:12px">Confirm Password <span style="color:var(--red)">*</span></label>
+        <div class="field"><input class="inp" type="password" name="password_confirmation" required autocomplete="new-password"></div>
+        <div style="margin:14px 0 18px;padding:12px;border-radius:10px;background:#eaf1fb;font-size:12.5px;color:#34425a">Your password must satisfy the organisation's security policy (length, upper/lower case, number).</div>
+    </div>
+    <button type="submit" class="btn btn-primary btn-block">Save password</button>
+    </form>
+</div>
+<% __output = end(__output) %>

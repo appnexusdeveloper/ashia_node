@@ -51,8 +51,11 @@ test('auth rules, onboarding, KYC, payout accounts', async () => {
   assert.equal((await api('PUT', '/partner/onboarding/services', { body: { services: ['teleport'] } })).status, 422);
   ok(await api('POST', '/partner/onboarding/submit'), 201); assert.equal((await api('POST', '/partner/onboarding/submit')).status, 409);
   assert.equal((await api('GET', '/partner/onboarding/progress')).body.data.review_status, 'pending_review');
+  // /partner/branches is locked until the partner is Active + KYC/onboarding Approved (PARTNER_NOT_ACTIVE): activate for these two lines only, then restore the pending state
+  await partner.reload(); const was = { s: partner.status, o: partner.onboarding_status, k: partner.kyc_status }; const setState = (v) => models.sequelize.query('UPDATE transporters SET status=:s, onboarding_status=:o, kyc_status=:k WHERE id=:i', { replacements: { ...v, i: partner.id } }); await setState({ s: 'Active', o: 'Approved', k: 'Approved' });
   ok(await api('POST', '/partner/branches', { body: { name: 'Yaoundé depot', city: 'Yaoundé' } }), 201); const br = (await api('GET', '/partner/branches')).body.data; assert.equal(br.length, 1);
   ok(await api('PUT', `/partner/branches/${br[0].id}`, { body: { phone: '+237670000010' } })); ok(await api('DELETE', `/partner/branches/${br[0].id}`)); assert.equal((await api('PUT', `/partner/branches/${br[0].id}`, { body: {} })).status, 404);
+  await setState(was); await partner.reload();
   assert.equal((await api('PUT', '/partner/coverage/routes', { body: { routes: [{ origin: 'Douala' }] } })).status, 422); ok(await api('PUT', '/partner/coverage/routes', { body: { routes: [{ origin: 'Douala', destination: 'Yaoundé' }] } }));
   // media upload flow + documents
   const slot = await api('POST', '/media/uploads', { body: { purpose: 'document', filename: 'rccm.pdf' } }); ok(slot, 201);
@@ -83,7 +86,7 @@ test('auth rules, onboarding, KYC, payout accounts', async () => {
   assert.equal((await api('PUT', '/partner/payment-preferences', { body: { bogus: 1 } })).status, 422); ok(await api('PUT', '/partner/payment-preferences', { body: { min_settlement_amount: 1000 } }));
   for (const p of ['/master/partner-types', '/master/banks', '/master/vehicle-types', '/master/cargo-types', '/master/delay-reasons', '/master/countries/CM/cities', '/master/countries/CM/regions']) ok(await api('GET', p, { token: null }));
   assert.equal((await api('GET', '/master/countries/ZZ/cities', { token: null })).status, 404);
-  await partner.update({ status: 'Active' });                                                                     // admin approval (done in the back-office)
+  await partner.update({ status: 'Active', onboarding_status: 'Approved', kyc_status: 'Approved' });                                                                     // admin approval (done in the back-office)
 });
 
 test('fleet and drivers', async () => {

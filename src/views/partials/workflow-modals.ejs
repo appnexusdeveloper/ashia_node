@@ -72,7 +72,7 @@
             const m = show('track', b), box = m.querySelector('[data-wf-trail]');
             box.textContent = 'Loading…';
             fetch(b.dataset.url, { headers: { Accept: 'application/json' } }).then((r) => r.json()).then((d) => {
-                box.innerHTML = d.history.length ? d.history.map((h) => `<div style="padding:8px 0;border-bottom:1px solid #eef2f7"><b>${esc(h.subject)}: ${h.from ? esc(h.from) + ' → ' : ''}${esc(h.to)}</b><div style="color:#64748b;font-size:12px">${esc(h.at ? new Date(h.at).toLocaleString() : '')}${h.by ? ' · ' + esc(h.by) : ''}${h.note ? ' · ' + esc(h.note) : ''}</div></div>`).join('') : 'No tracking events yet.';
+                box.innerHTML = d.history.length ? d.history.map((h) => `<div style="padding:8px 0;border-bottom:1px solid #eef2f7"><b>${esc(h.subject)}: ${h.from && h.from !== h.to ? esc(h.from) + ' → ' : ''}${esc(h.to)}</b><div style="color:#64748b;font-size:12px">${esc(h.at ? new Date(h.at).toLocaleString() : '')}${h.by ? ' · ' + esc(h.by) : ''}${h.note ? ' · ' + esc(h.note) : ''}</div></div>`).join('') : 'No tracking events yet.';
             }).catch(() => (box.textContent = 'Could not load tracking.'));
         }
     });

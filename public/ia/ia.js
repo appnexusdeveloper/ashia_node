@@ -296,7 +296,7 @@
       const legend = Object.keys(MODE_COL).map((m) => `<span class="ia-chip"><b style="color:${MODE_COL[m]}">●</b> ${m}</span>`).join('');
       const rows = mp.routes.filter((r) => !sel || sel === r.origin_country || sel === r.destination_country);
       host.innerHTML = `<div style="overflow:auto"><svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:${Math.min(W, 640)}px;height:auto">${heads}${arcs}${nodes}</svg></div><div>${legend} ${sel ? '<button class="ia-btn s" id="mc">Clear selection: ' + esc(sel) + '</button>' : '<small>Click a country to focus its routes.</small>'}</div>${table([['Route', (r) => esc(r.origin_country + ' → ' + r.destination_country)], ['Mode', (r) => esc(r.mode)], ['Services', (r) => r.services.map((x) => '<span class="ia-chip">' + esc(x) + '</span>').join('')]], rows, 'No routes.')}`;
-      $('[data-n]', host).forEach((g) => { g.onclick = () => { sel = sel === g.dataset.n ? null : g.dataset.n; draw(); }; }); const c = $('#mc', host); if (c) c.onclick = () => { sel = null; draw(); }; };
+      $$('[data-n]', host).forEach((g) => { g.onclick = () => { sel = sel === g.dataset.n ? null : g.dataset.n; draw(); }; }); const c = $('#mc', host); if (c) c.onclick = () => { sel = null; draw(); }; };
     draw();
   }
   /* ───────── COVERAGE ───────── */

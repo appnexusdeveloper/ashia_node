@@ -53,12 +53,26 @@
     m.innerHTML = '<div style="background:#fff;border-radius:14px;padding:18px;max-width:480px;width:94%;max-height:90vh;overflow:auto"><div style="display:flex;justify-content:space-between"><h3 style="margin:0">' + esc(a.title || a.label) + '</h3><button type="button" data-x class="icon-btn">&times;</button></div><form>' + a.fields.map(field).join('') + '<div data-err style="color:#c62828;margin-top:8px;font-size:13px"></div><div style="margin-top:12px;display:flex;gap:8px"><button class="btn btn-primary" data-ok>Save</button><button type="button" class="btn" data-x>Cancel</button></div></form></div>';
     document.body.appendChild(m); m.querySelectorAll('[data-x]').forEach((x) => { x.onclick = () => m.remove(); });
     const category = m.querySelector('[name="category"]');
-    if (category && category.tagName === 'SELECT') { const syncFields = () => m.querySelectorAll('[data-when]').forEach((wrap) => { const active = wrap.dataset.when === category.value; wrap.hidden = !active; wrap.querySelectorAll('input,select,textarea').forEach((input) => { input.disabled = !active; }); }); category.addEventListener('change', syncFields); syncFields(); }
+    const method = m.querySelector('[name="transport_method"]');
+    // data-when holds either a bare category key (matched against the category select) or "method:sea,air"
+    // (matched against the transport_method select) — a field can be conditional on either trigger.
+    if ((category && category.tagName === 'SELECT') || (method && method.tagName === 'SELECT')) {
+      const syncFields = () => m.querySelectorAll('[data-when]').forEach((wrap) => {
+        const w = wrap.dataset.when;
+        const active = w.startsWith('method:') ? (!!method && w.slice(7).split(',').includes(method.value)) : (!!category && w === category.value);
+        wrap.hidden = !active; wrap.querySelectorAll('input,select,textarea').forEach((input) => { input.disabled = !active; });
+      });
+      if (category) category.addEventListener('change', syncFields);
+      if (method) method.addEventListener('change', syncFields);
+      syncFields();
+    }
     m.querySelector('form').onsubmit = async (ev) => {
       ev.preventDefault(); const body = {}; const fd = new FormData(ev.target); const hasFile = a.fields.some((f) => f.t === 'file'); for (const [k, v] of fd.entries()) if ((v !== '' || a.fields.some((f) => f.n === k && f.t === 'textarea' && !f.req)) && !(v instanceof File)) nest(body, k, v);
       const ok = m.querySelector('[data-ok]'); ok.disabled = true; const tok = document.querySelector('input[name=_token]');
       try { const r = await fetch(a.url, { method: 'POST', headers: Object.assign({ Accept: 'application/json', 'X-CSRF-TOKEN': tok ? tok.value : '' }, hasFile ? {} : { 'Content-Type': 'application/json' }), body: hasFile ? fd : JSON.stringify(body) }); const j = await r.json().catch(() => ({}));
-        if (!r.ok) { m.querySelector('[data-err]').textContent = j.errors ? Object.values(j.errors).flat().join(' ') : (j.message || 'Request failed'); ok.disabled = false; return; } location.reload(); }
+        // `errors` can be present but empty (a plain conflict with no per-field errors) — treating a
+        // truthy-but-empty object as "has field errors" would swallow j.message and leave the box blank.
+        if (!r.ok) { const fieldMsg = j.errors && Object.keys(j.errors).length ? Object.values(j.errors).flat().join(' ') : ''; m.querySelector('[data-err]').textContent = fieldMsg || j.message || 'Request failed'; ok.disabled = false; return; } location.reload(); }
       catch (e) { m.querySelector('[data-err]').textContent = 'Network error'; ok.disabled = false; }
     };
   }));

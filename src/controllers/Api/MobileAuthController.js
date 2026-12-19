@@ -28,18 +28,21 @@ const publicUser = (u) => ({ country_code: require('../../support/CurrencyRule')
 async function findByLogin(login) {
   const l = str(login);
   if (!l) return null;
-  if (l.includes('@')) return models.User.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), l.toLowerCase()) });
+  const either = async (where) => (await models.AppUser.findOne({ where })) || models.User.findOne({ where });
+  if (l.includes('@')) return either(sequelize.where(sequelize.fn('lower', sequelize.col('email')), l.toLowerCase()));
   const d = normPhone(l).replace(/^\+/, '');
   const c = new Set([d]);
   for (let k = 1; k <= 3; k++) if (d.length - k >= 8 && d.slice(0, k) === d.slice(k, 2 * k)) c.add(d.slice(k));   // app sent the country code twice (e.g. +91 + 91XXXXXXXXXX)
   const list = [...c]; list.push(...list.map((x) => '+' + x));
-  return models.User.findOne({ where: { phone: { [require('sequelize').Op.in]: list } } });
+  return either({ phone: { [require('sequelize').Op.in]: list } });
 }
 
+const REFRESH_GRACE = new Map(); const REFRESH_GRACE_MS = Number(process.env.API_REFRESH_GRACE_SECONDS || 30) * 1000;
 async function issueTokens(user, req) {
   const refresh = T.newRefresh();
   await sequelize.query('INSERT INTO api_refresh_tokens (user_id, token_hash, expires_at, user_agent, ip, created_at, updated_at) VALUES (:u,:h,:e,:ua,:ip,:n,:n)',
     { replacements: { u: user.id, h: T.sha(refresh), e: plus(T.REFRESH_TTL), ua: req && req.get ? String(req.get('User-Agent') || '').slice(0, 190) : null, ip: req && req.ip ? String(req.ip).slice(0, 64) : null, n: now() } });
+  try { await require('../../services/Iam').recordLogin(req, { userId: user.id, username: user.email || user.phone || ('app#' + user.id), status: 'success', reason: 'mobile app (' + (user.role || user.account_type || 'app') + ')' }); } catch (_) { /* never blocks login */ }
   return { access_token: T.signAccess(user), refresh_token: refresh, token_type: 'Bearer', expires_in: T.ACCESS_TTL, user: publicUser(user) };
 }
 
@@ -83,11 +86,12 @@ const C = {
       country: country && !/^[A-Z]{2}$/.test(country) ? 'The country must be a 2-letter ISO code (e.g. CM).' : null,
       account_type: !ACCOUNT_TYPES.includes(type) ? `The account type must be one of: ${ACCOUNT_TYPES.join(', ')}.` : null,
     });
+    if (b.phone_proof_token && normPhone(require('../../services/FirebasePhone').checkProof(b.phone_proof_token)) !== phone) throw new ApiError(422, 'The phone verification does not match this phone number.', { phone_proof_token: ['The phone verification does not match this phone number.'] });
     const dup = {};
-    if (await models.User.findOne({ where: { phone } })) dup.phone = ['The phone has already been taken.'];
-    if (email && await models.User.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), email) })) dup.email = ['The email has already been taken.'];
+    if (await models.AppUser.findOne({ where: { phone } }) || await models.User.findOne({ where: { phone } })) dup.phone = ['The phone has already been taken.'];
+    if (email && (await models.AppUser.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), email) }) || await models.User.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), email) }))) dup.email = ['The email has already been taken.'];
     if (Object.keys(dup).length) throw new ApiError(422, 'The given data was invalid.', dup);
-    const user = await models.User.create({
+    const user = await models.AppUser.create({
       name, phone, email: email || `${phone.replace('+', '')}@phone.ashia.local`, password, role: ['transporter', 'fleet_owner'].includes(type) || (partnerRoute && type === 'company') ? 'transporter' : type, is_active: true, country: country || null,
       partner_status: 'pending', account_type: type, locale: str(req.get('Accept-Language')).slice(0, 2).toLowerCase() === 'fr' ? 'fr' : 'en',
     });
@@ -95,6 +99,10 @@ const C = {
     if (partnerRoute) {   // the company name typed at sign-up becomes the company's name (not the owner's)
       const cn = str(b.company_name || b.business_name || b.company); const PA = require('./PartnerAppController'); const rq = { apiUser: user, companyName: cn || undefined };
       await PA.partnerOf(rq); if (cn) await PA.saveCompanyName(rq, cn.slice(0, 255));
+    }
+    if (b.phone_proof_token) {   // phone already proven through Firebase: no code needed
+      await user.update({ phone_verified_at: now(), firebase_verified_at: now() });
+      return ok(res, { ...(await issueTokens(user, req)), otp_sent: false }, 'Registered.', 201);
     }
     const code = await createOtp(phone, 'verify');
     return ok(res, { ...(await issueTokens(user, req)), otp_sent: true, ...devOtp(code) }, 'Registered. A verification code was sent.', 201);
@@ -104,21 +112,40 @@ const C = {
     const b = req.body || {};
     validate({ login: !str(b.login) ? 'The login field is required.' : null, password: !b.password ? 'The password field is required.' : null });
     const user = await findByLogin(b.login);
-    if (!user || !user.is_active || !(await user.checkPassword(b.password))) throw new ApiError(401, 'Invalid credentials.');
+    if (!user || !user.is_active || !(await user.checkPassword(b.password))) { try { await require('../../services/Iam').recordLogin(req, { userId: user ? user.id : null, username: String(b.login).slice(0, 190), status: 'failed', reason: !user ? 'unknown account' : !user.is_active ? 'account deactivated' : 'invalid credentials' }); } catch (_) { /* */ } throw new ApiError(401, 'Invalid credentials.'); }
     const AC = require('./CustomerAccountController');
     if (await AC.twoFactorRequired(user)) return ok(res, await AC.twoFactorChallenge(user), 'Verification code sent.');
     return ok(res, await issueTokens(user, req), 'Login successful.');
   },
 
+  /** Item 106: refresh rotates the token, so two calls with the same token (app + push handler, a retry after a slow reply) used to make the 2nd fail and sign the user out.
+   *  The result of a rotation is kept for REFRESH_GRACE_MS and handed to any repeat call with the SAME old token (concurrent calls share one in-flight rotation).
+   *  After the window, or when the new pair was revoked (logout), the old token is rejected as before. */
   async refresh(req, res) {
     const rt = str((req.body || {}).refresh_token);
     validate({ refresh_token: !rt ? 'The refresh token field is required.' : null });
-    const [row] = await sequelize.query('SELECT * FROM api_refresh_tokens WHERE token_hash=:h', { replacements: { h: T.sha(rt) }, type: 'SELECT' });
-    if (!row || row.revoked_at || new Date(row.expires_at) < now()) throw new ApiError(401, 'Invalid or expired refresh token.');
-    const user = await models.User.findByPk(row.user_id);
-    if (!user || !user.is_active) throw new ApiError(401, 'Invalid or expired refresh token.');
+    const h = T.sha(rt); const nowMs = Date.now();
+    for (const [k, v] of REFRESH_GRACE) if (nowMs - v.at > REFRESH_GRACE_MS) REFRESH_GRACE.delete(k);
+    const hit = REFRESH_GRACE.get(h);
+    if (hit) {
+      const pair = await hit.p.catch(() => null);
+      if (pair) {
+        const [nr] = await sequelize.query('SELECT revoked_at, expires_at FROM api_refresh_tokens WHERE token_hash=:h', { replacements: { h: T.sha(pair.refresh_token) }, type: 'SELECT' });
+        if (nr && !nr.revoked_at && new Date(nr.expires_at) > now()) return ok(res, pair, 'Token refreshed.');
+      }
+      throw new ApiError(401, 'Invalid or expired refresh token.', {}, 'REFRESH_TOKEN_INVALID');
+    }
+    const p = module.exports.rotate(req, rt, h); REFRESH_GRACE.set(h, { at: nowMs, p });
+    try { return ok(res, await p, 'Token refreshed.'); } catch (e) { REFRESH_GRACE.delete(h); throw e; }
+  },
+
+  async rotate(req, rt, h) {
+    const [row] = await sequelize.query('SELECT * FROM api_refresh_tokens WHERE token_hash=:h', { replacements: { h }, type: 'SELECT' });
+    if (!row || row.revoked_at || new Date(row.expires_at) < now()) throw new ApiError(401, 'Invalid or expired refresh token.', {}, 'REFRESH_TOKEN_INVALID');
+    const user = await models.findAccount(row.user_id);
+    if (!user || !user.is_active) throw new ApiError(401, 'Invalid or expired refresh token.', {}, 'REFRESH_TOKEN_INVALID');
     await sequelize.query('UPDATE api_refresh_tokens SET revoked_at=:n WHERE id=:i', { replacements: { n: now(), i: row.id } });   // rotation
-    return ok(res, await issueTokens(user, req), 'Token refreshed.');
+    return issueTokens(user, req);
   },
 
   async logout(req, res) {
@@ -131,6 +158,7 @@ const C = {
       const [cu] = await sequelize.query('SELECT id FROM customers WHERE user_id=:u', { replacements: { u: req.apiUser.id }, type: 'SELECT' });
       if (cu) { const Push = require('../../services/Push'); if (tk || dv) await Push.deactivate(cu.id, { token: tk, deviceId: dv }); else await sequelize.query("UPDATE device_tokens SET status='inactive', last_error='logged out', updated_at=:n WHERE customer_id=:c", { replacements: { n: now(), c: cu.id } }); }
     } catch (e) { /* never blocks logout */ }
+    try { await require('../../services/Iam').audit(req.apiUser ? { id: req.apiUser.id, name: req.apiUser.name, role: req.apiUser.role } : null, req, { action: 'logout', module: 'auth', type: 'app_account', id: req.apiUser && req.apiUser.id }); } catch (_) { /* */ }
     return ok(res, {}, 'Logged out.');
   },
 
@@ -166,10 +194,12 @@ const C = {
   async resetPassword(req, res) {
     const b = req.body || {};
     const login = str(b.login || b.email || b.phone); const code = str(b.otp || b.code || b.token); const password = String(b.password || '');
-    validate({ login: !login ? 'The login field is required.' : null, otp: !code ? 'The otp field is required.' : null, password: password.length < 8 ? 'The password must be at least 8 characters.' : null });
+    const proof = b.phone_proof_token;
+    validate({ login: !login ? 'The login field is required.' : null, otp: !code && !proof ? 'The otp field is required.' : null, password: password.length < 8 ? 'The password must be at least 8 characters.' : null });
     const user = await findByLogin(login);
     if (!user) throw new ApiError(422, 'The code is invalid or has expired.', { otp: ['The code is invalid or has expired.'] });
-    await checkOtp(otpKey(login), 'reset', code);
+    if (proof) { if (otpKey(require('../../services/FirebasePhone').checkProof(proof)) !== otpKey(user.phone || '')) throw new ApiError(422, 'The phone verification does not match this account.', { phone_proof_token: ['The phone verification does not match this account.'] }); }
+    else await checkOtp(otpKey(login), 'reset', code);
     await user.update({ password });
     await sequelize.query('UPDATE api_refresh_tokens SET revoked_at=:n WHERE user_id=:u AND revoked_at IS NULL', { replacements: { n: now(), u: user.id } });
     return ok(res, {}, 'Password reset successful.');

@@ -1,0 +1,9 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p class="muted">Every number the road-freight price engine uses. Each change needs a reason and is kept in the audit trail. Demo seed values must be confirmed by operations and the accountant (GST in particular).</p></div></div>
+<div id="rp-root" data-token="<%= csrf_token() %>" data-write="<%= canWrite ? 1 : 0 %>"><div class="card"><div class="card-b">Loading…</div></div></div>
+<link rel="stylesheet" href="/book/book.css?v=2">
+<script src="/rp/rp.js?v=2"></script>
+<% __output = end(__output) %>

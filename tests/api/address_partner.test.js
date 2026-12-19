@@ -18,7 +18,7 @@ test('partner: company name kept, address fields stored, lanes, loads hidden unt
   const r = await api('POST', '/partner/register', { body: { name: 'Ramesh Kumar', company_name: 'Ganga Transport', phone: `+919${stamp}00`, email: `g${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'transporter', country: 'IN' } });
   assert.equal(r.status, 201, JSON.stringify(r.body)); const token = r.body.data.access_token;
   assert.equal(r.body.data.user.country_code, 'IN');
-  await models.sequelize.query('UPDATE users SET phone_verified_at=:t WHERE id=:i', { replacements: { t: new Date(), i: r.body.data.user.id } });
+  await models.sequelize.query('UPDATE app_accounts SET phone_verified_at=:t WHERE id=:i', { replacements: { t: new Date(), i: r.body.data.user.id } });
   let p = await api('GET', '/partner/profile', { token }); assert.equal(p.status, 200, JSON.stringify(p.body));
   assert.equal(p.body.data.name, 'Ganga Transport'); assert.equal(p.body.data.company_name, 'Ganga Transport'); assert.equal(p.body.data.owner_name, 'Ramesh Kumar');
   const bad = await api('PUT', '/partner/onboarding/address', { token, body: { city: 'Delhi', state: 'Delhi', country: 'India', phone: `+919${stamp}00`, postal_code: '12', lat: 28.5, lng: 77.2 } });
@@ -42,7 +42,7 @@ test('partner: company name kept, address fields stored, lanes, loads hidden unt
 test('partner: India company fields, services fields, documents per country, wizard step, admin detail + list progress', async () => {
   const r = await api('POST', '/partner/register', { body: { name: 'Owner Two', company_name: 'Delhi Road Line', phone: `+917${stamp}00`, email: `d${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'transporter', country: 'IN' } });
   assert.equal(r.status, 201, JSON.stringify(r.body)); const token = r.body.data.access_token;
-  await models.sequelize.query('UPDATE users SET phone_verified_at=:t WHERE id=:i', { replacements: { t: new Date(), i: r.body.data.user.id } });
+  await models.sequelize.query('UPDATE app_accounts SET phone_verified_at=:t WHERE id=:i', { replacements: { t: new Date(), i: r.body.data.user.id } });
   let st = await api('GET', '/partner/review-status', { token }); assert.equal(st.body.data.next_step, 'type'); assert.equal(st.body.data.last_completed_step, null);
   assert.equal((await api('PUT', '/partner/onboarding/type', { token, body: { type: 'transport_company' } })).status < 300, true);
   const co = { name: 'Delhi Road Line', business_type: 'partnership', registration_number: 'LLPIN-1', gst_number: '09AADFD7718M1Z3', pan_number: 'AADFD7718M', alternate_phone: `+919877665540`, years_of_experience: 12, website: 'https://delhiroadline.in', tax_id: 'AADFD7718M' };

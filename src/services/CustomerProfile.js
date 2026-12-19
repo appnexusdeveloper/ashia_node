@@ -13,7 +13,7 @@ async function load(id) {
   if (!c) c = await one('SELECT * FROM customers WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 1');
   if (!c) return null;
   const p = { id: c.id };
-  const user = c.user_id ? await one('SELECT name, email, phone, account_type, role, created_at FROM users WHERE id=:u', { u: c.user_id }) : null;
+  const user = c.user_id ? await one('SELECT name, email, phone, account_type, role, created_at FROM app_accounts WHERE id=:u', { u: c.user_id }) : null;
   const profile = await one('SELECT * FROM customer_profiles WHERE customer_id=:i', p);
   const [sh] = await q('SELECT COUNT(*) n, COALESCE(SUM(value),0) v FROM shipments WHERE customer_id=:id AND deleted_at IS NULL', { id: c.id });
   const [bk] = await q('SELECT COUNT(*) n FROM bookings WHERE customer_id=:id AND deleted_at IS NULL', { id: c.id });

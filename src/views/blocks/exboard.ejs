@@ -1,0 +1,47 @@
+<div id="exboard" style="grid-column:1/-1">
+  <div class="kpis" id="exb-kpis" style="display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px"></div>
+  <div class="card">
+    <div class="card-h"><h3><%= b['title'] %></h3>
+      <select id="exb-days" class="input" style="width:auto"><option value="1">Last 24 hours</option><option value="7" selected>Last 7 days</option><option value="30">Last 30 days</option></select>
+    </div>
+    <div class="card-b" style="overflow:auto">
+      <table class="table" style="width:100%"><thead><tr><th>Time</th><th>Exception</th><th>Severity</th><th>Vehicle</th><th>Driver</th><th>Transporter</th><th>Booking</th><th>Detail</th><th>Actions</th></tr></thead><tbody id="exb-body"><tr><td colspan="9">Loading…</td></tr></tbody></table>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var colors = { critical: ['#FDE8E8', '#B42318'], high: ['#FFF1DB', '#B45309'], medium: ['#FFF8DB', '#8A6A00'] };
+  var body = document.getElementById('exb-body'), kp = document.getElementById('exb-kpis'), sel = document.getElementById('exb-days');
+  function card(l, v, bg) { return '<div style="background:' + bg + ';border-radius:14px;padding:16px"><div style="font-size:12px;font-weight:600;color:#475569">' + l + '</div><div style="font-size:26px;font-weight:700;color:#123B78">' + v + '</div></div>'; }
+  function load() {
+    fetch('/admin/smart-alert-api/exceptions?days=' + sel.value, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (j) {
+        var d = j.data, s = d.summary;
+        kp.innerHTML = card('Exceptions (period)', s.total, '#EAF1FA') + card('Last 24 hours', s.last_24h, '#FFF8DB') + card('Critical', s.critical, '#FDE8E8') + card('Vehicles affected', s.vehicles_affected, '#EEF9F1');
+        if (!d.items.length) { body.innerHTML = '<tr><td colspan="9" style="text-align:center;padding:24px;color:#64748b">No trip exceptions recorded in this period.</td></tr>'; return; }
+        body.innerHTML = d.items.map(function (i) {
+          var c = colors[i.severity] || colors.medium;
+          var detail = [i.minutes != null ? i.minutes + ' min' : '', i.checkpoint, i.note].filter(Boolean).join(' · ');
+          return '<tr><td>' + esc(new Date(i.at).toLocaleString()) + '</td><td><b>' + esc(i.label) + '</b></td><td><span style="background:' + c[0] + ';color:' + c[1] + ';padding:2px 10px;border-radius:99px;font-weight:600;font-size:12px">' + esc(i.severity) + '</span></td><td>' + esc(i.plate || '—') + '</td><td>' + esc(i.driver || '—') + '</td><td>' + esc(i.transporter || '—') + '</td><td>' + (i.booking_id ? '#' + i.booking_id : '—') + '</td><td>' + esc(detail || '—') + (i.actions && i.actions.length ? '<br><small style="color:#55657f">' + i.actions.map(function (a) { return esc(a.action.replace('_', ' ')) + (a.by ? ' by ' + esc(a.by) : '') + (a.note ? ': ' + esc(a.note) : ''); }).join('<br>') + '</small>' : '') + '</td><td style="white-space:nowrap">' +
+            (i.acknowledged ? '<span style="color:#1a7f37;font-weight:600">Acknowledged</span> ' : '<button class="btn" data-xa="acknowledge" data-id="' + i.id + '" type="button">Acknowledge</button> ') +
+            '<button class="btn" data-xa="note" data-id="' + i.id + '" type="button">Note</button> ' +
+            (i.booking_id ? '<button class="btn" data-xa="notify_customer" data-id="' + i.id + '" type="button">Notify customer</button> ' : '') +
+            (i.driver_phone ? '<a class="btn" href="tel:' + esc(i.driver_phone) + '">Call driver</a> ' : '') +
+            (i.booking_id ? '<a class="btn" href="/admin/bookings/booking-details/' + i.booking_id + '">Open booking / reassign</a>' : '') + '</td></tr>';
+        }).join('');
+      })
+      .catch(function (e) { body.innerHTML = '<tr><td colspan="9" style="text-align:center;padding:24px;color:#B42318">Could not load exceptions (' + esc(e.message) + ').</td></tr>'; });
+  }
+  var tok = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+  body.addEventListener('click', function (e) {
+    var b = e.target.closest('[data-xa]'); if (!b) return; var a = b.dataset.xa, note = '';
+    if (a !== 'acknowledge') { note = prompt(a === 'note' ? 'Add a note for the team (at least 3 characters):' : 'Message to send the customer about this trip (at least 3 characters):'); if (!note) return; }
+    fetch('/admin/smart-alert-api/exceptions/' + b.dataset.id + '/actions', { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json', 'Content-Type': 'application/json', 'X-CSRF-TOKEN': tok }, body: JSON.stringify({ action: a, note: note }) })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok || j.success === false) throw new Error(j.message || r.status); load(); }); }).catch(function (x) { alert(x.message); });
+  });
+  sel.addEventListener('change', load); load(); setInterval(load, 30000);
+})();
+</script>

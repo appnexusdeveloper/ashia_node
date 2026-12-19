@@ -2,7 +2,7 @@
 /** Back-office review of what transporters submit from the Partner app (partner_records): approve/reject with real side effects. */
 const { Op } = require('sequelize');
 const models = require('../models');
-const { sequelize, Transporter, PartnerRecord: P, User, Dispatch, Vehicle } = models;
+const { sequelize, Transporter, PartnerRecord: P, AppUser: User, Dispatch, Vehicle } = models;
 
 const J = (v) => { if (v == null) return {}; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch (e) { return {}; } };
 const fail = (m, status) => Object.assign(new Error(m), { status });

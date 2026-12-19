@@ -52,7 +52,7 @@ test('A16/A18/A19/A20: partner sign-up creates a pending transporter visible to 
   const r = await api('POST', '/partner/register', { tok: null, body: { name: `Onb Trans ${stamp}`, phone, email: `onb${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'transporter' } });
   assert.equal(r.status, 201, JSON.stringify(r.body)); T = r.body.data.access_token || r.body.data.token;
   const gated = await api('PUT', '/partner/onboarding/type', { body: { partner_type: 'transporter' } }); assert.equal(gated.status, 403); assert.equal(gated.body.error.code, 'PHONE_NOT_VERIFIED');   // OTP gate
-  await models.sequelize.query("UPDATE users SET phone_verified_at=CURRENT_TIMESTAMP WHERE phone=:p", { replacements: { p: phone } });
+  await models.sequelize.query("UPDATE app_accounts SET phone_verified_at=CURRENT_TIMESTAMP WHERE phone=:p", { replacements: { p: phone } });
   const prof = await api('GET', '/partner/profile'); assert.equal(prof.status, 200);
   assert.equal(prof.body.data.sections.company.name, `Onb Trans ${stamp}`); assert.equal(prof.body.data.sections.address.phone, phone);
   assert.equal(prof.body.data.country, 'Chad');

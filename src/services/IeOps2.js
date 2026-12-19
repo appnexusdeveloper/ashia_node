@@ -106,7 +106,11 @@ async function storeDoc(owner, ownerId, customerId, type, file, meta = {}, extra
   const f = DC.takeFiles({ files: file ? [file] : [] }, ['pdf', 'jpg', 'png'])[0]; if (f.size > 10 * 1024 * 1024) throw E({ file: ['Max file size is 10 MB.'] });
   const rel = DC.store(`${owner}/${ownerId}`, f);
   await run("INSERT INTO freight_documents (customer_id, owner_type, owner_id, doc_type, file_path, original_name, mime, size, status, doc_number, authority, issue_date, expiry_date, version, supersedes_id, remarks, generated, created_at, updated_at) VALUES (:cu,:ow,:o,:ty,:p,:n,:m,:s,'Submitted',:dn,:au,:id,:ed,:v,:sp,:rm,:g,:t,:t)",
-    { cu: customerId, ow: owner, o: ownerId, ty: type, p: rel, n: f.name, m: f.mime, s: f.size, dn: str(meta.doc_number) || null, au: str(meta.authority) || null, id: str(meta.issue_date) || null, ed: str(meta.expiry_date) || null, v: extra.version || 1, sp: extra.supersedes || null, rm: str(meta.remarks) || null, g: extra.generated ? 1 : 0, t: now() });
+    // `generated` is a native boolean column; Postgres parameter binding rejects an integer 1/0 for it
+    // (unlike the plain-boolean INSERT in IeOps.js's uploadFor, which doesn't touch this column at all) —
+    // this made every document upload that goes through this richer insert (all Import/Export order
+    // documents) fail with a DB type error, on top of the freight_documents.owner_id FK bug fixed earlier.
+    { cu: customerId, ow: owner, o: ownerId, ty: type, p: rel, n: f.name, m: f.mime, s: f.size, dn: str(meta.doc_number) || null, au: str(meta.authority) || null, id: str(meta.issue_date) || null, ed: str(meta.expiry_date) || null, v: extra.version || 1, sp: extra.supersedes || null, rm: str(meta.remarks) || null, g: !!extra.generated, t: now() });
   return (await one('SELECT id FROM freight_documents WHERE owner_type=:ow AND owner_id=:o ORDER BY id DESC', { ow: owner, o: ownerId })).id;
 }
 function metaCheck(m) {

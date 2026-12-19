@@ -13,7 +13,13 @@ module.exports = {
     const devices = await q("SELECT d.id, d.platform, d.device_id, d.status, d.last_error, d.last_sent_at, d.updated_at, d.token, c.id customer_id, c.name customer, c.code FROM device_tokens d JOIN customers c ON c.id = d.customer_id ORDER BY d.updated_at DESC LIMIT 100");
     const [n] = await q("SELECT COUNT(*) n FROM device_tokens WHERE status <> 'inactive'");
     const log = await q("SELECT recipient, subject, event_type, status, error, created_at FROM message_log WHERE channel = 'Push' ORDER BY id DESC LIMIT 15").catch(() => []);
-    return { status, active: Number(n.n), devices: devices.map((d) => ({ ...d, token: `${d.token.slice(0, 10)}…${d.token.slice(-6)}` })), log };
+    const J = (v) => { if (!v) return {}; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch (e) { return {}; } };
+    const mask = (t) => (t ? `${String(t).slice(0, 10)}…${String(t).slice(-6)}` : '—');
+    const pr = await q("SELECT r.id, r.ref, r.status, r.data, r.updated_at, t.id owner_id, t.name owner, t.code owner_code FROM partner_records r JOIN transporters t ON t.id = r.transporter_id WHERE r.kind = 'device' AND r.status <> 'removed' ORDER BY r.updated_at DESC LIMIT 100").catch(() => []);
+    const dr = await q("SELECT r.id, r.ref, r.status, r.data, r.updated_at, d.id owner_id, d.name owner, d.code owner_code FROM driver_records r JOIN drivers d ON d.id = r.driver_id WHERE r.kind = 'device' AND r.status <> 'revoked' ORDER BY r.updated_at DESC LIMIT 100").catch(() => []);
+    const partnerDevices = [...pr.map((r) => { const x = J(r.data); return { id: r.id, kind: 'partner', party: 'Transporter', owner: r.owner, owner_code: r.owner_code, owner_id: r.owner_id, platform: x.platform || null, device_id: x.device_id || null, token: mask(r.ref), status: r.status === 'active' ? 'active' : 'inactive', last_error: x.last_error || '', updated_at: r.updated_at }; }),
+      ...dr.map((r) => { const x = J(r.data); return { id: r.id, kind: 'driver', party: 'Driver', owner: r.owner, owner_code: r.owner_code, owner_id: r.owner_id, platform: x.platform || null, device_id: x.device_id || r.ref || null, token: mask(x.fcm_token || x.dead_token), status: x.fcm_token && r.status !== 'inactive' ? 'active' : 'inactive', last_error: x.last_error || '', updated_at: r.updated_at }; })];
+    return { status, active: Number(n.n), partnerDevices, devices: devices.map((d) => ({ ...d, token: `${d.token.slice(0, 10)}…${d.token.slice(-6)}` })), log };
   },
   /** POST /admin/push/settings {service_account: <json text>} ; empty clears the stored key. */
   async saveSettings(req, res) {
@@ -23,8 +29,21 @@ module.exports = {
   async testToken(req, res) {
     const b = req.body || {}; const token = String(b.token || '').trim(); if (token.length < 8) return res.status(422).json({ message: 'Paste a device FCM token.' });
     if (!Push.fcmConfigured() && !process.env.PUSH_GATEWAY_URL) return res.status(409).json({ message: 'Push is not configured.' });
-    const ok = await Push.send({ token, platform: 'android' }, String(b.title || 'ASHIA test notification').slice(0, 120), String(b.body || 'Test push from the admin portal.').slice(0, 240), null, { type: 'test', booking_id: '', reference: 'TEST' });
+    let extra = {}; if (b.data !== undefined && b.data !== '') { try { extra = typeof b.data === 'string' ? JSON.parse(b.data) : b.data; } catch (e) { return res.status(422).json({ message: 'data must be valid JSON.' }); } if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return res.status(422).json({ message: 'data must be a JSON object.' }); }
+    const opts = { ...(b.channel_id ? { channel_id: String(b.channel_id).slice(0, 60) } : {}), ...(b.sound ? { sound: String(b.sound).slice(0, 60) } : {}) };
+    const ok = await Push.send({ token, platform: 'android' }, String(b.title || 'ASHIA test notification').slice(0, 120), String(b.body || 'Test push from the admin portal.').slice(0, 240), null, { type: 'test', booking_id: '', reference: 'TEST', ...extra }, Object.keys(opts).length ? opts : null);
     res.json({ sent: ok });
+  },
+  /** POST /admin/push/test-device {kind: 'partner'|'driver'|'customer', id, title?, body?, channel_id?, sound?, data?}: test push to one device row of the devices table. */
+  async testDevice(req, res) {
+    const b = req.body || {}; const { sequelize } = require('../models'); const q = (sql, r) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
+    let token = null; const id = parseInt(b.id, 10) || 0;
+    if (b.kind === 'customer') token = ((await q('SELECT token FROM device_tokens WHERE id = :i', { i: id }))[0] || {}).token;
+    else if (b.kind === 'partner') token = ((await q("SELECT ref token FROM partner_records WHERE id = :i AND kind = 'device'", { i: id }))[0] || {}).token;
+    else if (b.kind === 'driver') { const r = (await q("SELECT data FROM driver_records WHERE id = :i AND kind = 'device'", { i: id }))[0]; try { token = r ? (typeof r.data === 'string' ? JSON.parse(r.data) : r.data).fcm_token : null; } catch (e) { token = null; } }
+    else return res.status(422).json({ message: 'kind must be partner, driver or customer.' });
+    if (!token) return res.status(404).json({ message: 'That device has no usable token.' });
+    req.body = { ...b, token }; return module.exports.testToken(req, res);
   },
   /** GET /admin/push/devices?customer_id=: registered tokens (masked), status, last error. */
   async devices(req, res) {

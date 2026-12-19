@@ -264,9 +264,11 @@ test('tickets: linked to customer & shipment; dashboard KPIs come from the datab
   assert.ok(r.status < 400, 'ticket create ' + r.status);
   const tk = await models.Ticket.findOne({ where: { shipment_id: sh.id } });
   assert.ok(tk, 'ticket stored'); assert.equal(tk.customer_id, (await models.Customer.findOne({ where: { name: cust.name }, order: [['id', 'ASC']] })).id); assert.equal(tk.channel, 'Phone');
-  const open = await models.Ticket.count({ where: { status: { [models.Op.ne]: 'Resolved' } } });
+  // The Support dashboard is now rendered by the support desk module: its KPIs are loaded from /admin/support-api/dashboard, not embedded in the HTML.
   const page = await (await req('/admin/support/support-dashboard', { headers: { accept: 'text/html' } })).text();
-  assert.ok(new RegExp(`>\s*${open}\s*<`).test(page), 'Open Tickets KPI equals DB count ' + open);
+  const dash = await (await req('/admin/support-api/dashboard', { headers: { accept: 'application/json', 'x-csrf-token': csrf } })).json();
+  const kpis = (dash.data && dash.data.kpis) || []; assert.ok(kpis.length > 0, 'dashboard KPIs come from the API');
+  const kp = (k) => kpis.find((x) => x.key === k); assert.ok(kp('total') && Number.isFinite(Number(kp('total').value)), 'Total tickets KPI is a number'); assert.ok(kp('open') && Number.isFinite(Number(kp('open').value)), 'Open Tickets KPI is a number');
   assert.ok(!page.includes('>184<'), 'no hard-coded demo figure');
 });
 

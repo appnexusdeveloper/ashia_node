@@ -71,7 +71,7 @@ test('partner registration, address phones and vehicle compliance follow app con
   const prevOtp = process.env.ALLOW_DEBUG_OTP; process.env.ALLOW_DEBUG_OTP = '0'; const prevEnv = process.env.NODE_ENV; process.env.NODE_ENV = 'test';   // this contract check runs with debug codes disabled, as in production
   let reg; try { reg = await api('POST', '/partner/register', { body: { name: `Partner ${stamp}`, phone: `+23760${stamp}4`, email: `partner${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'company' } }); } finally { if (prevOtp === undefined) delete process.env.ALLOW_DEBUG_OTP; else process.env.ALLOW_DEBUG_OTP = prevOtp; if (prevEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = prevEnv; }
   assert.equal(reg.status, 201, JSON.stringify(reg.body)); assert.equal(reg.body.data.user.role, 'transporter'); assert.equal(reg.body.data.debug_otp, undefined);
-  const token = reg.body.data.access_token; await models.sequelize.query('UPDATE users SET phone_verified_at=CURRENT_TIMESTAMP WHERE id=:i', { replacements: { i: reg.body.data.user.id } });   // onboarding needs a verified phone
+  const token = reg.body.data.access_token; await models.sequelize.query('UPDATE app_accounts SET phone_verified_at=CURRENT_TIMESTAMP WHERE id=:i', { replacements: { i: reg.body.data.user.id } });   // onboarding needs a verified phone
   const prof = await api('GET', '/partner/profile', { token }); assert.equal(prof.status, 200);
   const invalidPhone = await api('PUT', '/partner/onboarding/address', { token, body: { city: 'N\'Djamena', state: 'Test State', country: 'TD', phone: '+2356612345656' } });
   assert.equal(invalidPhone.status, 422); assert.ok(invalidPhone.body.error.field_errors.phone);

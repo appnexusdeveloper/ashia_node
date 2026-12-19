@@ -1,13 +1,39 @@
 <div class="card" style="height:100%">
-    <div class="card-h"><h3><%= b['title'] %></h3><a class="link" href="#">View All <%- icon('arrow-right', {style: 'width:14px;height:14px'}) %></a></div>
-    <div class="card-b">
-        <% for (const a of b['items']) { %>
-            <% const __href = a[5] || null; %>
+    <div class="card-h"><h3><%= b['title'] %></h3><% if (!b['live_list']) { %><a class="link" href="#">View All <%- icon('arrow-right', {style: 'width:14px;height:14px'}) %></a><% } %></div>
+    <div class="card-b"<% if (b['live_list']) { %> id="live-list" style="max-height:560px;overflow:auto"<% } %>>
+        <% if (b['live_list']) { %>
+            <div class="li-s">Loading vehicles…</div>
+        <% } else { for (const a of b['items']) { %>
+            <% const __raw = a[5] || null; const __href = Array.isArray(__raw) ? '/admin/' + __raw.join('/') : __raw; %>
             <% if (__href) { %><a href="<%= __href %>" class="list-item" style="text-decoration:none;color:inherit;cursor:pointer"><% } else { %><div class="list-item"><% } %>
                 <span class="ico-circle <%= a[3] ?? 'blue' %>"><%- icon(a[4] ?? 'info') %></span>
                 <div><div class="li-t"><%= a[0] %></div><div class="li-s"><%= a[1] %></div></div>
                 <div class="li-r"><%= a[2] %></div>
             <% if (__href) { %></a><% } else { %></div><% } %>
-        <% } %>
+        <% } } %>
     </div>
 </div>
+<% if (b['live_list']) { %>
+<script>
+(function () {
+  var el = document.getElementById('live-list'); if (!el) return;
+  var cls = { moving: 'green', idle: 'amber', offline: 'red' };
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  function ago(t) { if (!t) return 'no fix'; var m = Math.round((Date.now() - new Date(t).getTime()) / 60000); return m < 1 ? 'now' : m < 60 ? m + ' min' : Math.round(m / 60) + ' h'; }
+  function load() {
+    fetch('/admin/smart-alert-api/live-positions', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (j) {
+        var vs = (j.data.vehicles || []).slice().sort(function (a, b) { return (a.state === 'offline') - (b.state === 'offline'); });
+        if (!vs.length) { el.innerHTML = '<div class="li-s">No vehicles registered yet.</div>'; return; }
+        el.innerHTML = vs.map(function (v) {
+          var sub = [v.transporter, v.driver && v.driver.name, v.booking_id ? 'Booking #' + v.booking_id : 'No active trip', v.next_checkpoint ? 'next ' + v.next_checkpoint.kind : ''].filter(Boolean).join(' · ');
+          return '<div class="list-item"><span class="ico-circle ' + (cls[v.state] || 'blue') + '"></span><div><div class="li-t">' + esc(v.plate) + ' · ' + esc(v.state) + '</div><div class="li-s">' + esc(sub) + '</div></div><div class="li-r">' + ago(v.updated_at) + '</div></div>';
+        }).join('');
+      })
+      .catch(function () { el.innerHTML = '<div class="li-s">Live vehicle list unavailable. Retrying…</div>'; });
+  }
+  load(); setInterval(load, 10000);
+})();
+</script>
+<% } %>

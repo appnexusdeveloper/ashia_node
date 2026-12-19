@@ -77,13 +77,13 @@ const SPECS = {
     'Active Branches': async () => N(await count('branches', "status = 'Active'")),
     Regions: async () => N(await agg('branches', 'COUNT(DISTINCT country)')),
   },
-  'global-ops/global-overview': { 'At Risk': async () => N(await atRisk()) },
+  'global-ops/global-overview': { Delayed: async () => N(await delayedCount()), 'At Risk': async () => N(await atRisk()) },
   'global-ops/delayed-at-risk': {
     Delayed: async () => N(await delayedCount()),
     'At Risk': async () => N(await atRisk()),
     'Avg. Delay': async () => {
       const dw = delayedWhere(); const r = await rows('shipments', `${dw.w} AND eta IS NOT NULL`, dw.p, 'eta');
-      return r.length ? D1(r.reduce((a, x) => a + Math.max(0, days(x.eta, now())), 0) / r.length) + ' d' : '—';
+      return r.length ? D1(r.reduce((a, x) => a + Math.max(0, Math.round(days(dayjs(x.eta).startOf('day'), dayjs(now()).startOf('day'))))   /* whole calendar days, same as the "N d late" shown per row */, 0) / r.length) + ' d' : '—';
     },
     'Penalty Exposure': async () => N(await sum('claims', 'claimed', "type = 'Delay penalty' AND status IN ('Pending', 'Under Review')")),
   },

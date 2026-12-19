@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 /** Driver app routes: mounted at /api/v1/driver. 247 endpoints from docs/DRIVER_APP_API_ENDPOINTS.md. Handlers live in DriverAppController. */
 const express = require('express');
 const H = require('../controllers/Api/DriverAppController');
@@ -53,6 +53,7 @@ module.exports = (authApi, limit) => {
   sec('put', '/driver/preferences/country', async (q, s) => { await H.driverOf(q); const c = String((q.body || {}).country || '').toUpperCase(); if (!/^[A-Z]{2}$/.test(c)) throw E('country', 'Provide a 2-letter country code.'); ok(s, await H.kv(q, 'settings', { country: c }), 'Country updated.'); });
   // 3 Auth
   lim('post', '/auth/login', H.login);
+  lim('post', '/auth/firebase/login', require('../controllers/Api/FirebaseAuthController').driver);
   lim('post', '/auth/2fa/verify', AC.verify2fa);
   lim('post', '/auth/activate/verify-details', H.activateVerify);
   lim('post', '/auth/otp/send', C.otpSend); lim('post', '/auth/otp/resend', C.otpResend); lim('post', '/auth/otp/verify', C.otpVerify);
@@ -60,7 +61,7 @@ module.exports = (authApi, limit) => {
   lim('post', '/auth/phone/change', H.phoneChange);
   lim('post', '/auth/password/forgot', C.forgotPassword); lim('post', '/auth/pin/forgot', H.pinForgot); lim('post', '/auth/password/reset', H.passwordReset);
   lim('post', '/auth/pin/login', H.pinLogin); sec('post', '/auth/biometric/enable', H.biometricEnable); lim('post', '/auth/biometric/login', H.biometricLogin);
-  lim('post', '/auth/refresh', C.refresh); sec('post', '/auth/logout', C.logout); sec('get', '/auth/session-status', H.sessionStatus);
+  r.post('/auth/refresh', wrap(C.refresh)); sec('post', '/auth/logout', C.logout); sec('get', '/auth/session-status', H.sessionStatus);
   sec('post', '/devices/register', H.deviceRegister); sec('get', '/devices', H.devices); sec('put', '/devices/fcm-token', H.fcmToken); sec('delete', '/devices/:deviceId', H.deviceRevoke);
   // 4 Identity verification
   sec('get', '/verification/status', async (q, s) => { await H.driverOf(q); const g = async (k) => (await R.findAll({ where: { driver_id: q.driver.id, kind: k } })); const docs = (await g('verification_document')); const self = (await g('verification_selfie')); const sub = (await g('verification_submission')).pop(); ok(s, { status: sub ? sub.status : 'not_submitted', documents: docs.length, selfie: self.length > 0, rejection_reason: sub ? J(sub.data).rejection_reason || null : null }); });
@@ -76,7 +77,7 @@ module.exports = (authApi, limit) => {
   sec('post', '/profile/photo', H.photo); sec('get', '/profile/photo', H.photoGet); sec('post', '/profile/change-requests', H.changeRequestCreate); sec('get', '/profile/change-requests', H.lister('change_request', 'd'));
   pub('get', '/master/blood-groups', H.master('bloodGroups')); pub('get', '/master/nationalities', H.master('nationalities')); pub('get', '/master/relationships', H.master('relationships'));
   // 6 Licence & compliance
-  sec('get', '/licence', async (q, s) => { await H.driverOf(q); ok(s, await H.kv(q, 'licence')); }); sec('put', '/licence', H.licenceSave);
+  sec('get', '/licence', async (q, s) => { await H.driverOf(q); ok(s, await H.licenceKv(q)); }); sec('put', '/licence', H.licenceSave);
   pub('get', '/master/licence-categories', H.master('licenceCategories')); pub('get', '/master/vehicle-types', H.master('vehicleTypes'));
   sec('put', '/licence/categories', H.licenceCategories); sec('post', '/licence/documents', H.licenceDocs);
   sec('post', '/documents', H.docUpload); sec('get', '/documents', H.documentsAll); sec('get', '/documents/:id', H.docShow); sec('delete', '/documents/:id', H.docDelete); sec('post', '/documents/:id/renew', H.docRenew);
@@ -97,11 +98,26 @@ module.exports = (authApi, limit) => {
   sec('get', '/assignments', H.assignments); sec('get', '/assignments/new', H.assignmentNew); sec('get', '/assignments/:id', H.assignment);
   sec('get', '/assignments/:id/cargo', H.cargo); sec('get', '/assignments/:id/locations', H.locations); sec('get', '/assignments/:id/route', H.route); sec('get', '/assignments/:id/instructions', H.instructions);
   sec('get', '/assignments/:id/documents', H.jobDocs); sec('get', '/assignments/:id/documents/:docId/download', H.jobDocDownload);
+  // Trips arrive already assigned: milestones drive the booking status (PICKED_UP, IN_TRANSIT, DELIVERED); no customer price/quotation/payout is ever returned.
+  sec('post', '/assignments/:id/milestones', async (q, s2) => { const a = await H.asg(q); const sh = await require('../models').Shipment.findByPk(a.shipment_id); ok(s2, { assignment_id: a.id, ...(await require('../services/SmartAlert').driverMilestone(q.driver.id, sh && sh.booking_id, q.body || {})) }); });
+  // 163: extra costs raised on a trip (toll, waiting, parking, other) with an optional photo and note. They change nothing until Admin approves them. The driver never sees the customer price.
+  sec('post', '/assignments/:id/extra-charges', async (q, s2) => {
+    const a = await H.asg(q); const b = q.body || {}; const type = String(b.type || '').toLowerCase().replace(/[\s-]+/g, '_');
+    if (!['toll', 'waiting_time', 'parking', 'other'].includes(type)) throw E('type', 'The type must be one of: toll, waiting_time, parking, other.');
+    const amount = Math.round(Number(b.amount) * 100) / 100; if (!(amount > 0)) throw E('amount', 'The amount must be greater than zero.');
+    if (type === 'other' && !String(b.note || '').trim()) throw E('note', 'Add a note that explains the charge.');
+    const fl = H.files(q, { optional: true, allowed: ['png', 'jpg', 'webp', 'pdf'], field: 'photo' });
+    const sh = await require('../models').Shipment.findByPk(a.shipment_id);
+    const x = await H.add(q, 'extra_charge', { type, amount, note: b.note ? String(b.note).slice(0, 500) : null, waiting_minutes: b.waiting_minutes == null ? null : Number(b.waiting_minutes), booking_id: sh ? sh.booking_id : null, currency: b.currency || null, files: fl }, { a, status: 'pending' });
+    try { await require('../services/SmartAlert').notifyAdminsExtraCharge(sh && sh.booking_id, type, amount); } catch (e) { /* best effort */ }
+    ok(s2, H.out(x), 'Extra charge sent for approval.', 201);
+  });
+  sec('get', '/assignments/:id/extra-charges', async (q, s2) => { const a = await H.asg(q); const rows = await R.findAll({ where: { dispatch_id: a.id, kind: 'extra_charge' }, order: [['id', 'DESC']] }); ok(s2, rows.map(H.out)); });
   sec('post', '/assignments/:id/accept', H.accept); sec('post', '/assignments/:id/reject', H.reject); pub('get', '/master/rejection-reasons', H.master('rejectionReasons'));
-  sec('post', '/assignments/:id/acknowledge', cr({ kind: 'assignment_ack', scope: 'a', once: true, status: 'acknowledged' }));
-  sec('post', '/assignments/:id/acknowledge-instructions', cr({ kind: 'instructions_ack', scope: 'a', once: true, status: 'acknowledged' }));
+  sec('post', '/assignments/:id/acknowledge', cr({ kind: 'assignment_ack', scope: 'a', once: true, idempotent: true, status: 'acknowledged' }));
+  sec('post', '/assignments/:id/acknowledge-instructions', cr({ kind: 'instructions_ack', scope: 'a', once: true, idempotent: true, status: 'acknowledged' }));
   sec('get', '/assignments/:id/readiness', H.readiness);
-  sec('post', '/assignments/:id/readiness-acknowledgement', cr({ kind: 'readiness_ack', scope: 'a', once: true, status: 'acknowledged', from: ['accepted', 'inspected'], to: undefined, check: undefined }));
+  sec('post', '/assignments/:id/readiness-acknowledgement', cr({ kind: 'readiness_ack', scope: 'a', once: true, idempotent: true, status: 'acknowledged', from: ['accepted', 'inspected'], to: undefined, fn: async (q, a) => { await H.submitRelease(a); return {}; }, onRepeat: async (q, a) => { await H.submitRelease(a); }, check: async (b, q, a) => { if (!(await H.inspectionDone(a, !!(await R.findOne({ where: { dispatch_id: a.id, kind: 'inspection', status: { [Op.in]: ['submitted', 'approved'] } } }))))) throw new ApiError(409, 'Complete and submit the pre-trip inspection before requesting dispatch release.', { blockers: ['inspection_submitted'] }, 'READINESS_BLOCKED'); } }));
   sec('get', '/assignments/:id/dispatch-status', H.dispatchStatus); sec('get', '/assignments/:id/crew', H.crew);
   sec('post', '/assignments/:id/crew/confirm', cr({ kind: 'crew', scope: 'a', status: 'confirmed', check: (b) => { if (b.co_driver !== undefined && b.co_driver !== null && typeof b.co_driver !== 'object') throw E('co_driver', 'The co-driver must be an object with name and phone.'); } }));
   sec('post', '/assignments/:id/issues', cr({ kind: 'assignment_issue', scope: 'a', need: ['type', 'description'], status: 'open', notify: 'Issue reported' }));
@@ -111,18 +127,18 @@ module.exports = (authApi, limit) => {
   const draft = async (q) => { const x = await insp(q); if (x.status !== 'draft') throw new ApiError(409, 'The inspection has already been submitted.'); return x; };
   const patch = (x, d) => x.update({ data: { ...J(x.data), ...d } });
   sec('get', '/assignments/:id/inspection-template', async (q, s) => { await H.asg(q); ok(s, M.inspectionTemplate); });
-  sec('post', '/assignments/:id/inspections', async (q, s) => { const a = await H.asg(q); const st = await H.stateOf(a); if (!['accepted', 'inspected'].includes(st)) throw new ApiError(409, `Inspection is not allowed while the trip is "${st}".`, {}, 'INVALID_TRIP_STATE'); const ex = await R.findOne({ where: { dispatch_id: a.id, kind: 'inspection', status: 'draft' } }); if (ex) return ok(s, H.out(ex), 'Draft resumed.'); ok(s, H.out(await H.add(q, 'inspection', { checklist: [], defects: [], photos: [] }, { a, status: 'draft' })), 'Inspection started.', 201); });
+  sec('post', '/assignments/:id/inspections', async (q, s) => { const a = await H.asg(q); const st = await H.stateOf(a); if (!['accepted', 'inspected'].includes(st)) throw new ApiError(409, `Inspection is not allowed while the trip is "${st}".`, {}, 'INVALID_TRIP_STATE'); const ex = await R.findOne({ where: { dispatch_id: a.id, kind: 'inspection', status: 'draft' } }); if (ex) return ok(s, H.out(ex), 'Draft resumed.'); const done = await R.findOne({ where: { dispatch_id: a.id, kind: 'inspection', status: { [Op.in]: ['submitted', 'approved'] } }, order: [['id', 'DESC']] }); if (done) return ok(s, { ...H.out(done), trip_state: st }, 'Inspection already submitted.'); ok(s, H.out(await H.add(q, 'inspection', { checklist: [], defects: [], photos: [] }, { a, status: 'draft' })), 'Inspection started.', 201); });
   sec('put', '/inspections/:inspId/checklist', async (q, s) => { const x = await draft(q); const it = (q.body || {}).items; if (!Array.isArray(it) || !it.length) throw E('items', 'Provide the checklist items.'); for (const i of it) { if (!i.item) throw E('items', 'Every item needs a name.'); if (!M.inspectionTemplate.results.includes(i.result)) throw E('items', 'Each result must be pass, fail or na.'); if (i.result === 'fail' && !i.comment) throw E('items', `A comment is required for failed item "${i.item}".`); } await patch(x, { checklist: it }); ok(s, H.out(x), 'Checklist saved.'); });
   sec('put', '/inspections/:inspId/fuel-odometer', async (q, s) => { const x = await draft(q); const b = q.body || {}; for (const f of ['odometer', 'fuel_level']) { if (b[f] === undefined) throw E(f, `The ${f.replace('_', ' ')} field is required.`); if (!Number.isFinite(Number(b[f])) || Number(b[f]) < 0) throw E(f, `The ${f.replace('_', ' ')} must be a positive number.`); } if (Number(b.fuel_level) > 100) throw E('fuel_level', 'The fuel level is a percentage (0-100).'); await patch(x, { odometer: Number(b.odometer), fuel_level: Number(b.fuel_level), fuel_added: Number(b.fuel_added || 0) }); ok(s, H.out(x), 'Saved.'); });
   sec('post', '/inspections/:inspId/fuel-receipt', async (q, s) => { const x = await draft(q); const f = H.files(q, { field: 'receipt' }); await patch(x, { fuel_receipt: f }); ok(s, H.out(x), 'Receipt uploaded.'); });
   sec('post', '/inspections/:inspId/photos', async (q, s) => { const x = await draft(q); const f = H.files(q, { allowed: ['png', 'jpg', 'webp'] }); await patch(x, { photos: [...(J(x.data).photos || []), ...f] }); ok(s, H.out(x), 'Photos uploaded.'); });
   sec('post', '/inspections/:inspId/defects', async (q, s) => { const x = await draft(q); const b = q.body || {}; if (!b.description) throw E('description', 'The description field is required.'); if (!['minor', 'major', 'critical'].includes(b.severity)) throw E('severity', 'The severity must be minor, major or critical.'); await patch(x, { defects: [...(J(x.data).defects || []), { description: b.description, severity: b.severity, comment: b.comment || null }] }); ok(s, H.out(x), 'Defect reported.', 201); });
-  sec('post', '/inspections/:inspId/submit', async (q, s) => { const x = await draft(q); const d = J(x.data); if ((q.body || {}).declaration !== true) throw E('declaration', 'You must accept the declaration.'); if (!(d.checklist || []).length) throw E('checklist', 'Complete the checklist first.'); if (d.odometer === undefined) throw E('odometer', 'Record the fuel level and odometer first.'); const a = await R.sequelize.models.Dispatch.findByPk(x.dispatch_id); const crit = (d.defects || []).some((y) => y.severity === 'critical') || (d.checklist || []).some((y) => y.result === 'fail' && /brake/i.test(y.item)); await x.update({ status: crit ? 'under_review' : 'submitted' }); if (!crit && (await H.stateOf(a)) === 'accepted') await H.add(q, 'state', {}, { a, status: 'inspected' }); ok(s, { ...H.out(x), trip_state: crit ? 'accepted' : 'inspected', blocked: crit }, crit ? 'Inspection submitted for review. A critical defect blocks departure.' : 'Inspection submitted.'); });
+  sec('post', '/inspections/:inspId/submit', async (q, s) => { const x0 = await insp(q); if (x0.status !== 'draft') return ok(s, H.out(x0), 'Inspection already submitted.'); const x = await draft(q); const d = J(x.data); if ((q.body || {}).declaration !== true) throw E('declaration', 'You must accept the declaration.'); if (!(d.checklist || []).length) throw E('checklist', 'Complete the checklist first.'); if (d.odometer === undefined) throw E('odometer', 'Record the fuel level and odometer first.'); const a = await R.sequelize.models.Dispatch.findByPk(x.dispatch_id); const crit = (d.defects || []).some((y) => y.severity === 'critical') || (d.checklist || []).some((y) => y.result === 'fail' && /brake/i.test(y.item)); await x.update({ status: crit ? 'under_review' : 'submitted' }); if (!crit && (await H.stateOf(a)) === 'accepted') await H.add(q, 'state', {}, { a, status: 'inspected' }); ok(s, { ...H.out(x), trip_state: crit ? 'accepted' : 'inspected', blocked: crit }, crit ? 'Inspection submitted for review. A critical defect blocks departure.' : 'Inspection submitted.'); });
   sec('get', '/inspections', H.lister('inspection', 'd')); sec('get', '/inspections/:inspId', async (q, s) => ok(s, H.out(await insp(q))));
   // 11 Pickup & loading
   sec('get', '/assignments/:id/pickup', async (q, s) => { const a = await H.asg(q); const sh = await require('../models').Shipment.findByPk(a.shipment_id); ok(s, { address: sh && sh.origin, pickup_location: (await H.places(a, sh)).pickup, instructions: M.defaultInstructions, trip_state: await H.stateOf(a) }); });
   sec('post', '/assignments/:id/navigation/start', cr({ kind: 'navigation_log', scope: 'a', status: 'started', geo: true, from: ['accepted', 'inspected'], to: undefined }));
-  sec('post', '/assignments/:id/arrival', cr({ kind: 'arrival', scope: 'a', status: 'confirmed', geo: true, from: ['accepted', 'inspected'], to: 'at_pickup', repeat: false }));
+  sec('post', '/assignments/:id/arrival', cr({ kind: 'arrival', scope: 'a', status: 'confirmed', geo: true, from: ['accepted', 'inspected'], to: 'at_pickup', repeat: false, check: async (b, q, a) => { const rel = await H.releaseOf(a); if (['pending', 'changes_requested'].includes(rel.release_status)) throw new ApiError(409, 'Dispatch is not released yet. Operations has to approve the release before you start the trip.', { release_status: rel.release_status }, 'DISPATCH_NOT_RELEASED'); } }));
   sec('post', '/assignments/:id/arrival/photos', cr({ kind: 'arrival_photo', scope: 'a', files: true, status: 'uploaded' }));
   sec('post', '/assignments/:id/loading/start', cr({ kind: 'loading_start', scope: 'a', status: 'started', from: ['at_pickup'], to: 'loading' }));
   sec('get', '/assignments/:id/loading/checklist', async (q, s) => { const a = await H.asg(q); const d = await R.findOne({ where: { dispatch_id: a.id, kind: 'cargo_verification' } }); ok(s, { items: M.loadingChecklist.map((i) => ({ item: i, done: !!d && (J(d.data).checklist || []).includes(i) })) }); });
@@ -156,7 +172,7 @@ module.exports = (authApi, limit) => {
   // 13 Checkpoints & border
   sec('get', '/assignments/:id/checkpoints', H.checkpoints); sec('post', '/assignments/:id/checkpoints/:cpId/arrival', H.checkpointStep('arrival')); sec('post', '/assignments/:id/checkpoints/:cpId/departure', H.checkpointStep('departure'));
   sec('get', '/assignments/:id/border', H.border);
-  sec('post', '/assignments/:id/border/arrival', cr({ kind: 'border_arrival', scope: 'a', status: 'arrived', geo: true, from: ['in_transit'], to: 'in_transit', repeat: false, once: true }));
+  sec('post', '/assignments/:id/border/arrival', cr({ kind: 'border_arrival', scope: 'a', status: 'arrived', geo: true, from: ['in_transit'], to: 'in_transit', repeat: false, once: true, idempotent: true, check: async (b, q, a) => { if (!(await H.isCrossBorder(a))) throw new ApiError(409, 'This trip has no border crossing (pickup and delivery are in the same country).', { cross_border: false }, 'NOT_CROSS_BORDER'); } }));
   sec('post', '/assignments/:id/border/documents', cr({ kind: 'border_document', scope: 'a', files: true, need: ['type'], status: 'uploaded' })); sec('get', '/assignments/:id/border/documents', H.lister('border_document', 'a'));
   sec('get', '/assignments/:id/border/clearance-status', H.borderClearance);
   sec('post', '/assignments/:id/border/exception', cr({ kind: 'border_exception', scope: 'a', need: ['type', 'description'], status: 'open', files: 'optional', notify: 'Border exception reported', check: (b) => { if (!['missing_papers', 'hold', 'inspection', 'closure', 'other'].includes(b.type)) throw E('type', 'Unknown exception type.'); } }));
@@ -175,7 +191,7 @@ module.exports = (authApi, limit) => {
   pub('get', '/master/incident-categories', async (q, s) => ok(s, { categories: M.incidentCategories, severities: M.incidentSeverities }));
   // 15 Delivery & POD
   sec('get', '/assignments/:id/delivery', H.delivery);
-  sec('post', '/assignments/:id/delivery/arrival', cr({ kind: 'delivery_arrival', scope: 'a', status: 'confirmed', geo: true, from: ['in_transit'], to: 'at_delivery' }));
+  sec('post', '/assignments/:id/delivery/arrival', cr({ kind: 'delivery_arrival', scope: 'a', status: 'confirmed', geo: true, from: ['in_transit'], to: 'at_delivery', check: async (b, q, a) => { await H.deliveryProximity(b, a); } }));
   const atDel = async (q, a) => { if ((await H.stateOf(a)) !== 'at_delivery') throw new ApiError(409, 'Confirm delivery arrival first.', {}, 'INVALID_TRIP_STATE'); return {}; };
   sec('post', '/assignments/:id/delivery/arrival-photos', cr({ kind: 'delivery_arrival_photo', scope: 'a', files: true, status: 'uploaded', fn: atDel }));
   sec('post', '/assignments/:id/delivery/receiver', cr({ kind: 'receiver', scope: 'a', need: ['name'], status: 'recorded', fn: atDel }));
@@ -189,12 +205,12 @@ module.exports = (authApi, limit) => {
   sec('post', '/assignments/:id/pod', H.pod); sec('get', '/assignments/:id/pod', H.podGet); sec('get', '/assignments/:id/pod/pdf', H.podPdf);
   sec('post', '/assignments/:id/pod/additional-evidence', cr({ kind: 'pod_evidence', scope: 'a', files: true, status: 'uploaded', fn: async (q, a) => { if (!(await R.findOne({ where: { dispatch_id: a.id, kind: 'pod' } }))) throw new ApiError(409, 'No proof of delivery has been submitted yet.'); return {}; } }));
   // 16 Completion
-  sec('post', '/assignments/:id/post-trip-inspection', cr({ kind: 'post_trip_inspection', scope: 'a', need: ['odometer'], num: ['odometer'], status: 'submitted', once: true, files: 'optional' }));
-  sec('post', '/assignments/:id/return-condition', cr({ kind: 'return_condition', scope: 'a', need: ['odometer', 'fuel_level'], num: ['odometer', 'fuel_level'], status: 'submitted', once: true }));
+  sec('post', '/assignments/:id/post-trip-inspection', cr({ kind: 'post_trip_inspection', scope: 'a', need: ['odometer'], num: ['odometer'], status: 'submitted', once: true, idempotent: true, files: 'optional' }));
+  sec('post', '/assignments/:id/return-condition', cr({ kind: 'return_condition', scope: 'a', need: ['odometer', 'fuel_level'], num: ['odometer', 'fuel_level'], status: 'submitted', once: true, idempotent: true }));
   sec('post', '/assignments/:id/maintenance-report', cr({ kind: 'maintenance_report', scope: 'a', need: ['description'], status: 'open', files: 'optional' }));
   sec('get', '/assignments/:id/completion-summary', H.completion); sec('post', '/assignments/:id/close-out', H.closeOut); sec('get', '/assignments/:id/close-out-status', H.closeOutStatus);
   sec('get', '/assignments/:id/delivered-cargo', H.deliveredCargo); sec('get', '/assignments/:id/rating', H.rating);
-  sec('get', '/performance', H.performance); sec('get', '/performance/details', async (q, s) => { await H.driverOf(q); ok(s, { metrics: [{ key: 'on_time', label: 'On-time delivery' }, { key: 'acceptance_rate', label: 'Trip acceptance rate' }, { key: 'incidents', label: 'Incidents reported' }, { key: 'rating', label: 'Customer rating' }] }); });
+  sec('get', '/performance', H.performance); sec('get', '/performance/details', async (q, s) => { await H.driverOf(q); ok(s, { metrics: [{ key: 'on_time', label: 'On-time delivery' }, { key: 'incidents', label: 'Incidents reported' }, { key: 'rating', label: 'Customer rating' }] }); });
   sec('get', '/trips/history', H.history);
   // 17 Earnings
   sec('get', '/earnings/summary', H.earningsSummary); sec('get', '/earnings/trips', H.earningsTrips); sec('get', '/earnings/trips/:id', H.earningsTrip); sec('get', '/allowances', H.allowances);

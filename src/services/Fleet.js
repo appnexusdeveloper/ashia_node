@@ -1,7 +1,7 @@
 'use strict';
 const { Op, fn, col } = require('sequelize');
 const models = require('../models');
-const { Dispatch, Driver, Shipment, Transporter, User, Vehicle } = models;
+const { Dispatch, Driver, Shipment, Transporter, AppUser: User, Vehicle } = models;
 const k = require('../utils/serviceKit');
 const php = require('../utils/compat');
 const Domain = require('./Domain');

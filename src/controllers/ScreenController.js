@@ -218,6 +218,13 @@ class ScreenController {
       const items = await require('../services/GlobalOpsLive').nearbyItems();
       s = { ...s, blocks: (s.blocks || []).map((b) => (b.t === 'alerts' ? { ...b, title: 'Active Shipments', items } : b)) };
     }
+    if (module === 'global-ops' && (screen === 'live-tracking' || screen === 'global-overview')) {
+      // Maps show real branch pins (coloured by shipment health) and the active shipment routes between branches, not a fixed demo picture.
+      try {
+        const mp = await (await require('../services/ExecutiveDashboard').make(req, req.user)).map();
+        s = { ...s, blocks: (s.blocks || []).map((b) => (b.t === 'map' && !b.live ? { ...b, pins: mp.pins, routes: mp.routes } : b)) };
+      } catch (e) { console.error('[global-ops map]', e); }
+    }
     return res.render('screens/page', { module, mod: m, slug: screen, screen: s, dash, payment_mode: module === 'payments' ? require('../support/PaymentMode').mode() : null });
   }
 

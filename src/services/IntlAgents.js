@@ -200,7 +200,8 @@ const saveFile = (f) => { const dir = path.join(__dirname, '../../storage/agent-
 const docTypes = async () => [...new Set([...S.ALL_DOCS, ...(await q('SELECT DISTINCT doc_type FROM agent_verification_rules')).map((r) => r.doc_type)])];
 const docCheck = async (f, b) => {
   if (!f) throw fail(422, 'Choose a file to upload.'); if (!(await docTypes()).includes(b.doc_type)) throw fail(422, 'Select a valid document type.', { doc_type: 'Required.' });
-  if (!/^(application\/pdf|image\/(png|jpe?g))$/.test(f.mimetype || '') || f.size > 10 * 1024 * 1024) throw fail(422, 'Only PDF/PNG/JPG files up to 10 MB are allowed.');
+  if (!/^(application\/pdf|image\/(png|jpe?g))$/.test(f.mimetype || '') || !/\.(pdf|png|jpe?g)$/i.test(f.originalname || '') || f.size > 10 * 1024 * 1024) throw fail(422, 'Only PDF/PNG/JPG files up to 10 MB are allowed.');
+  if (!f.size) throw fail(422, 'The uploaded file is empty.');
 };
 S.docUpload = async (id, f, b, u) => {
   writer(u, 'docs'); const a = await appRow(id); if (['Approved', 'Rejected'].includes(a.status)) throw fail(409, `Documents cannot be added to a ${a.status} application.`); await docCheck(f, b);
@@ -410,7 +411,7 @@ S.routeSave = async (id, b, u, rid) => {
     if (!oc) errors.origin_country_id = 'Select a valid origin country.'; if (!dc) errors.destination_country_id = 'Select a valid destination country.'; if (oc && dc && oc.id === dc.id) errors.destination_country_id = 'Origin and destination must differ.';
     if (!S.MODES.includes(b.mode)) errors.mode = 'Select a transport mode.'; const sv = Array.isArray(b.services) ? b.services : String(b.services || '').split('|').filter(Boolean);
     if (!sv.length || sv.some((s) => !S.ROUTE_SERVICES.includes(s))) errors.services = 'Select at least one valid service.';
-    if (b.transit_days && (!Number.isInteger(Number(b.transit_days)) || Number(b.transit_days) < 1)) errors.transit_days = 'Must be a positive whole number.'; if (b.status && !['Active', 'Inactive'].includes(b.status)) errors.status = 'Invalid status.';
+    if (b.transit_days !== undefined && b.transit_days !== null && String(b.transit_days).trim() !== '' && (!Number.isInteger(Number(b.transit_days)) || Number(b.transit_days) < 1)) errors.transit_days = 'Must be a positive whole number.'; if (b.status && !['Active', 'Inactive'].includes(b.status)) errors.status = 'Invalid status.';
     if (!Object.keys(errors).length) {
       const caps = js(a.services, []); if (!S.MODE_CAPABILITY[b.mode].some((c) => caps.includes(c))) errors.mode = `This agent does not offer a service that supports ${b.mode}. Enable it under Supported Services first.`;
       if (!(await locOk(oc.id, b.mode, str(b.origin_location), t))) errors.origin_location = 'Unknown port/airport for the origin country.'; if (!(await locOk(dc.id, b.mode, str(b.destination_location), t))) errors.destination_location = 'Unknown port/airport for the destination country.';
@@ -615,7 +616,8 @@ S.settlementApprove = async (sid, b, u) => {
 S.settlementFlag = async (sid, kind, b, u) => {
   writer(u, kind === 'resume' ? 'settle_approve' : 'settle_create'); await tx(async (t) => {
     const s = await one('SELECT * FROM agent_settlements WHERE id = :i', { i: sid }, t); if (!s) throw fail(404, 'Settlement not found.');
-    if (kind === 'resume') { if (!['On Hold', 'Disputed'].includes(s.status)) throw fail(409, 'Settlement is not on hold or disputed.'); await upd('agent_settlements', sid, { status: num(s.paid) > 0 ? 'Partially Paid' : 'Approved', dispute_reason: null }, t); await audit(u, s.agent_id, 'settlement', sid, 'settlement_resumed', { note: b.reason }, t); return; }
+    if (kind === 'resume') { if (!['On Hold', 'Disputed'].includes(s.status)) throw fail(409, 'Settlement is not on hold or disputed.'); const lastFlag = await one("SELECT details FROM agent_audit_logs WHERE entity = 'settlement' AND entity_id = :i AND action IN ('settlement_hold','settlement_dispute') ORDER BY id DESC LIMIT 1", { i: sid }, t); let prev = 'Approved'; try { const d = js(lastFlag && lastFlag.details, null); if (d && ['Pending Approval', 'Approved', 'Payment Processing', 'Partially Paid'].includes(d.from)) prev = d.from; } catch (e) { /* default */ }
+      const back = prev === 'Pending Approval' ? 'Pending Approval' : (num(s.paid) > 0 ? 'Partially Paid' : prev); await upd('agent_settlements', sid, { status: back, dispute_reason: null }, t); await audit(u, s.agent_id, 'settlement', sid, 'settlement_resumed', { note: b.reason }, t); return; }
     if (!['Pending Approval', 'Approved', 'Payment Processing', 'Partially Paid'].includes(s.status)) throw fail(409, `Cannot mark a ${s.status} settlement as ${kind}.`); if (!str(b.reason)) throw fail(422, 'A reason is required.', { reason: 'Required.' });
     await upd('agent_settlements', sid, { status: kind === 'dispute' ? 'Disputed' : 'On Hold', dispute_reason: str(b.reason, 500) }, t); await audit(u, s.agent_id, 'settlement', sid, 'settlement_' + kind, { reason: b.reason, from: s.status }, t); if (kind === 'dispute') await notify('settlement_disputed', `Settlement ${s.ref} disputed`, b.reason, s.agent_id, null, t);
   }); return S.settlementGet(sid, u);

@@ -2,7 +2,7 @@
 /** Transporters & Fleet Partners: registration, KYC, vehicles, drivers, contracts, commissions, performance. Raw bound SQL; soft deletes honoured. */
 const fs = require('node:fs'); const path = require('node:path'); const crypto = require('node:crypto');
 const models = require('../models');
-const { sequelize, User } = models;
+const { sequelize, AppUser: User } = models;
 const { HttpError } = require('../utils/HttpError');
 
 // aggregate columns come back as strings on PostgreSQL (bigint / numeric) - normalise so `if (row.n)` is safe
@@ -196,7 +196,7 @@ const S = {
     for (const k of ['service_areas', 'transport_categories', 'vehicle_types']) p[k] = unjs(p[k]);
     const app = await partnerData(id, bank);
     const a = app.sections;
-    const appUser = t.user_id ? await one('SELECT name,email,phone,created_at FROM users WHERE id=:id', { id: t.user_id }) : null;
+    const appUser = t.user_id ? await one('SELECT name,email,phone,created_at,phone_verified_at,firebase_verified_at FROM app_accounts WHERE id=:id', { id: t.user_id }) : null;
     const refs = require('../support/PartnerReference');
     Object.assign(t, {
       company_name: a.company.trading_name || a.company.legal_name || a.company.name || t.company_name,
@@ -225,10 +225,11 @@ const S = {
     p.payout_accounts = app.payoutAccounts.map((x) => ({ ...x, bank_label: x.bank_name || (refs.banks.find((o) => o.code === x.bank) || {}).name || x.bank || null, provider_label: (refs.mobileMoney.find((o) => o.code === x.provider) || {}).name || x.provider || null }));
     p.payment_preferences = app.paymentPrefs;
     const repId = String(app.kycRepresentative.id_number || '');
-    p.representative = app.kycRepresentative.name ? { name: app.kycRepresentative.name, position: app.kycRepresentative.position || null, id_type: app.kycRepresentative.id_type || null, id_number: repId ? '••••' + repId.slice(-4) : null, date_of_birth: app.kycRepresentative.date_of_birth ? String(app.kycRepresentative.date_of_birth).slice(0, 10) : null, phone: app.kycRepresentative.phone || null } : null;
+    p.representative = app.kycRepresentative.name ? { name: app.kycRepresentative.name, position: app.kycRepresentative.position || null, id_type: app.kycRepresentative.id_type || null, id_number: repId ? require('../support/Mask').id(repId) : null, date_of_birth: app.kycRepresentative.date_of_birth ? String(app.kycRepresentative.date_of_birth).slice(0, 10) : null, phone: app.kycRepresentative.phone || null } : null;
     if (p.bank_account && !/^•/.test(String(p.bank_account))) { const ba = String(p.bank_account); p.bank_account = '•'.repeat(Math.max(ba.length - 4, 0)) + ba.slice(-4); }
     p.pin_warning = require('../support/PinCheck').warning({ lat: t.lat, lng: t.lng, city: t.city, postal_code: t.postal_code, country: t.country });
     p.signup_created_at = appUser && appUser.created_at || null;
+    p.firebase_verified_at = appUser && appUser.firebase_verified_at || null; p.phone_verified_at = appUser && appUser.phone_verified_at || null;
     p.operating_coverage = a.services.coverage || a.coverage.coverage || null;
     p.operating_coverage = (refs.operatingCoverage.find((x) => x.code === p.operating_coverage) || {}).name || p.operating_coverage;
     p.bank_name = (refs.banks.find((x) => x.code === p.bank_name) || {}).name || p.bank_name;
@@ -332,11 +333,18 @@ const S = {
     if (to === 'Suspended' || to === 'Inactive') await run("UPDATE vehicles SET status='Inactive', updated_at=:n WHERE transporter_id=:id AND status='Available' AND deleted_at IS NULL", { n: ts(), id });
     if (to === 'Active' && from !== 'Active') await run("UPDATE vehicles SET status='Available', updated_at=:n WHERE transporter_id=:id AND status='Inactive' AND deleted_at IS NULL", { n: ts(), id });
     await audit(user, 'transporter', id, 'status_' + to.toLowerCase(), `${from} → ${to}${reason ? ': ' + reason : ''}`);
+    await require('./PartnerAppAdmin').pushEvent(id, { type: 'account', entity: 'partner', id, status: to }, 'Account ' + to, reason || `Your account is now ${to}.`).catch(() => {});
     return S.get(id);
   },
 
   async decideOnboarding(id, decision, reason, user) {
-    const t = await S.get(id); if (t.onboarding_status !== 'Pending') bad('Only pending applications can be decided.', 409);
+    // Use the canonical DB column for the gate, not S.get()'s display-time override (which
+    // reflects the partner app's own registration review status and may say 'Approved'
+    // even though this transporter's own `onboarding_status` column is still 'Pending' —
+    // that mismatch was causing Approve/Reject to 409 on applications the list still showed as Pending.
+    const raw = await one('SELECT onboarding_status FROM transporters WHERE id=:id AND deleted_at IS NULL', { id }); if (!raw) bad('Transporter not found.', 404);
+    if (raw.onboarding_status !== 'Pending') bad('Only pending applications can be decided.', 409);
+    const t = await S.get(id);
     if (decision === 'approve') { S.assertAddress(t); const appSignup = await cnt("SELECT COUNT(*) AS n FROM partner_records WHERE transporter_id=:id AND kind IN ('registration','kyc_submission')", { id }) > 0; await update('transporters', id, { onboarding_status: 'Approved', status: appSignup && t.kyc_status !== 'Approved' ? 'Pending' : 'Active', updated_at: ts() }); }
     else if (decision === 'reject') { if (!nz(reason)) bad('A rejection reason is required.'); await update('transporters', id, { onboarding_status: 'Rejected', status: 'Inactive', status_reason: reason, updated_at: ts() }); }
     else bad('Decision must be approve or reject.');
@@ -511,7 +519,7 @@ const S = {
     const tr = await one('SELECT id,status,onboarding_status FROM transporters WHERE id=:id AND deleted_at IS NULL', { id: num(b.transporter_id) }); if (!tr) bad('Selected transporter does not exist.', 404);
     if (!id && (tr.status === 'Suspended' || tr.onboarding_status === 'Draft')) bad('Vehicles cannot be added to a suspended or unregistered transporter.', 409);
     if (await one('SELECT id FROM vehicles WHERE plate=:p AND id<>:i', { p: plate, i: id || 0 })) bad(`A vehicle with registration number ${plate} already exists.`, 409);
-    const row = {}; for (const c of S.VCOLS) row[c] = nz(b[c]); row.plate = plate; row.transporter_id = tr.id; row.year = nz(b.year) ? num(b.year) : null; row.status = b.status || 'Available'; row.updated_at = ts();
+    const row = {}; for (const c of S.VCOLS) row[c] = nz(b[c]); if (row.fuel_type) { const FO = ['Diesel', 'Petrol', 'CNG', 'Electric', 'Hybrid', 'LNG', 'Other']; row.fuel_type = FO.find((o) => o.toLowerCase() === String(row.fuel_type).trim().toLowerCase()) || row.fuel_type; } row.plate = plate; row.transporter_id = tr.id; row.year = nz(b.year) ? num(b.year) : null; row.status = b.status || 'Available'; row.updated_at = ts();
     if (id) {
       const cur = await one('SELECT * FROM vehicles WHERE id=:id AND deleted_at IS NULL', { id }); if (!cur) bad('Vehicle not found.', 404);
       if (Number(cur.transporter_id) !== tr.id && await one('SELECT id FROM drivers WHERE vehicle_id=:id AND deleted_at IS NULL', { id })) bad('Release the assigned driver before moving this vehicle to another transporter.', 409);
@@ -523,7 +531,7 @@ const S = {
     }
     return S.vehicle(id);
   },
-  async vehicleVerify(id, status, user) { if (!['Verified', 'Pending', 'Rejected'].includes(status)) bad('Invalid verification status.'); await S.vehicle(id); if (status === 'Verified' && !(await verificationEvidence(id))) bad('A vehicle needs at least one verified document before it can be marked Verified.'); await update('vehicles', id, { verification_status: status, updated_at: ts() }); await audit(user, 'vehicle', id, 'verification_' + status.toLowerCase()); return S.vehicle(id); },
+  async vehicleVerify(id, status, user) { if (!['Verified', 'Pending', 'Rejected'].includes(status)) bad('Invalid verification status.'); await S.vehicle(id); if (status === 'Verified' && !(await verificationEvidence(id))) bad('A vehicle needs at least one verified document before it can be marked Verified.'); await update('vehicles', id, { verification_status: status, updated_at: ts() }); await audit(user, 'vehicle', id, 'verification_' + status.toLowerCase()); { const v = await S.vehicle(id); const PA = require('./PartnerAppAdmin'); let body = `Vehicle ${v.plate || id} is ${status.toLowerCase()}.`; if (status === 'Verified') { const vb = await PA.vehicleVerifiedBody(id).catch(() => null); if (vb) body = vb.body; } await PA.pushEvent(v.transporter_id, { type: 'vehicle', entity: 'vehicle', id, status: status.toLowerCase() }, 'Vehicle ' + status.toLowerCase(), body).catch(() => {}); return v; } },
   async deleteVehicle(id, user) {
     const v = await S.vehicle(id);
     if (v.driver) bad(`Vehicle ${v.plate} is assigned to ${v.driver.name}. Release the driver first.`, 409);
@@ -615,8 +623,8 @@ const S = {
     if (d.status === 'On Trip') bad('Driver is on a trip. Complete the trip before releasing the vehicle.', 409);
     await update('drivers', driverId, { vehicle_id: null, updated_at: ts() }); await run('UPDATE driver_vehicle_assignments SET released_at=:n, updated_at=:n WHERE driver_id=:d AND released_at IS NULL', { n: ts(), d: driverId }); await partnerVehicleRecord(d, null); await audit(user, 'driver', driverId, 'released', d.name); return S.driver(driverId);
   },
-  async setDriverStatus(id, status, user) { if (!S.DRV_STATUS.includes(status)) bad('Invalid status.'); const d = await S.driver(id); if (['Inactive', 'Suspended'].includes(status) && d.vehicle_id) await S.release(id, user); await update('drivers', id, { status, updated_at: ts() }); await audit(user, 'driver', id, 'status_' + status.toLowerCase().replace(/ /g, '_')); return S.driver(id); },
-  async driverVerify(id, status, user) { if (!['Verified', 'Pending', 'Rejected'].includes(status)) bad('Invalid verification status.'); await S.driver(id); await update('drivers', id, { verification_status: status, updated_at: ts() }); await audit(user, 'driver', id, 'verification_' + status.toLowerCase()); return S.driver(id); },
+  async setDriverStatus(id, status, user) { if (!S.DRV_STATUS.includes(status)) bad('Invalid status.'); const d = await S.driver(id); if (['Inactive', 'Suspended'].includes(status) && d.vehicle_id) await S.release(id, user); await update('drivers', id, { status, updated_at: ts() }); await audit(user, 'driver', id, 'status_' + status.toLowerCase().replace(/ /g, '_')); { const d2 = await S.driver(id); await require('./PartnerAppAdmin').pushEvent(d2.transporter_id, { type: 'driver', entity: 'driver', id, status: status.toLowerCase() }, 'Driver ' + status, `${d2.name || 'Driver'} is now ${status}.`).catch(() => {}); return d2; } },
+  async driverVerify(id, status, user) { if (!['Verified', 'Pending', 'Rejected'].includes(status)) bad('Invalid verification status.'); await S.driver(id); await update('drivers', id, { verification_status: status, updated_at: ts() }); await audit(user, 'driver', id, 'verification_' + status.toLowerCase()); { const d = await S.driver(id); await require('./PartnerAppAdmin').pushEvent(d.transporter_id, { type: 'driver', entity: 'driver', id, status: status.toLowerCase() }, 'Driver ' + status.toLowerCase(), `${d.name || 'Driver'} is ${status.toLowerCase()}.`).catch(() => {}); return d; } },
   async deleteDriver(id, user) { const d = await S.driver(id); if (d.vehicle_id) bad(`Driver ${d.name} is assigned to ${d.vehicle_plate}. Release the vehicle first.`, 409); if (await cnt("SELECT COUNT(*) AS n FROM dispatches WHERE driver_id=:id AND status NOT IN ('Completed','Delivered','Cancelled')", { id })) bad('Driver has an active dispatch.', 409); await update('drivers', id, { deleted_at: ts() }); await audit(user, 'driver', id, 'deleted', d.name); return { id }; },
 
   // ───────────── Contracts & commission

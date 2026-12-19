@@ -10,4 +10,6 @@ const valid = (v) => {
   return true;
 };
 const message = () => 'Enter a valid phone number in international format (Chad +235 8 digits, Cameroon +237 9 digits, CAR +236 8, Gabon +241 8, Congo +242 9, Niger +227 8, Nigeria +234 10, India +91 10).';
-module.exports = { CC, valid, message };
+/** ISO country code from an E.164 phone's calling code (null when unknown). */
+const countryOf = (v) => { const d = String(v || '').replace(/\D/g, ''); if (!String(v || '').trim().startsWith('+') || !d) return null; for (const code of Object.keys(CC).sort((a, b) => b.length - a.length)) if (d.startsWith(code)) return CC[code][0]; return null; };
+module.exports = { CC, valid, message, countryOf };

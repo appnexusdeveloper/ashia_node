@@ -1,0 +1,9 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p class="muted">Transporter alert radius and deadlines, offer and payment rules, price-override threshold, and the thresholds the trip tracker uses for geofence events. Changes take effect within a minute.</p></div></div>
+<div id="as-root" data-token="<%= csrf_token() %>" data-write="<%= canWrite ? 1 : 0 %>"><div class="card"><div class="card-b">Loading…</div></div></div>
+<link rel="stylesheet" href="/book/book.css?v=2">
+<script src="/rp/alerts.js?v=2"></script>
+<% __output = end(__output) %>

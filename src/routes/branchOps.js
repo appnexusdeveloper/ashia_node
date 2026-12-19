@@ -14,7 +14,8 @@ const r = express.Router();
 const wrap = (fn, status = 200) => async (req, res) => {
   try { const data = await fn(req, res); if (data !== undefined && !res.headersSent) res.status(status).json({ success: true, data }); } catch (e) {
     const s = e.status || 500; if (s >= 500) console.error('[branches]', e);
-    res.status(s).json({ success: false, message: s >= 500 ? 'Unexpected server error.' : e.message, errors: e.errors || undefined });
+    const dev = process.env.NODE_ENV !== 'production';
+    res.status(s).json({ success: false, message: s >= 500 ? (dev && e && e.message ? 'Unexpected server error: ' + e.message : 'Unexpected server error.') : e.message, errors: e.errors || undefined });
   }
 };
 const body = (req) => req.body || {};
@@ -127,5 +128,11 @@ r.get('/:id/expenses', wrap(async (req) => B.transactions({ ...req.query, type: 
 r.get('/:id/bookings', wrap(async (req) => { await B.canSeeBranch(req.user, req.params.id); B.need(req.user, 'view_operational'); return require('../models').sequelize.query('SELECT id, number, service, origin, destination, status, amount, created_at FROM bookings WHERE COALESCE(responsible_branch_id, branch_id) = :b AND deleted_at IS NULL ORDER BY id DESC LIMIT 100', { replacements: { b: Number(req.params.id) }, type: 'SELECT' }); }));
 r.get('/:id/shipments', wrap(async (req) => { await B.canSeeBranch(req.user, req.params.id); B.need(req.user, 'view_operational'); return require('../models').sequelize.query('SELECT id, number, service, origin, destination, status, eta, delivered_at, created_at FROM shipments WHERE branch_id = :b AND deleted_at IS NULL ORDER BY id DESC LIMIT 100', { replacements: { b: Number(req.params.id) }, type: 'SELECT' }); }));
 r.get('/:id/warehouse', wrap(async (req) => { await B.canSeeBranch(req.user, req.params.id); B.need(req.user, 'view_operational'); const sq = require('../models').sequelize; const rep = { replacements: { b: Number(req.params.id) }, type: 'SELECT' }; return { warehouses: await sq.query('SELECT id, code, name, city, status, capacity FROM warehouses WHERE branch_id = :b AND deleted_at IS NULL', rep), movements: await sq.query('SELECT m.id, m.type, m.quantity, m.ref_no, m.created_at, w.name warehouse FROM wms_movements m JOIN warehouses w ON w.id = m.warehouse_id WHERE w.branch_id = :b AND m.deleted_at IS NULL ORDER BY m.id DESC LIMIT 50', rep) }; }));
+
+// Turn body-parser / upload errors (e.g. file too large) into JSON instead of the HTML error page.
+r.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
+  const s = err && (err.status || err.statusCode || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500));
+  res.status(s || 500).json({ success: false, message: s === 413 ? 'The file is too large.' : (s && s < 500 && err.message) || 'Unexpected server error.' });
+});
 
 module.exports = r;

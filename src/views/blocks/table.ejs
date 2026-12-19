@@ -46,6 +46,7 @@
     let dtIdx = types.indexOf('date'); if (dtIdx === -1) dtIdx = false;
     let statuses = stIdx === false ? [] : [...new Set(t['rows'].map((r) => str(r[stIdx] ?? '')))];
     if (useDb && stIdx !== false) { const __o = (await Domain.options(b['ds']))[stIdx]; statuses = (__o !== undefined && __o !== null) ? Object.values(__o) : statuses; }
+    if (b['ds'] === 'exceptions') statuses = ['Open', 'Escalated', 'In Progress', 'Resolved'];   // fixed workflow statuses, not whatever happens to be in the rows
     statuses.sort(strcmp);
     const crud = !compact;
     const canWrite = can('portal.write') && !['delayed'].includes(b['ds']);   // derived report: no Add / Edit / Delete     // read-only roles get no Add / Edit / Delete controls
@@ -98,6 +99,11 @@
     const real = crud && Domain.handles(b['ds']);
     const opts = real ? await Domain.options(b['ds']) : {};
     const ro = real ? await Domain.readonly(b['ds']) : [];
+    // Fixed-choice columns of the exceptions register, plus which columns are mandatory (mirrors Store.validate / Relational.saveShipment).
+    const EXC_OPTS = { 2: ['Damaged cargo', 'Missing POD', 'Route deviation', 'Temperature breach', 'Theft report', 'Delayed shipment', 'Vehicle breakdown', 'Customs clearance issue', 'Documentation problem', 'Missing shipment information', 'Failed delivery attempt', 'GPS tracking failure', 'Other'], 3: ['Critical', 'High', 'Medium', 'Low'], 5: ['Open', 'Escalated', 'In Progress', 'Resolved'] };
+    if (b['ds'] === 'exceptions') Object.assign(opts, EXC_OPTS);
+    const REQ = ({ shipments: [1, 2, 3, 4, 6], exceptions: [0, 1, 2, 3, 4, 5, 6] })[b['ds']] || [];
+    const todayYmd = new Date().toISOString().slice(0, 10);
 %>
 <div class="card" id="<%= uid %>" <% if (server) { %>data-server<% } else { %>data-paged<% } %> data-crud-card data-export-url="<%= route('export.dataset', b['ds']) %>">
     <div class="card-h" style="flex-wrap:wrap">
@@ -122,7 +128,7 @@
                     <% } %>
                     <% if (ftab !== '') { %><input type="hidden" name="<%= uid %>_tab" value="<%= ftab %>"><% } %>
             <% } %>
-            <% if (b['search']) { %><div class="tbl-search"><%- icon('search') %><input class="inp" data-search name="<%= uid %>_q" value="<%= fq %>" placeholder="Search…"></div><% } %>
+            <% if (b['search']) { %><div class="tbl-search"><%- icon('search') %><input class="inp" data-search name="<%= uid %>_q" value="<%= fq %>" placeholder="Search…" <% if (server) { %>oninput="clearTimeout(this._t);var f=this.form;this._t=setTimeout(function(){f.submit()},600)" <% if (fq) { %>autofocus onfocus="var v=this.value;this.value='';this.value=v"<% } %><% } %>></div><% } %>
             <% if (b['filters']) { %>
                 <% if (statuses.length) { %>
                     <select class="sel" data-f-status name="<%= uid %>_st" <% if (server) { %>onchange="this.form.submit()"<% } %> style="width:auto;height:38px"><option value="">All Status</option><% for (const sv of statuses) { %><option <%= fst === sv ? 'selected' : '' %>><%= sv %></option><% } %></select>
@@ -218,14 +224,21 @@
                 <div class="modal-b fgrid">
                     <% for (const [ci, c] of t['cols'].entries()) { %>
                         <div>
-                            <label class="lbl"><%= c['label'] %></label>
+                            <label class="lbl"><%= c['label'] %><% if (REQ.includes(ci)) { %> <span style="color:#d93025" title="Required">*</span><% } %></label>
                             <% if (opts[ci] !== undefined && opts[ci] !== null) { %>
-                                <select class="sel" name="f[<%= ci %>]" data-col="<%= ci %>"><option value="">Select…</option><% for (const o of Object.values(opts[ci])) { %><option value="<%= o %>"><%= o %></option><% } %></select>
+                                <select class="sel" name="f[<%= ci %>]" data-col="<%= ci %>" <%= REQ.includes(ci) ? 'required' : '' %>><option value="">Select…</option><% for (const o of Object.values(opts[ci])) { %><option value="<%= o %>"><%= o %></option><% } %><% if (b['ds'] === 'shipments' && ci === 4) { %><optgroup label="Set by workflow (keep as is)"><% for (const o of ['Created', 'Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched', 'Arrived at Hub', 'Out for Delivery', 'Delivery Attempted', 'On Hold', 'Cancelled', 'Failed']) { %><option value="<%= o %>"><%= o %></option><% } %></optgroup><% } %></select>
                             <% } else if (ro.includes(ci)) { %>
                                 <input class="inp" name="f[<%= ci %>]" data-col="<%= ci %>" type="text" readonly tabindex="-1" placeholder="Automatic" style="background:#f3f6fb;color:#64748b">
                             <% } else { %>
-                                <input class="inp" name="f[<%= ci %>]" data-col="<%= ci %>" type="<%= ['money', 'xaf', 'num', 'progress', 'rating'].includes(c['type']) ? 'number' : 'text' %>" step="any">
+                                <input class="inp" name="f[<%= ci %>]" data-col="<%= ci %>" type="<%= (b['ds'] === 'exceptions' && ci === 6) ? 'date' : (['money', 'xaf', 'num', 'progress', 'rating'].includes(c['type']) ? 'number' : 'text') %>" step="any" <% if (b['ds'] === 'exceptions' && ci === 6) { %>max="<%= todayYmd %>"<% } %> <% if (b['ds'] === 'shipments' && ci === 5) { %>placeholder="YYYY-MM-DD"<% } %> <%= REQ.includes(ci) ? 'required' : '' %>>
                             <% } %>
+                        </div>
+                    <% } %>
+                    <% if (b['ds'] === 'users') { %>
+                        <div>
+                            <label class="lbl">Password</label>
+                            <input class="inp" name="f[7]" type="password" minlength="8" maxlength="72" autocomplete="new-password" data-password>
+                            <small style="color:#6b7a90">Sign-in password. Leave blank to keep the current password when editing (new users without one must use "Forgot password"). Minimum 8 characters.</small>
                         </div>
                     <% } %>
                     <% if (b['ds'] === 'drivers') { %>

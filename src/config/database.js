@@ -26,6 +26,12 @@ const dialect = (env.DB_DIALECT || env.DB_CONNECTION || 'postgres').trim().toLow
 const preferLocalDb = /^(local|dev|development|testing)$/i.test(env.APP_ENV || '') && !!env.DB_HOST && !env.RENDER;   // never ignore DATABASE_URL on Render
 const databaseUrl = preferLocalDb ? '' : (env.DATABASE_URL_POOLED || env.DATABASE_URL || '');
 
+// Item 100: automated tests insert shipments, dispatches, drivers... They must never run against a shared (Postgres/MySQL) database,
+// or their rows (e.g. SHP-TEST-0001) show up in the Driver/Transporter apps and Admin. `npm test` forces a throwaway SQLite file;
+// a bare `node --test` on a real DB is refused unless ALLOW_TESTS_ON_SHARED_DB=1 is set deliberately.
+if (dialect !== 'sqlite' && (process.execArgv.includes('--test') || env.NODE_TEST_CONTEXT) && !/^(1|true|yes)$/i.test(env.ALLOW_TESTS_ON_SHARED_DB || '')) {
+  throw new Error('Refusing to run tests against a shared ' + dialect + ' database. Use `npm test` (throwaway SQLite) or set ALLOW_TESTS_ON_SHARED_DB=1.');
+}
 const options = { dialect };
 if (dialect === 'sqlite') {
   options.storage = env.DB_STORAGE || ':memory:';

@@ -117,7 +117,10 @@ async function saveReq(id, b, user) {
 /** A rule is only used in checklists once an administrator activates it, and activation requires a cited regulatory source. */
 async function setReqActive(id, active, user) {
   const r = await reqOne(id); if (active && !str(r.source_ref)) throw conflict('A regulatory source / reference is required before a requirement can be activated.');
-  await run('UPDATE document_rules SET active=:a, req_status=:s, reviewed_by=:u, updated_at=:t WHERE id=:i', { a: active ? 1 : 0, s: active ? 'Active' : 'Inactive', u: uid(user), t: now(), i: r.id });
+  // Postgres parameter binding won't implicitly cast an integer (1/0) to this column's native boolean type
+  // the way it accepts a real JS boolean (which the create-rule INSERT above already passes) — sending 1/0
+  // here made every activate/deactivate call fail with a DB type error, masked as a generic 500.
+  await run('UPDATE document_rules SET active=:a, req_status=:s, reviewed_by=:u, updated_at=:t WHERE id=:i', { a: active, s: active ? 'Active' : 'Inactive', u: uid(user), t: now(), i: r.id });
   await audit('requirement', r.id, active ? 'activated' : 'deactivated', {}, user); return reqOne(r.id);
 }
 async function listReqs(f) {

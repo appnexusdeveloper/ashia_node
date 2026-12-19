@@ -347,6 +347,18 @@ Hub.cancel = async (user, id, reason) => {
     for (const b of bids) { await upd('marketplace_bids', b.id, { reject_reason: 'Load cancelled' }, t); await setStatus('bid', 'marketplace_bids', b.id, 'Rejected', user, 'Load cancelled', t); await notifyTransporter(b.transporter_id, 'Load cancelled', `Load ${l.number} was cancelled. Bid ${b.number} is closed.`, t); }
     await run("UPDATE marketplace_negotiations SET status = 'Withdrawn', updated_at = :n WHERE load_id = :i AND status IN ('Open','Counteroffer Sent','Counteroffer Received')", { n: now(), i: l.id }, t);
     await setStatus('load', 'marketplace_loads', l.id, 'Cancelled', user, S(reason), t);
+    // a booking that the marketplace created for a (since cancelled) award must not stay open once the load itself is cancelled;
+    // only bookings that are still awaiting review and have no shipment are closed here — anything further along is left to Bookings & Requests
+    if (l.booking_id) {
+      const bk = await one('SELECT id, number, status, source FROM bookings WHERE id = :i AND deleted_at IS NULL', { i: l.booking_id }, t);
+      const sh = bk ? await one('SELECT id FROM shipments WHERE booking_id = :b AND deleted_at IS NULL', { b: bk.id }, t) : null;
+      const liveAward = await one('SELECT id FROM marketplace_awards WHERE booking_id = :b AND active_flag = 1', { b: l.booking_id }, t);
+      if (bk && !sh && !liveAward && bk.source === 'marketplace' && ['Draft', 'Submitted', 'Under Review', 'Additional Information Required'].includes(bk.status)) {
+        await run("UPDATE bookings SET status = 'Cancelled', updated_at = :n WHERE id = :i", { n: now(), i: bk.id }, t);
+        await upd('marketplace_loads', l.id, { booking_id: null }, t);
+        await ins('marketplace_assignment_history', { load_id: l.id, award_id: null, event: 'Booking cancelled', amount: null, reason: `Load cancelled: ${S(reason)}`.slice(0, 255), user_id: user.id, detail: { booking: bk.number } }, t);
+      }
+    }
     await audit(user, 'load.cancel', 'load', l.id, { reason }, t); return Hub.loadRow(l.id, t);
   });
 };
@@ -766,7 +778,11 @@ Hub.counteroffer = async (user, bidId, d) => {
     }
     const seq = last ? Number(last.seq) + 1 : 1; seq <= MAX_ROUNDS || fail(`The maximum of ${MAX_ROUNDS} negotiation rounds has been reached.`, 409);
     if (party === 'shipper') f.amount <= (last && last.by_party === 'transporter' ? Number(last.amount) : original) || fail('A shipper counteroffer cannot exceed the transporter\'s current offer.');
-    else (last && f.amount >= Number(last.amount) && f.amount <= Number(n.current_amount) + 0 || (last && f.amount <= original)) || fail('A revised offer must lie between the shipper\'s counteroffer and your original quotation.');
+    else {
+      // the transporter's revised offer must sit between the shipper's latest counteroffer and the original quotation
+      const shipperLast = await one("SELECT amount FROM marketplace_counteroffers WHERE negotiation_id = :n AND by_party = 'shipper' ORDER BY seq DESC LIMIT 1", { n: n.id }, t);
+      (shipperLast && f.amount >= Number(shipperLast.amount) && f.amount <= original) || fail('A revised offer must lie between the shipper\'s counteroffer and your original quotation.');
+    }
     await ins('marketplace_counteroffers', { negotiation_id: n.id, bid_id: b.id, seq, by_party: party, submitted_by: user.id, ...f, status: 'Pending' }, t);
     const ns = party === 'shipper' ? 'Counteroffer Sent' : 'Counteroffer Received';
     await upd('marketplace_negotiations', n.id, { status: ns, current_amount: f.amount, expires_at: new Date(Date.now() + 72 * 3600000) }, t);
@@ -1078,7 +1094,7 @@ Hub.assignmentHistory = async (user, loadId) => {
   const comparisons = await q('SELECT c.*, b.number AS bid_number FROM marketplace_bid_comparisons c JOIN marketplace_bids b ON b.id = c.bid_id WHERE c.load_id = :l ORDER BY c.id', { l: loadId });
   const negotiations = await q('SELECT n.*, b.number AS bid_number FROM marketplace_negotiations n JOIN marketplace_bids b ON b.id = n.bid_id WHERE n.load_id = :l ORDER BY n.id', { l: loadId });
   for (const n of negotiations) n.offers = await q('SELECT * FROM marketplace_counteroffers WHERE negotiation_id = :n ORDER BY seq', { n: n.id });
-  const awards = await Hub.loadAwards(user, loadId); const history = await q('SELECT h.*, u.name AS user_name FROM marketplace_assignment_history h LEFT JOIN users u ON u.id = h.user_id WHERE h.load_id = :l ORDER BY h.id', { l: loadId });
+  const awards = await Hub.loadAwards(user, loadId); const history = await q('SELECT h.*, f.name AS from_transporter, tt.name AS to_transporter, u.name AS user_name FROM marketplace_assignment_history h LEFT JOIN transporters f ON f.id = h.from_transporter_id LEFT JOIN transporters tt ON tt.id = h.to_transporter_id LEFT JOIN users u ON u.id = h.user_id WHERE h.load_id = :l ORDER BY h.id', { l: loadId });
   return { load: detail.load, addresses: detail.addresses, items: detail.items, requirements: detail.requirements, bids, comparisons: comparisons.map((c) => ({ ...c, snapshot: J(c.snapshot, {}) })), negotiations, awards, history, operational: detail.operational, status_history: detail.status_history };
 };
 

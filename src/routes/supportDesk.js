@@ -25,6 +25,9 @@ const actorOf = (req) => ({ ...K.A(req.user), user: req.user });
 const gateWeb = (req, res, next) => (Access.can(req.user, 'support') && K.can(req.user, 'view') ? next() : (req.expectsJson() ? res.status(403).json({ success: false, message: 'You do not have access to Support & Claims.' }) : res.status(403).render('auth/denied', { code: 403 })));
 
 const web = express.Router();
+// friendly aliases: /create opens the new-record form, /:id/edit opens the record (its Edit action)
+web.get('/admin/support/:screen/create', auth, gateWeb, (req, res, next) => (SCREENS[req.params.screen] ? res.redirect(`/admin/support/${req.params.screen}?new=1`) : next()));
+web.get('/admin/support/:screen/:id/edit', auth, gateWeb, (req, res, next) => (SCREENS[req.params.screen] && /^\d+$/.test(req.params.id) ? res.redirect(`/admin/support/${req.params.screen}/${req.params.id}`) : next()));
 web.get(['/admin/support/:screen', '/admin/support/:screen/:id'], auth, gateWeb, async (req, res, next) => {
   const kind = SCREENS[req.params.screen]; if (!kind) return next(); if (req.params.id && !/^\d+$/.test(req.params.id)) return next();
   const m = await Portal.module('support'); const sc = await Portal.screen('support', req.params.screen); if (!m || !sc) return next();
@@ -49,7 +52,7 @@ function routes(rt, pre) {
     M('get', P, (q) => T.list(party, q.query, u(q))); M('post', P, async (q) => { K.need(u(q), 'ticket_create'); return T.create(party, b(q), actorOf(q), { files: files(q) }); }, 201);
     M('get', `${P}/:id`, (q) => T.get(q.params.id, u(q), { party })); M('put', `${P}/:id`, async (q) => { await mine(q); return T.edit(q.params.id, b(q), u(q)); });
     M('post', `${P}/:id/assign`, async (q) => { await mine(q); return T.assign(q.params.id, b(q), u(q)); }); M('post', `${P}/:id/reply`, async (q) => { await mine(q); return T.reply(q.params.id, { ...b(q), _files: files(q) }, u(q)); });
-    M('post', `${P}/:id/notes`, async (q) => { await mine(q); return T.reply(q.params.id, { ...b(q), _files: files(q) }, u(q), { internal: true }); }); M('post', `${P}/:id/attachments`, async (q) => { await mine(q); return T.evidence(q.params.id, files(q), b(q).kind, u(q)); }, 201);
+    M('post', `${P}/:id/notes`, async (q) => { await mine(q); return T.reply(q.params.id, { ...b(q), _files: files(q) }, u(q), { internal: true }); }); for (const sfx of ['attachments', 'evidence']) M('post', `${P}/:id/${sfx}`, async (q) => { await mine(q); return T.evidence(q.params.id, files(q), b(q).kind, u(q)); }, 201);
     M('post', `${P}/:id/priority`, async (q) => { await mine(q); return T.setPriority(q.params.id, b(q), u(q)); }); M('post', `${P}/:id/status`, async (q) => { await mine(q); return T.setStatus(q.params.id, b(q), u(q)); });
     M('post', `${P}/:id/followup`, async (q) => { await mine(q); return T.followup(q.params.id, b(q), u(q)); }); M('post', `${P}/:id/link`, async (q) => { await mine(q); return T.edit(q.params.id, b(q), u(q)); });
     M('post', `${P}/:id/escalate`, async (q) => { await mine(q); return C.escalations.create({ ...b(q), ticket_id: q.params.id }, actorOf(q)); }, 201); M('post', `${P}/:id/resolve`, async (q) => { await mine(q); return T.resolve(q.params.id, b(q), u(q)); });
@@ -86,7 +89,7 @@ const sess = express.Router(); routes(sess, [auth, gateWeb]); web.use('/admin/su
 const authStaff = async (req, res, next) => {
   try {
     const m = /^Bearer\s+(.+)$/i.exec(req.get('Authorization') || ''); const claims = m && require('../services/ApiTokens').verifyAccess(m[1]);
-    const user = claims && await require('../models').User.findByPk(claims.sub);
+    const user = claims && await require('../models').findAccount(claims.sub);
     if (!user || !user.is_active) return res.status(401).json({ success: false, message: 'Unauthenticated.' });
     if (!K.can(user, 'view')) return res.status(403).json({ success: false, message: 'You do not have access to Support & Claims.' });
     req.user = user; return next();

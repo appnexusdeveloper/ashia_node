@@ -110,7 +110,7 @@ const staff = {
   }),
   toggleRule: guard('trade', async (req) => {
     const r = await one('SELECT * FROM document_rules WHERE id=:i', { i: idOf(req) }); if (!r) throw new ApiError(404, 'Rule not found.'); const on = !(r.active === 1 || r.active === true || r.active === '1');
-    await run('UPDATE document_rules SET active=:a, updated_at=:t WHERE id=:i', { a: on ? 1 : 0, t: new Date(), i: r.id }); return { id: r.id, active: on };
+    await run('UPDATE document_rules SET active=:a, updated_at=:t WHERE id=:i', { a: !!on, t: new Date(), i: r.id }); return { id: r.id, active: on };
   }),
   businessCustomer: guard('business', async (req, res) => {
     const b = req.body || {}; const name = str(b.business_name || b.name); if (name.length < 2) throw E({ business_name: ['The business name is required.'] });
@@ -119,7 +119,15 @@ const staff = {
     catch (e) { await run('DELETE FROM customers WHERE id=:i', { i: cust.id }); throw e; }
   }),
   updateProfile: guard('business', async (req) => { const out = await X.saveProfile(idOf(req), req.body); await require('../services/BusinessAccounts').audit(idOf(req), req.user.id, 'update', { fields: Object.keys(req.body || {}) }); return out; }),
-  profileDetail: guard('business', async (req) => require('../services/BusinessAccounts').detail(idOf(req))),
+  profileDetail: guard('business', async (req, res) => {
+    const d = await require('../services/BusinessAccounts').detail(idOf(req));
+    if (!String(req.headers.accept || '').includes('text/html') || String(req.headers.accept || '').includes('json')) return d;
+    const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const val = (v) => (v && typeof v === 'object') ? '<pre style="margin:0;white-space:pre-wrap">' + esc(JSON.stringify(v, null, 1)) + '</pre>' : esc(v);
+    const rows = (o) => Object.entries(o || {}).filter(([k]) => !/password|token|deleted_at/.test(k)).map(([k, v]) => '<tr><th style="text-align:left;padding:4px 12px 4px 0;vertical-align:top;color:#555">' + esc(k.replace(/_/g, ' ')) + '</th><td style="padding:4px 0">' + val(v) + '</td></tr>').join('');
+    const sections = Object.entries(d || {}).map(([k, v]) => Array.isArray(v) ? '<h3>' + esc(k.replace(/_/g, ' ')) + ' (' + v.length + ')</h3>' + (v.length ? v.map((x) => '<table style="margin-bottom:8px;border-bottom:1px solid #eee">' + rows(x) + '</table>').join('') : '<p style="color:#777">None</p>') : (v && typeof v === 'object') ? '<h3>' + esc(k.replace(/_/g, ' ')) + '</h3><table>' + rows(v) + '</table>' : '').join('');
+    res.type('html').send('<!doctype html><meta charset="utf-8"><title>Business customer</title><body style="font:14px system-ui;max-width:860px;margin:24px auto;padding:0 16px"><h2>Business customer</h2><table>' + rows(Object.fromEntries(Object.entries(d || {}).filter(([, v]) => !v || typeof v !== 'object'))) + '</table>' + sections + '</body>');
+  }),
   profileStatus: guard('business', async (req) => require('../services/BusinessAccounts').setStatus(idOf(req), str(req.body.action), req.body.reason, req.user)),
   bizCategories: guard('business', async () => ({ items: await BX().listCategories() })),
   bizCategorySave: guard('business', async (req, res) => { const id = req.params.id ? idOf(req) : 0; const out = await BX().saveCategory(id, req.body || {}); if (!id) res.status(201); return out; }),
@@ -151,7 +159,13 @@ const staff = {
   rejectTransport: guard('business', async (req) => X.rejectTransport(await anyTransport(req), req.body.reason, req.user)),
   chargesTransport: guard(['business', 'finance'], async (req) => X.setCharges(await anyTransport(req), req.body, req.user)),
   payTransport: guard('finance', async (req, res) => { res.status(201); return X.recordPayment(await anyTransport(req), req.body, req.user); }),
-  receiptTransport: guard(['finance', 'business'], async (req) => X.receiptOf(await anyTransport(req), str(req.params.no))),
+  receiptTransport: guard(['finance', 'business'], async (req, res) => {
+    const r = await X.receiptOf(await anyTransport(req), str(req.params.no));
+    const acc = String(req.headers.accept || ''); if (!acc.includes('text/html') || acc.includes('json')) return r;
+    const e = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const m = (n) => Number(n || 0).toLocaleString(); const row = (k, v) => '<tr><td style="padding:6px 16px 6px 0;color:#555">' + k + '</td><td style="padding:6px 0;text-align:right"><b>' + v + '</b></td></tr>';
+    res.type('html').send('<!doctype html><meta charset="utf-8"><title>Receipt ' + e(r.receipt_no) + '</title><body style="font:14px system-ui;max-width:420px;margin:24px auto;padding:0 16px"><h2 style="margin:0">Payment receipt</h2><p style="color:#555;margin:4px 0 16px">' + e(r.receipt_no) + '</p><table style="width:100%;border-top:1px solid #ddd;border-bottom:1px solid #ddd">' + row('Order', e(r.order_ref)) + row('Customer', e(r.customer)) + row('Amount received', m(r.amount) + ' ' + e(r.currency)) + row('Method', e(String(r.method).replace(/_/g, ' '))) + row('Received', e(r.received_at ? new Date(r.received_at).toLocaleString() : '-')) + row('Received by', e(r.received_by || '-')) + row('Total charges', m(r.total_charges) + ' ' + e(r.currency)) + row('Total paid', m(r.total_paid) + ' ' + e(r.currency)) + row('Balance', m(r.remaining) + ' ' + e(r.currency)) + row('Status', e(r.payment_status)) + '</table><p><button onclick="print()">Print</button></p></body>');
+  }),
   tripCreate: guard('business', async (req, res) => { res.status(201); return X.createTrip(await anyTransport(req), req.body, req.user); }),
   tripStatus: guard('business', async (req) => X.tripStatus(await anyTransport(req), req.params.trip, req.body, req.user)),
   vehicleCompliance: guard('business', async (req) => {
@@ -160,10 +174,10 @@ const staff = {
     const permit = date('fuel_permit_expiry'); const insp = date('inspection_expiry'); const cap = b.tanker_capacity === undefined || b.tanker_capacity === '' ? null : Number(b.tanker_capacity); if (cap !== null && !(cap > 0)) errs.tanker_capacity = ['Capacity must be positive.'];
     const approved = ['1', 'true', 'yes', true, 1].includes(b.fuel_approved); if (approved && (!permit || !insp || !cap)) errs.fuel_approved = ['Approval needs tanker capacity, permit expiry and inspection expiry.'];
     if (Object.keys(errs).length) throw E(errs);
-    await run('UPDATE vehicles SET fuel_approved=:a, tanker_capacity=:c, fuel_permit_expiry=:p, inspection_expiry=:i, vehicle_class=:k, updated_at=:t WHERE id=:id', { a: approved ? 1 : 0, c: cap, p: permit, i: insp, k: str(b.vehicle_class) || null, t: new Date(), id: v.id });
+    await run('UPDATE vehicles SET fuel_approved=:a, tanker_capacity=:c, fuel_permit_expiry=:p, inspection_expiry=:i, vehicle_class=:k, updated_at=:t WHERE id=:id', { a: !!approved, c: cap, p: permit, i: insp, k: str(b.vehicle_class) || null, t: new Date(), id: v.id });
     return { id: v.id, plate: v.plate, fuel_approved: approved, tanker_capacity: cap, fuel_permit_expiry: permit, inspection_expiry: insp };
   }),
-  driverCompliance: guard('business', async (req) => { const d = await one('SELECT id, name FROM drivers WHERE id=:i AND deleted_at IS NULL', { i: idOf(req) }); if (!d) throw new ApiError(404, 'Driver not found.'); const a = ['1', 'true', 'yes', true, 1].includes((req.body || {}).fuel_authorized); await run('UPDATE drivers SET fuel_authorized=:a, updated_at=:t WHERE id=:i', { a: a ? 1 : 0, t: new Date(), i: d.id }); return { id: d.id, name: d.name, fuel_authorized: a }; }),
+  driverCompliance: guard('business', async (req) => { const d = await one('SELECT id, name FROM drivers WHERE id=:i AND deleted_at IS NULL', { i: idOf(req) }); if (!d) throw new ApiError(404, 'Driver not found.'); const a = ['1', 'true', 'yes', true, 1].includes((req.body || {}).fuel_authorized); await run('UPDATE drivers SET fuel_authorized=:a, updated_at=:t WHERE id=:i', { a: !!a, t: new Date(), i: d.id }); return { id: d.id, name: d.name, fuel_authorized: a }; }),
   submitCustoms: guard(['trade', 'international'], async (req) => {
     const G = require('../services/CustomsGateway'); const d = await one('SELECT d.*, k.number AS booking_number, c.name AS customer_name FROM customs_declarations d LEFT JOIN bookings k ON k.id=d.booking_id LEFT JOIN customers c ON c.id=d.customer_id WHERE d.id=:i AND d.deleted_at IS NULL', { i: idOf(req) });
     if (!d) throw new ApiError(404, 'Declaration not found.'); if (!G.configured()) throw X.conflict('No customs gateway is configured (set CUSTOMS_API_URL). Clearance continues as an internal workflow.');

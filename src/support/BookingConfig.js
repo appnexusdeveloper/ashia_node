@@ -4,6 +4,7 @@
 const DOMESTIC_COUNTRY = 'Cameroon';
 const GEO = {
   Cameroon: { Littoral: ['Douala', 'Edéa', 'Nkongsamba'], Centre: ['Yaoundé', 'Bafia', 'Mbalmayo'], West: ['Bafoussam', 'Dschang', 'Foumban'], 'North-West': ['Bamenda', 'Kumbo'], 'South-West': ['Limbe', 'Buea', 'Kumba'], South: ['Kribi', 'Ebolowa'], East: ['Bertoua', 'Batouri'], Adamawa: ['Ngaoundéré', 'Meiganga'], North: ['Garoua', 'Guider'], 'Far North': ['Maroua', 'Kousseri'] },
+  India: { 'Uttar Pradesh': ['Noida', 'Lucknow', 'Ghaziabad', 'Kanpur', 'Agra'], Delhi: ['New Delhi', 'Delhi'], Haryana: ['Gurugram', 'Faridabad', 'Panipat', 'Ambala'], Chandigarh: ['Chandigarh'], Punjab: ['Ludhiana', 'Amritsar'], Rajasthan: ['Jaipur', 'Jodhpur'], Maharashtra: ['Mumbai', 'Pune'], Karnataka: ['Bengaluru'], 'Tamil Nadu': ['Chennai'], Gujarat: ['Ahmedabad', 'Surat'] },
   Gabon: { Estuaire: ['Libreville'], 'Ogooué-Maritime': ['Port-Gentil'], 'Haut-Ogooué': ['Franceville'] },
   'Central African Republic': { Bangui: ['Bangui'], Ombella: ['Bimbo'] },
   Chad: { "N'Djamena": ["N'Djamena"], Logone: ['Moundou'] },
@@ -42,7 +43,7 @@ const VEHICLE_TYPES = ['Light', 'Medium', 'Heavy', 'Extra Heavy', 'Flatbed', 'Lo
 const VEHICLE_CLASS = { Light: 'light', Medium: 'medium', Heavy: 'heavy', 'Extra Heavy': 'extra_heavy' };
 const PACKAGING = ['Pallet', 'Carton / Box', 'Crate', 'Bag', 'Drum', 'Loose / Bulk', 'Container', 'Other'];
 const INCOTERMS = ['EXW', 'FCA', 'FAS', 'FOB', 'CFR', 'CIF', 'CPT', 'CIP', 'DAP', 'DPU', 'DDP'];
-const CURRENCIES = ['XAF', 'USD', 'EUR', 'GBP', 'NGN', 'CNY'];
+const CURRENCIES = ['XAF', 'INR', 'USD', 'EUR', 'GBP', 'NGN', 'CNY'];
 const FREIGHT_TYPES = ['FCL', 'LCL', 'Air Freight', 'Cross-border Road'];
 const CONTAINER_TYPES = ['20ft Standard', '40ft Standard', '40ft High Cube', '20ft Reefer', '40ft Reefer'];
 const PAYMENT_TERMS = ['Prepaid', 'Cash on Delivery', 'Net 15', 'Net 30', 'Credit Account'];

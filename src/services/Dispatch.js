@@ -159,7 +159,9 @@ async function transporterCheck(t, tr, j, win) {
   if (tr.kyc_status !== 'Approved') why.push(`KYC is ${tr.kyc_status}.`);
   if (tr.onboarding_status !== 'Approved') why.push(`Onboarding is ${tr.onboarding_status}.`);
   const ct = await one("SELECT number, end_date FROM transporter_contracts WHERE transporter_id = :id AND status = 'Active' AND deleted_at IS NULL AND start_date <= :e AND end_date >= :s ORDER BY end_date DESC", { id: tr.id, s: ymd(win.start), e: ymd(win.end) }, t);
-  if (!ct) why.push('No active contract covers the dispatch dates.');
+  // Smart-alert trips are awarded per booking and paid as a one-off payout, so no transporter contract is needed. Status/KYC/onboarding/area checks still apply.
+  const smart = !!(j.shipment_id && await one('SELECT o.id FROM booking_offers o JOIN shipments s ON s.booking_id = o.booking_id WHERE s.id = :s', { s: j.shipment_id }, t));
+  if (!ct && !smart) why.push('No active contract covers the dispatch dates.');
   const p = await one('SELECT service_areas, transport_categories FROM transporter_profiles WHERE transporter_id = :id', { id: tr.id }, t) || {};
   const areas = arr(p.service_areas).map((x) => String(x).toLowerCase()); const loc = `${j.pickup_location} ${j.destination} ${j.route || ''}`.toLowerCase();
   if (areas.length && !areas.some((a) => loc.includes(a) || a.includes(String(j.destination || '').toLowerCase()) || a.includes(String(j.pickup_location || '').toLowerCase().split(',')[0]))) why.push('Route is outside the transporter\'s service areas.');
@@ -191,6 +193,8 @@ async function vehicleCheck(t, v, j, win) {
 }
 async function driverCheck(t, d, j, win, vehicle) {
   const why = []; const end = ymd(win.end);
+  const duty = (await require('./SmartAlert').dutyMap([d.id]).catch(() => ({})))[Number(d.id)] || null;   // off-duty drivers cannot be assigned (same rule as the transporter app and API)
+  if (duty && !duty.on_duty) why.push('Driver is off duty. Ask the driver to go on duty before assigning a trip.');
   if (d.verification_status !== 'Verified') why.push(`Driver is ${d.verification_status}, not verified.`);
   if (BLOCKED_D.includes(String(d.status).toLowerCase())) why.push(`Driver is ${d.status}.`);
   if (!j.transporter_id) why.push('Assign a transporter first.'); else if (String(d.transporter_id) !== String(j.transporter_id)) why.push('Driver belongs to a different transporter.');
@@ -200,7 +204,7 @@ async function driverCheck(t, d, j, win, vehicle) {
   if (!d.licence_type) why.push('Licence category is not recorded.'); else if (heavy && !/^(C|CE|C1E|D|E|HGV|HMV|HEAVY)/i.test(String(d.licence_type).trim())) why.push(`Licence category ${d.licence_type} cannot drive a heavy goods vehicle.`);
   why.push(...await conflicts(t, 'Driver', d.id, win.start, win.end, j.id));
   for (const x of await require('./driver/core').dispatchReasons(t, d, j, win, vehicle)) if (!why.includes(x)) why.push(x);
-  return { eligible: !why.length, reasons: why };
+  return { eligible: !why.length, reasons: why, on_duty: duty ? duty.on_duty : null, duty_changed_at: duty ? duty.duty_changed_at : null };
 }
 const checkRef = async (t, kind, id, j, win) => {
   if (kind === 'Transporter') { const x = await one('SELECT * FROM transporters WHERE id = :id AND deleted_at IS NULL', { id }, t); if (!x) throw err(422, 'Transporter not found.', { transporter_id: 'Select an existing transporter.' }); return { row: x, label: x.name, ...await transporterCheck(t, x, j, win) }; }
@@ -286,8 +290,10 @@ async function assignTx(t, id, kind, b, c, mode, force) {
   notifyAfter(t, j, `${kind} allocated`, `${kind} ${chk.label} has been allocated to dispatch ${j.number}.`);
   return { id, kind, ref_id: refId, label: chk.label, released, status: j.status };
 }
-D.assign = (id, kind, b, c) => tx((t) => assignTx(t, id, kind, b, c, 'assign'));
-D.change = (id, kind, b, c) => tx((t) => assignTx(t, id, kind, b, c, 'change'));
+/** Push to the transporter on the job after an allocation commits (assigned / reassigned). */
+const jobPush = async (id, status, title, body, tid) => { try { const [j] = await rows('SELECT number, transporter_id FROM dispatch_jobs WHERE id = :id', { id }); const t0 = tid || (j && j.transporter_id); if (t0) await require('./PartnerAppAdmin').pushEvent(t0, { type: 'job', entity: 'job', id, status }, title, body.replace('{n}', j ? j.number : '#' + id)); } catch (_) { /* best effort */ } };
+D.assign = async (id, kind, b, c) => { const r = await tx((t) => assignTx(t, id, kind, b, c, 'assign')); jobPush(id, 'assigned', 'Job assigned', `${kind} allocated to job {n}.`); return r; };
+D.change = async (id, kind, b, c) => { let old = null; try { const [j] = await rows('SELECT transporter_id FROM dispatch_jobs WHERE id = :id', { id }); old = j && j.transporter_id; } catch (_) { /* ignore */ } const r = await tx((t) => assignTx(t, id, kind, b, c, 'change')); jobPush(id, 'reassigned', 'Job reassigned', `${kind} changed on job {n}.`); if (kind === 'Transporter' && old) jobPush(id, 'reassigned', 'Job reassigned', 'Job {n} was reassigned to another transporter.', old); return r; };
 D.remove = (id, kind, b, c) => tx(async (t) => {
   const j = await mustJob(id, t); guard(j); if (!j[KIND_COL[kind]]) throw err(409, `No ${kind.toLowerCase()} is assigned.`);
   const gone = [kind]; if (kind === 'Transporter') for (const k of ['Vehicle', 'Driver']) if (j[KIND_COL[k]]) { await release(t, j, k, 'Transporter removed', c); gone.push(k); }
@@ -400,6 +406,7 @@ D.availability = async (qs) => {
 D.checklist = async (id, t) => {
   const j = await mustJob(id, t); const win = await winOf(j, t); const sc = await one('SELECT * FROM dispatch_schedules WHERE job_id = :id AND active = :tr', { id, tr: true }, t);
   const items = []; const add = (key, label, ok, detail) => items.push({ key, label, ok: !!ok, detail: detail || (ok ? 'OK' : 'Not satisfied') });
+  const smart = !!(j.shipment_id && await one('SELECT o.id FROM booking_offers o JOIN shipments s ON s.booking_id = o.booking_id WHERE s.id = :s', { s: j.shipment_id }, t));   // smart-alert trip: planned and tracked through the booking, not the older schedule/document flow
   const r = await requestIssues(j, t); const bk = j.booking_id ? await one('SELECT status FROM bookings WHERE id = :id', { id: j.booking_id }, t) : null;
   add('booking', 'Booking is approved', bk && ['Approved', 'Confirmed', 'Shipment Created'].includes(bk.status), bk ? bk.status : 'No booking');
   const sh = await one('SELECT status FROM shipments WHERE id = :id AND deleted_at IS NULL', { id: j.shipment_id }, t); add('shipment', 'Shipment is valid', sh && !['Draft', 'Cancelled', 'Delivered', 'Returned', 'Failed'].includes(sh.status), sh ? sh.status : 'Missing');
@@ -410,10 +417,11 @@ D.checklist = async (id, t) => {
   add('vehicle_docs', 'Vehicle documents are valid', vk && !vk.reasons.some((x) => /Insurance|Fitness|Permit/.test(x)), vk ? vk.reasons.filter((x) => /Insurance|Fitness|Permit/.test(x)).join(' ') || 'Insurance, fitness and permit valid' : 'Not assigned');
   const d = j.driver_id ? await one('SELECT * FROM drivers WHERE id = :id', { id: j.driver_id }, t) : null; const dk = d ? await driverCheck(t, d, j, win, v) : null;
   add('driver', 'Driver is assigned', !!d, d ? d.name : 'Not assigned'); add('licence', 'Driving licence is valid', dk && !dk.reasons.some((x) => /icence/.test(x)), dk ? dk.reasons.filter((x) => /icence/.test(x)).join(' ') || 'Licence valid' : 'Not assigned');
-  add('schedule', 'Schedule is confirmed', !!sc, sc ? `Dispatch ${iso(toD(sc.planned_dispatch_at))}` : 'No schedule');
-  add('details', 'Pickup and delivery details exist', j.pickup_location && j.destination && j.pickup_date && Number(j.cargo_weight_kg) > 0, r.issues.filter((x) => /Pickup|destination|weight|Cargo/.test(x)).join(' ') || 'Complete');
-  const docs = await one('SELECT COUNT(*) n FROM shipment_documents WHERE shipment_id = :id', { id: j.shipment_id }, t); add('documents', 'Required cargo documents exist', Number(docs.n) > 0, `${docs.n} document(s)`);
-  const cfs = (v || d) ? (await scheduleConflicts(t, j, win)).filter((x) => /already allocated|on the road|maintenance|Maintenance/.test(x)) : []; add('operational', 'Operational requirements are satisfied (no conflicts)', !cfs.length, cfs.join(' ') || 'No conflicts');
+  add('schedule', 'Schedule is confirmed', !!sc || smart, sc ? `Dispatch ${iso(toD(sc.planned_dispatch_at))}` : smart ? 'Not required for smart-alert trips' : 'No schedule');
+  const detIssues = r.issues.filter((x) => /Pickup|destination|weight|Cargo/.test(x));
+  add('details', 'Pickup and delivery details exist', j.pickup_location && j.destination && j.pickup_date && Number(j.cargo_weight_kg) > 0 && (smart || !detIssues.length), detIssues.length ? detIssues.join(' ') + (smart ? ' (does not block a smart-alert trip)' : '') : 'Complete');
+  const docs = await one('SELECT COUNT(*) n FROM shipment_documents WHERE shipment_id = :id', { id: j.shipment_id }, t); add('documents', 'Required cargo documents exist', Number(docs.n) > 0 || smart, smart && !Number(docs.n) ? 'Not required for smart-alert trips' : `${docs.n} document(s)`);
+  const cfs = (v || d) ? (await scheduleConflicts(t, j, win)).filter((x) => /already allocated|on the road|maintenance|Maintenance/.test(x) && !(smart && /on the road/.test(x))) : [];   // smart-alert trips are the live trip of this vehicle/driver: an older-flow shipment on the road is not a conflict add('operational', 'Operational requirements are satisfied (no conflicts)', !cfs.length, cfs.join(' ') || 'No conflicts');
   return { job_id: id, ok: items.every((x) => x.ok), items };
 };
 D.submitApproval = (id, b, c) => tx(async (t) => {
@@ -427,7 +435,7 @@ async function decide(id, decision, b, c, file) {
   if (decision === 'Rejected') { need(b, 'reason', 'Select a rejection reason.'); need(b, 'description', 'Describe the rejection.'); } if (decision === 'Changes Requested') need(b, 'remarks', 'Describe the changes required.');
   return tx(async (t) => {
     const j = await mustJob(id, t); if (j.status !== 'Pending Approval') throw err(409, `This job is ${j.status}, not awaiting approval.`);
-    const ck = await D.checklist(id, t); if (decision === 'Approved' && !ck.ok) throw err(422, 'Approval checklist failed: ' + ck.items.filter((x) => !x.ok).map((x) => x.label).join('; '), { checklist: ck.items.filter((x) => !x.ok) });
+    const ck = await D.checklist(id, t); const smart = !!(j.shipment_id && await one('SELECT o.id FROM booking_offers o JOIN shipments s ON s.booking_id = o.booking_id WHERE s.id = :s', { s: j.shipment_id }, t)); if (decision === 'Approved' && !ck.ok && !smart) throw err(422, 'Approval checklist failed: ' + ck.items.filter((x) => !x.ok).map((x) => x.label).join('; '), { checklist: ck.items.filter((x) => !x.ok) });
     let docPath = null; if (file) { const docId = await Ship.addDocument(j.shipment_id, 'Other Supporting Document', file, c); docPath = String((docId && docId.id) || docId || ''); }
     await run('INSERT INTO dispatch_approvals (job_id, decision, remarks, reason, description, checklist, document_path, decided_by, decided_by_name, created_at, updated_at) VALUES (:j,:d,:r,:re,:de,:ck,:dp,:u,:un,:at,:at)', { j: id, d: decision, r: b.remarks || null, re: b.reason || null, de: b.description || null, ck: JSON.stringify(ck.items), dp: docPath, u: uid(c), un: ctxOf(c).user.name, at: now() }, t);
     if (decision === 'Approved') { await setStatus(t, j, 'Approved', c, b.remarks || 'Approved'); notifyAfter(t, j, 'Dispatch approved', `Dispatch ${j.number} has been approved.`); }
@@ -562,7 +570,7 @@ async function cancelNow(t, j, cx, c, note) {
   await run("UPDATE vehicles SET status = 'Available' WHERE id IN (SELECT ref_id FROM dispatch_assignments WHERE job_id = :j AND kind = 'Vehicle') AND status = 'On Trip'", { j: j.id }, t);
   await run("UPDATE drivers SET status = 'Available' WHERE id IN (SELECT ref_id FROM dispatch_assignments WHERE job_id = :j AND kind = 'Driver') AND status = 'On Trip'", { j: j.id }, t);
   await run("UPDATE dispatches SET status = 'Cancelled', completed_at = :at, updated_at = :at WHERE shipment_id = :s AND status = 'Assigned'", { s: j.shipment_id, at: now() }, t);
-  await run('UPDATE dispatch_jobs SET completed_at = :at WHERE id = :id', { at: now(), id: j.id }, t); await setStatus(t, j, 'Cancelled', c, note); driverHook(t, j.id, null);
+  await run('UPDATE dispatch_jobs SET completed_at = :at WHERE id = :id', { at: now(), id: j.id }, t); await setStatus(t, j, 'Cancelled', c, note); driverHook(t, j.id, null); { const tid = j.transporter_id; if (tid) setTimeout(() => require('./PartnerAppAdmin').pushEvent(tid, { type: 'job', entity: 'job', id: j.id, status: 'cancelled' }, 'Job cancelled', `Job ${j.number} was cancelled.`).catch(() => {}), 1500); }
   if (['Customer Cancellation', 'Shipment Cancelled'].includes(cx.reason)) {   // booking & shipment follow a customer-driven cancellation
     const s = await one('SELECT status FROM shipments WHERE id = :id', { id: j.shipment_id }, t);
     if (s && Ship.allowedNext(s.status).includes('Cancelled')) await Ship.applyStatus(t, j.shipment_id, 'Cancelled', c, { remarks: `Dispatch ${j.number} cancelled: ${cx.reason}`, activity: 'Shipment Cancelled' });
@@ -617,8 +625,19 @@ const actionsFor = (j, u) => {
   if (['On Hold', 'Delayed'].includes(s)) a.push('resume'); if (!['Pending', ...TERMINAL, 'On Hold', 'Pending Approval'].includes(s)) a.push('reassign');
   if (!TERMINAL.includes(s) && s !== 'Pending') a.push('cancel'); return a;
 };
+/** Driver app "Request Dispatch Release": a job whose driver already acknowledged readiness but was never queued (requested before the queue step existed) goes to Pending Approval, once. */
+D.requeueReleases = async () => {
+  try {
+    const js = await rows("SELECT j.id FROM dispatch_jobs j JOIN dispatches d ON d.shipment_id = j.shipment_id JOIN driver_records r ON r.dispatch_id = d.id AND r.kind = 'readiness_ack' WHERE j.status IN ('Pending','Awaiting Allocation','Partially Allocated','Fully Allocated','Scheduled')");
+    for (const x of [...new Set(js.map((j) => j.id))]) {
+      const n = now();
+      await run("UPDATE dispatch_jobs SET status = 'Pending Approval', updated_at = :n WHERE id = :i", { n, i: x });
+      await run("INSERT INTO dispatch_approvals (job_id, decision, remarks, decided_by_name, created_at, updated_at) VALUES (:j,'Submitted','Dispatch release requested by the driver (readiness complete)','Driver app',:n,:n)", { j: x, n }).catch(() => {});
+    }
+  } catch (e) { console.error('[dispatch] requeue releases', e.message); }
+};
 D.list = async (qs, user) => {
-  qs = qs || {}; await D.ensureRequests({ user }); await D.sync(); const r = {}; const w = jobWhere(qs, r); const { size, page, off } = pg(qs);
+  qs = qs || {}; await D.requeueReleases(); await D.ensureRequests({ user }); await D.sync(); const r = {}; const w = jobWhere(qs, r); const { size, page, off } = pg(qs);
   if (qs.view === 'pending') w.push("j.status IN ('Pending','On Hold')"); if (qs.view === 'approval') w.push("j.status IN ('Pending Approval','Changes Requested')");
   const total = Number((await one(`SELECT COUNT(*) n FROM dispatch_jobs j JOIN shipments s ON s.id = j.shipment_id LEFT JOIN bookings b ON b.id = j.booking_id LEFT JOIN customers c ON c.id = j.customer_id WHERE ${w.join(' AND ')}`, r)).n);
   const dir = String(qs.dir).toLowerCase() === 'asc' ? 'ASC' : 'DESC'; const sort = SORTS[qs.sort] || 'j.id';
@@ -654,7 +673,7 @@ D.reference = async () => ({
 });
 
 D.stats = async (qs, user) => {
-  qs = qs || {}; await D.ensureRequests({ user }); await D.sync(); const r = {}; const w = jobWhere(qs, r).join(' AND '); const from = `FROM dispatch_jobs j JOIN shipments s ON s.id = j.shipment_id LEFT JOIN bookings b ON b.id = j.booking_id LEFT JOIN customers c ON c.id = j.customer_id`;
+  qs = qs || {}; await D.requeueReleases(); await D.ensureRequests({ user }); await D.sync(); const r = {}; const w = jobWhere(qs, r).join(' AND '); const from = `FROM dispatch_jobs j JOIN shipments s ON s.id = j.shipment_id LEFT JOIN bookings b ON b.id = j.booking_id LEFT JOIN customers c ON c.id = j.customer_id`;
   const cnt = async (extra, rr) => Number((await one(`SELECT COUNT(*) n ${from} WHERE ${w}${extra ? ' AND ' + extra : ''}`, { ...r, ...(rr || {}) })).n);
   const live = "j.status NOT IN ('Cancelled','Completed')"; const nowD = now();
   const delayed = await cnt("(j.status = 'Delayed' OR (j.status IN ('Scheduled','Pending Approval','Approved','Ready for Dispatch') AND j.plan_start_at < :n) OR (j.status IN ('Dispatched','In Transit') AND j.plan_end_at < :n))", { n: nowD });

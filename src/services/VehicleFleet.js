@@ -255,6 +255,7 @@ const clean = (b) => {
   for (const k of ['plate', 'vehicle_name', 'type', 'category', 'manufacturer', 'model', 'color', 'country', 'reg_authority', 'chassis_no', 'engine_no', 'fuel_type', 'engine_capacity', 'transmission', 'dimensions', 'reg_date', 'reg_expiry', 'remarks']) if (b[k] !== undefined) f[k] = nz(b[k]);
   for (const k of ['year', 'axles', 'wheels', 'initial_odometer']) if (b[k] !== undefined) f[k] = nz(b[k]) === null ? null : Math.trunc(num(b[k], NaN));
   for (const k of ['gvw', 'nvw', 'payload_kg', 'max_load_kg']) if (b[k] !== undefined) f[k] = nz(b[k]) === null ? null : num(b[k], NaN);
+  if (f.fuel_type) f.fuel_type = V.FUEL.find((o) => o.toLowerCase() === String(f.fuel_type).trim().toLowerCase()) || f.fuel_type;
   if (f.plate) f.plate = f.plate.toUpperCase().replace(/\s+/g, ' ');
   return f;
 };
@@ -318,6 +319,7 @@ V.activate = async (id, user) => tx(async (t) => {
   const c = await V.compliance(v, t); for (const i of c.required) if (!i.ok) why.push(`${i.requirement}: ${i.status}.`);
   if (why.length) throw invalid({ activation: why.join(' ') }, 'Checks incomplete: ' + why.join(' '));
   await update('vehicles', v.id, { verification_status: 'Verified', updated_at: ts() }, t); await setStatus(v, 'Available', 'Registration approved', user, t); await vlog(user, v.id, 'approved', v.plate, t);
+  setTimeout(() => { try { require('./PartnerAppAdmin').vehicleVerifiedPush(v.id); } catch (_) { /* best effort */ } }, 1500);   // after the transaction commits
   return V.get(v.id, user, t);
 });
 V.submitVerification = async (id, user) => tx(async (t) => {
@@ -742,8 +744,10 @@ V.performance = async (id, user, qs = {}) => {
   let down = 0; for (const m of mt) { const a = Math.max(Date.parse(ymd(m.s)), Date.parse(from)); const b = Math.min(m.completed_at ? Date.parse(ymd(m.completed_at)) : Date.parse(to), Date.parse(to)); if (b >= a) down += Math.round((b - a) / 864e5) + 1; }
   down = Math.min(down, days); const mc = await one("SELECT COALESCE(SUM(amount),0) a FROM vehicle_expenses WHERE vehicle_id=:v AND category IN ('Maintenance','Repairs') AND expense_date>=:f AND expense_date<=:t", { v: v.id, f: from, t: to });
   const hasRev = done.some((x) => x.revenue != null); const dist = eff.distance_km > 0 ? eff.distance_km : null;
+  const fin = V.FINANCE.includes(user.role);
   return { vehicle_id: v.id, plate: v.plate, period: { from, to, days }, total_distance_km: dist, total_trips: trips.length, completed_trips: done.length, utilization_rate: r2(busy.size / days * 100), active_days: busy.size, downtime_days: down, availability_pct: r2((days - down) / days * 100),
-    avg_fuel_consumption: eff.per_100km, fuel_unit: eff.unit || null, fuel_efficiency_km_per_unit: eff.km_per_unit, fuel_cost: r2(eff.fuel_cost || 0), fuel_cost_per_km: dist ? r2((eff.fuel_cost || 0) / dist) : null, maintenance_cost: num(mc.a), operating_cost: cost.total, operating_cost_per_km: dist ? r2(cost.total / dist) : null, revenue: hasRev ? done.reduce((s, x) => s + num(x.revenue), 0) : null, data_note: dist ? null : 'Distance needs at least two odometer-bearing fuel records.' };
+    avg_fuel_consumption: eff.per_100km, fuel_unit: eff.unit || null, fuel_efficiency_km_per_unit: eff.km_per_unit,
+    fuel_cost: fin ? r2(eff.fuel_cost || 0) : null, fuel_cost_per_km: fin && dist ? r2((eff.fuel_cost || 0) / dist) : null, maintenance_cost: fin ? num(mc.a) : null, operating_cost: fin ? cost.total : null, operating_cost_per_km: fin && dist ? r2(cost.total / dist) : null, revenue: fin ? (hasRev ? done.reduce((s, x) => s + num(x.revenue), 0) : null) : null, data_note: dist ? null : 'Distance needs at least two odometer-bearing fuel records.' };
 };
 V.utilization = async (id, user, qs = {}) => {
   const per = ['daily', 'weekly', 'monthly', 'yearly'].includes(qs.period) ? qs.period : 'monthly'; const n = { daily: 14, weekly: 12, monthly: 12, yearly: 5 }[per]; const step = { daily: 1, weekly: 7, monthly: 30, yearly: 365 }[per]; const series = [];

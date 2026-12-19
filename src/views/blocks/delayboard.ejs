@@ -1,0 +1,35 @@
+<div id="delayboard" style="grid-column:1/-1">
+  <div id="dlb-kpis" style="display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin-bottom:16px"></div>
+  <div class="card">
+    <div class="card-h"><h3><%= b['title'] %></h3>
+      <select id="dlb-filter" class="input" style="width:auto"><option value="">Delayed and at risk</option><option value="delayed">Delayed only</option><option value="at_risk">At risk only</option></select>
+    </div>
+    <div class="card-b" style="overflow:auto">
+      <table class="table" style="width:100%"><thead><tr><th>Shipment</th><th>Route</th><th>Status</th><th>Customer</th><th>Transporter / vehicle</th><th>Due</th><th>Flag</th><th>Why</th></tr></thead><tbody id="dlb-body"><tr><td colspan="8">Loading…</td></tr></tbody></table>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var body = document.getElementById('dlb-body'), kp = document.getElementById('dlb-kpis'), sel = document.getElementById('dlb-filter'), data = null;
+  function card(l, v, bg) { return '<div style="background:' + bg + ';border-radius:14px;padding:16px"><div style="font-size:12px;font-weight:600;color:#475569">' + l + '</div><div style="font-size:26px;font-weight:700;color:#123B78">' + v + '</div></div>'; }
+  function draw() {
+    if (!data) return; var s = data.summary;
+    kp.innerHTML = card('Delayed', s.delayed, '#FDE8E8') + card('At risk', s.at_risk, '#FFF8DB') + card('Avg. days late', s.avg_days_late, '#F1ECFB') + card('Value exposed', Number(s.value_exposed).toLocaleString(), '#EAF1FA');
+    var f = sel.value, items = data.items.filter(function (i) { return !f || i.bucket === f; });
+    if (!items.length) { body.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:24px;color:#64748b">No delayed or at-risk shipments right now.</td></tr>'; return; }
+    body.innerHTML = items.map(function (i) {
+      var d = i.bucket === 'delayed', pill = d ? 'background:#FDE8E8;color:#B42318' : 'background:#FFF1DB;color:#B45309';
+      return '<tr><td><a href="/admin/shipments/all-shipments/' + i.id + '"><b>' + esc(i.number) + '</b></a></td><td>' + esc(i.route) + '</td><td>' + esc(i.status) + '</td><td>' + esc(i.customer || '—') + '</td><td>' + esc([i.transporter, i.plate, i.driver].filter(Boolean).join(' · ') || '—') + '</td><td>' + esc(i.due || '—') + '</td><td><span style="' + pill + ';padding:2px 10px;border-radius:99px;font-weight:600;font-size:12px">' + (d ? 'Delayed' : 'At risk') + '</span></td><td>' + esc(i.reasons.join('; ')) + '</td></tr>';
+    }).join('');
+  }
+  function load() {
+    fetch('/admin/smart-alert-api/delayed-at-risk', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (j) { data = j.data; draw(); })
+      .catch(function (e) { body.innerHTML = '<tr><td colspan="8" style="text-align:center;padding:24px;color:#B42318">Could not load shipments (' + esc(e.message) + ').</td></tr>'; });
+  }
+  sel.addEventListener('change', draw); load(); setInterval(load, 30000);
+})();
+</script>

@@ -2,7 +2,7 @@
 /** Back-office review of what drivers submit from the Driver App (driver_records): approve/reject with real side effects. */
 const { Op } = require('sequelize');
 const models = require('../models');
-const { sequelize, Driver, DriverRecord: R, DriverPayout, User, Dispatch } = models;
+const { sequelize, Driver, DriverRecord: R, DriverPayout, AppUser: User, Dispatch } = models;
 
 const J = (v) => { if (v == null) return {}; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch (e) { return {}; } };
 // kind -> statuses that are waiting for a decision, and the status an approval leads to

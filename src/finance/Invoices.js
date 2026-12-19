@@ -76,9 +76,9 @@ async function generateFromCompleted(u) {
   return { created: created.length, skipped, records: created.map((r) => r.ref) };
 }
 async function listRevenue(qs, u) {
-  const w = ['1=1']; const r = {}; const { per, p, off } = U.page(qs); const bs = P.branchScope(u);
+  const w = ['1=1']; const r = {}; const { per, p, off } = U.page(qs); const bs = P.branchScopeIds(u);
   if (qs.from) { w.push('r.revenue_date >= :f'); r.f = qs.from; } if (qs.to) { w.push('r.revenue_date <= :t'); r.t = qs.to; } if (qs.customer_id) { w.push('r.customer_id = :c'); r.c = qs.customer_id; } if (qs.category) { w.push('r.category = :cat'); r.cat = qs.category; }
-  if (qs.status) { w.push('r.status = :s'); r.s = qs.status; } if (bs || qs.branch_id) { w.push('r.branch_id = :b'); r.b = bs || qs.branch_id; } if (qs.currency) { w.push('r.currency = :cur'); r.cur = qs.currency; }
+  if (qs.status) { w.push('r.status = :s'); r.s = qs.status; } P.brW(bs, qs, 'r.branch_id', w, r); if (qs.currency) { w.push('r.currency = :cur'); r.cur = qs.currency; }
   if (qs.q) { w.push("(LOWER(r.ref) LIKE :q OR LOWER(COALESCE(c.name,'')) LIKE :q OR LOWER(COALESCE(r.order_ref,'')) LIKE :q)"); r.q = `%${String(qs.q).toLowerCase()}%`; }
   const base = `FROM revenue_records r LEFT JOIN customers c ON c.id = r.customer_id LEFT JOIN branches br ON br.id = r.branch_id WHERE ${w.join(' AND ')}`;
   const sum = await one(`SELECT COUNT(*) n, COALESCE(SUM(r.net_revenue),0) net, COALESCE(SUM(r.taxes),0) tax ${base}`, r);
@@ -225,9 +225,9 @@ async function cancelInvoice(id, u, reason) {
   });
 }
 async function listInvoices(qs, u, forCustomer) {
-  const w = ["(i.deleted_at IS NULL OR i.workflow_status IN ('Draft','Pending Approval','Approved','Cancelled','Void'))"]; const r = {}; const { per, p, off } = U.page(qs); const bs = P.branchScope(u);
+  const w = ["(i.deleted_at IS NULL OR i.workflow_status IN ('Draft','Pending Approval','Approved','Cancelled','Void'))"]; const r = {}; const { per, p, off } = U.page(qs); const bs = P.branchScopeIds(u);
   if (forCustomer) { w.push('i.customer_id = :cust'); r.cust = forCustomer; w.push("i.workflow_status NOT IN ('Draft','Pending Approval','Approved','Cancelled')"); }
-  if (qs.customer_id) { w.push('i.customer_id = :c'); r.c = qs.customer_id; } if (qs.from) { w.push('i.issued_on >= :f'); r.f = qs.from; } if (qs.to) { w.push('i.issued_on <= :t'); r.t = qs.to; } if (bs || qs.branch_id) { w.push('i.branch_id = :b'); r.b = bs || qs.branch_id; }
+  if (qs.customer_id) { w.push('i.customer_id = :c'); r.c = qs.customer_id; } if (qs.from) { w.push('i.issued_on >= :f'); r.f = qs.from; } if (qs.to) { w.push('i.issued_on <= :t'); r.t = qs.to; } P.brW(bs, qs, 'i.branch_id', w, r);
   if (qs.currency) { w.push('i.currency = :cur'); r.cur = qs.currency; } if (qs.q) { w.push("(LOWER(i.number) LIKE :q OR LOWER(COALESCE(c.name,'')) LIKE :q)"); r.q = `%${String(qs.q).toLowerCase()}%`; }
   const all = await q(`SELECT i.*, c.name customer_name FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id WHERE ${w.join(' AND ')} ORDER BY i.id DESC`, r);
   const notes = {}; for (const n of await q("SELECT invoice_id, kind, amount, tax FROM credit_notes WHERE status = 'Posted'")) { const o = notes[n.invoice_id] || (notes[n.invoice_id] = { credit: 0, debit: 0 }); o[n.kind === 'debit' ? 'debit' : 'credit'] += toC(n.amount) + toC(n.tax); }
@@ -279,6 +279,12 @@ async function postReceipt(p, u, t) {
 }
 async function recordPayment(invoiceId, b, u, outer) {
   await A.init();
+  const res = await recordPaymentTx(invoiceId, b, u, outer);
+  // 178: a back-office confirmed payment (e.g. a bank transfer) must also move a smart-alert offer to PAID / CONFIRMED. Skipped inside an outer transaction (not yet committed); idempotent on the payment number.
+  if (!outer && res && !res.duplicate) { try { const inv = await one('SELECT booking_id FROM invoices WHERE id = :i', { i: invoiceId }); if (inv && inv.booking_id) await require('../services/SmartAlert').recordVerifiedPayment(inv.booking_id, res.number, res.amount); } catch (e) { /* no accepted smart-alert offer: nothing to update */ } }
+  return res;
+}
+async function recordPaymentTx(invoiceId, b, u, outer) {
   return tx(async (t) => {
     const idem = b.idempotency_key ? String(b.idempotency_key).slice(0, 80) : null;
     if (idem) { const dup = await one('SELECT * FROM payments WHERE idempotency_key = :k', { k: idem }, t); if (dup) { if (Number(dup.invoice_id) !== Number(invoiceId)) fail(409, 'This idempotency key was used for a different invoice.'); return { ...dup, duplicate: true }; } }

@@ -4,10 +4,16 @@ const T = (res, title, cols, o = {}) => ({ t: 'table', res, title, cols, ...o })
 
 const SCREENS = {
   'warehouse-dashboard': ['Warehouse Dashboard', 'Live capacity, stock flow, alerts and revenue from the database', [{ t: 'dashboard' }]],
+  // 'city', 'capacity' and 'manager' were listed here but none of them are real columns on `warehouses`
+  // (the table has country/state/address, area_sqm/available_capacity, and no manager/assignee column at
+  // all) — every warehouse showed a permanent "—" in those columns no matter what was entered at
+  // registration. Swapped for columns that actually exist and carry the same intent: 'country' for a
+  // location at a glance, 'area_sqm' for the capacity figure actually captured, and 'contact_person' as the
+  // closest real equivalent of a "manager" to show.
   'warehouse-registration': ['Warehouse Registration', 'Register a warehouse (type-specific fields) and approve pending registrations', [{ t: 'wh-form' },
-    T('warehouses', 'Pending approval', ['code', 'name', 'wtype', 'city', 'owner_company', 'reg_status'], { filter: { reg_status: 'Pending Approval' }, noCreate: true, status: true })]],
+    T('warehouses', 'Pending approval', ['code', 'name', 'wtype', 'country', 'owner_company', 'reg_status'], { filter: { reg_status: 'Pending Approval' }, noCreate: true, status: true })]],
   'warehouse-management': ['Warehouse Management', 'View, edit, archive, filter and change status', [
-    T('warehouses', 'Warehouses', ['code', 'name', 'wtype', 'city', 'capacity', 'available_capacity', 'manager', 'reg_status'], { filters: ['reg_status', 'wtype'], status: true, docs: true, edit: true, del: true })]],
+    T('warehouses', 'Warehouses', ['code', 'name', 'wtype', 'country', 'area_sqm', 'available_capacity', 'contact_person', 'reg_status'], { filters: ['reg_status', 'wtype'], status: true, docs: true, edit: true, del: true })]],
   'warehouse-types': ['Warehouse Types', 'The eight supported warehouse categories and their specific fields', [{ t: 'types' }]],
   'inventory-management': ['Inventory Management', 'Products, SKUs, stock, adjustments, transfers and movement history', [
     T('wms_products', 'Products / SKUs', ['sku', 'name', 'category', 'unit', 'barcode', 'customer_id', 'reorder_level', 'unit_cost'], { edit: true, del: true, history: 'products', image: true }),

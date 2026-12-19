@@ -38,6 +38,37 @@ r.get('/admin/pricing/:screen/:id', auth, gate, (req, res, next) => (/^\d+$/.tes
 
 // ── API
 const A = '/admin/pricing-api'; const pre = [auth, gate];
+// Smart-alert & geofence settings page (items 125, 142): edits /admin/smart-alert-api/settings and /geofence-settings.
+r.get('/admin/bookings/alert-settings', auth, async (req, res, next) => {
+  if (!(await Access.can(req.user, 'bookings'))) return res.status(403).render('auth/denied', { code: 403 });
+  const m = await Portal.module('bookings'); if (!m) return next();
+  res.render('screens/alert-settings', { module: 'bookings', mod: m, slug: 'alert-settings', screen: { title: 'Smart Alert & Geofence Settings' }, dash: null, canWrite: Access.can(req.user, 'portal.write') });
+});
+r.get('/admin/bookings/depots', auth, async (req, res, next) => {
+  if (!(await Access.can(req.user, 'bookings'))) return res.status(403).render('auth/denied', { code: 403 });
+  const m = await Portal.module('bookings'); if (!m) return next();
+  res.render('screens/depots', { module: 'bookings', mod: m, slug: 'depots', screen: { title: 'Depot Directory & Reports' }, dash: null, canWrite: Access.can(req.user, 'portal.write') });
+});
+// Road Pricing Setup (items 151-159): audited CRUD over the rp_* tables the road-pricing engine reads. Writes need the "tariff" permission.
+const RPA = require('../services/RoadPricingAdmin'); const RA = '/admin/road-pricing-api'; const rpw = (req, res, next) => (P.can(req.user, 'tariff') ? next() : res.status(403).json({ success: false, message: 'You need the "tariff" pricing permission to change road pricing.' }));
+r.get('/admin/pricing/road-setup', auth, gate, async (req, res, next) => {
+  const m = await Portal.module('pricing'); if (!m) return next();
+  res.render('screens/road-setup', { module: 'pricing', mod: m, slug: 'road-setup', screen: { title: 'Road Pricing Setup' }, dash: null, canWrite: P.can(req.user, 'tariff') });
+});
+// Simulator (item 167): prices a what-if booking with the live tables and shows every line with the rule behind it. Nothing is saved.
+r.post(`${RA}/simulate`, ...pre, h(async (req) => { const body = { ...b(req) }; const cid = String(body.customer_id || body.customer || '').trim();   // customer id or code (e.g. CA-00023) so contract rates and discounts can be tried
+    if (cid) { const { sequelize } = require('../models'); const [row] = await sequelize.query(/^\d+$/.test(cid) ? 'SELECT id, code, name FROM customers WHERE id = :c' : 'SELECT id, code, name FROM customers WHERE UPPER(code) = UPPER(:c)', { replacements: { c: cid }, type: 'SELECT' }); if (!row) { const e = new Error('No customer matches that id or code.'); e.status = 422; throw e; } body.customer_id = row.id; body.__customer = `${row.code} ${row.name}`; }
+    const r = await require('../services/RoadPricing').estimate(body, { persist: false }); if (body.__customer) r.customer = body.__customer; delete r.snapshot_id; r.simulation = true; return r; }));   // nothing is stored and no snapshot id is issued
+r.get(`${RA}/pending`, ...pre, h(() => RPA.pending()));
+r.post(`${RA}/pending/:id/decision`, ...pre, id, h((req) => RPA.decide(req.params.id, b(req).decision === 'approve' ? 'approve' : 'reject', b(req), u(req))));
+r.get(`${RA}/margin-report`, ...pre, h((req) => RPA.marginReport(req.query.by, req.query)));
+r.get(`${RA}/meta`, ...pre, h(() => RPA.meta()));
+r.get(`${RA}/audit`, ...pre, h((req) => RPA.auditLog(RPA.TABLES[req.query.table] ? req.query.table : null, /^\d+$/.test(String(req.query.row_id || '')) ? req.query.row_id : null)));
+r.get(`${RA}/:table`, ...pre, h((req) => RPA.list(req.params.table, req.query)));
+r.post(`${RA}/:table`, ...pre, rpw, h((req) => RPA.create(req.params.table, b(req), u(req)), 201));
+r.put(`${RA}/:table/:id`, ...pre, rpw, id, h((req) => RPA.update(req.params.table, req.params.id, b(req), u(req))));
+r.delete(`${RA}/:table/:id`, ...pre, rpw, id, h((req) => RPA.remove(req.params.table, req.params.id, b(req), u(req))));
+
 r.get(`${A}/meta`, ...pre, h((req) => P.meta(req.user)));
 r.get(`${A}/ports`, ...pre, h((req) => P.ports(req.query.country, req.query.type)));
 r.get(`${A}/customers`, ...pre, h((req) => P.customers(req.query.search)));

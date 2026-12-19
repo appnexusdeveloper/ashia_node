@@ -1,0 +1,9 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p class="muted">Every transporter's depots. Verify a depot, or disable one that is wrong: a disabled depot is ignored by route plans and geofence checks.</p></div></div>
+<div id="dp-root" data-token="<%= csrf_token() %>" data-write="<%= canWrite ? 1 : 0 %>"><div class="card"><div class="card-b">Loading…</div></div></div>
+<link rel="stylesheet" href="/book/book.css?v=2">
+<script src="/rp/depots.js?v=2"></script>
+<% __output = end(__output) %>

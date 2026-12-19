@@ -404,9 +404,12 @@ class ExecutiveDashboard {
   async statusCounts() {
     const by = await this.ships().pluck('status, COUNT(*) AS c', 'status', 'c', { group: 'status' });
     // At Risk = still In Transit but due within a day (or overdue) and not yet flagged Delayed. It is a subset of In Transit.
-    const risk = await this.ships().whereIn('status', ['In Transit', 'Dispatched', 'Arrived at Hub', 'Out for Delivery']).whereNotNull('eta').where('eta <= ?', fmtDate(today().add(1, 'day'))).count();
+    // Same definitions as the Delayed & At-Risk screen: active (not flagged Delayed) shipments due today/tomorrow are At Risk; ones already past their ETA are late.
+    const LIVE = ['Created', 'Confirmed', 'Pending', 'Pending Pickup', 'Picked Up', 'Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'On Hold', 'Delivery Attempted'];
+    const risk = await this.ships().whereIn('status', LIVE).whereNotNull('eta').where('eta >= ?', fmtDate(today())).where('eta <= ?', fmtDate(today().add(1, 'day'))).count();
+    const late = await this.ships().whereIn('status', LIVE).whereNotNull('eta').where('eta < ?', fmtDate(today())).count();
     const sum = (l) => l.reduce((a, k) => a + n(by[k]), 0);   // lifecycle statuses fold into the dashboard's four buckets
-    return { 'In Transit': sum(['In Transit','Dispatched','Arrived at Hub','Out for Delivery','Delivery Attempted']), Delivered: n(by.Delivered), Delayed: n(by.Delayed), 'At Risk': risk, Pending: sum(['Pending','Draft','Created','Confirmed','Pending Pickup','Picked Up','On Hold']) };
+    return { 'In Transit': sum(['In Transit','Dispatched','Arrived at Hub','Out for Delivery','Delivery Attempted']), Delivered: n(by.Delivered), Delayed: n(by.Delayed) + late, 'At Risk': risk, Pending: sum(['Pending','Draft','Created','Confirmed','Pending Pickup','Picked Up','On Hold']) };
   }
 
   /** @return list of [label, share %, colour, count] */
@@ -651,7 +654,8 @@ class ExecutiveDashboard {
       await safe(() => act('Warehousing Bookings to Approve', 'warehousing booking(s) submitted and waiting for approval.', new Q('bookings').where('status = ?', 'Pending').where('service = ?', 'Warehousing').whereNull('deleted_at'), 'created_at', 'blue', 'warehouse', ['bookings', 'all-bookings']));
       await safe(() => act('Customer Payments Received', 'payment(s) received in the last 24 hours.', new Q('payments').where('status = ?', 'Success').whereNull('deleted_at').where('created_at >= ?', new Date(Date.now() - 864e5)), 'created_at', 'green', 'banknote', ['payments', 'transactions']));
       await safe(() => act('New Bookings Awaiting Review', 'new booking(s) submitted and waiting for review / approval.', new Q('bookings').whereIn('status', ['Pending', 'Submitted']).whereNull('deleted_at').where("service NOT IN ('Parcel Express', 'Warehousing')"), 'created_at', 'blue', 'package', ['bookings', 'all-bookings']));
-      await safe(() => act('Booking Change Requests', 'modification / cancellation request(s) need a decision.', new Q('booking_changes').where('status = ?', 'Requested'), 'created_at', 'amber', 'repeat', ['bookings', 'all-bookings']));
+      await safe(() => act('Booking Modification Requests', 'booking modification request(s) need a decision.', new Q('booking_modifications').where('status = ?', 'Pending'), 'created_at', 'amber', 'repeat', ['bookings', 'booking-modification']));
+      await safe(() => act('Booking Cancellation Requests', 'booking cancellation request(s) need a decision.', new Q('booking_cancellations').where('status = ?', 'Pending'), 'created_at', 'amber', 'repeat', ['bookings', 'booking-modification']));
       // CRM & Marketing action items
       const d0 = new Date().toISOString().slice(0, 10); const d7 = new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10);
       await safe(() => act('Promotional Offers Awaiting Approval', 'promotional offer(s) submitted and waiting for approval.', new Q('crm_offers').where('approval = ?', 'Pending'), 'updated_at', 'amber', 'ticket', ['crm', 'offers']));

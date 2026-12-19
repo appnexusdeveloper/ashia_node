@@ -7,7 +7,12 @@
         <%- await include('partials/topbar') %>
         <main class="content">
             <% if (session('ok')) { %><div class="toast ok" id="toast"><%- icon('circle-check') %> <%= session('ok') %></div><% } %>
-            <% if (errors.any()) { %><div class="toast err" id="toast"><%- icon('triangle-alert') %> <%= errors.first() %></div><% } %>
+            <% if (errors.any()) { %><div class="toast err" id="form-errors" role="alert" style="position:static;margin:0 0 14px;align-items:flex-start;animation:none">
+  <span><%- icon('triangle-alert') %></span>
+  <div style="flex:1"><div style="font-weight:700;margin-bottom:2px">Could not save — please fix the following:</div>
+  <ul style="margin:0;padding-left:18px;font-weight:500"><% for (const m of [...new Set(errors.all())]) { %><li><%= m %></li><% } %></ul></div>
+  <button type="button" aria-label="Dismiss" onclick="this.parentNode.remove()" style="background:none;border:0;cursor:pointer;font-size:18px;line-height:1;color:inherit">&times;</button>
+</div><% } %>
             <%- yieldContent('content') %>
         </main>
     </div>

@@ -218,7 +218,9 @@ const clean = (b) => ({
 const validate = async (d, id, strict) => {
   const e = {};
   if (!d.name) e.name = 'Required'; if (!d.code) e.code = 'Required';
-  if (d.type && !S.TYPES.includes(d.type)) e.type = 'Invalid branch type';
+  // country and city are NOT NULL columns on branches, so they are required even for a draft (otherwise the DB rejects the insert with a 500).
+  if (!d.country) e.country = 'Required'; if (!d.city) e.city = 'Required';
+  if (d.type &&!S.TYPES.includes(d.type)) e.type = 'Invalid branch type';
   if (strict) { for (const k of ['type', 'country', 'region_id', 'city', 'address1', 'email', 'phone']) if (!d[k]) e[k] = 'Required'; if (!d.manager_user_id) e.manager_user_id = 'A branch manager is required'; }
   if (d.email && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(d.email)) e.email = 'Invalid email';
   if (d.lat !== null && (!Number.isFinite(d.lat) || Math.abs(d.lat) > 90)) e.lat = 'Latitude must be -90..90';
@@ -281,7 +283,7 @@ S.branchUpdate = async (id, b, u) => {
   await tx(async (t) => {
     const set = FIELDS.filter((f) => f !== 'region_id').map((f) => `${f} = :${f}`).join(', ');
     await ex(`UPDATE branches SET ${set}, is_hq = :hq, updated_at = :n WHERE id = :id`, { ...d, hq: d.type === 'Head Office', n: now(), id }, t);
-    if (d.region_id && num(d.region_id) !== num(old.region_id)) { if (!S.can(u, 'manage_regions') && !S.can(u, 'edit_branch')) throw fail(403, 'Not allowed to change region.'); await S.assignRegion(id, d.region_id, str(b.region_reason), u, t); }
+    if (d.region_id && num(d.region_id) !== num(old.region_id)) { if (!S.can(u, 'manage_regions')) throw fail(403, 'Not allowed to change region (requires region management permission).'); await S.assignRegion(id, d.region_id, str(b.region_reason), u, t); }
     if (d.manager_user_id && num(d.manager_user_id) !== num(old.manager_user_id)) await audit(u, 'branch.manager_assigned', 'branch', id, id, { from: old.manager_user_id, to: d.manager_user_id }, null, t);
     const changed = {}; for (const f of FIELDS) if (String(old[f] ?? '') !== String(d[f] ?? '')) changed[f] = [old[f] ?? null, d[f] ?? null];
     await audit(u, 'branch.updated', 'branch', id, id, changed, null, t);
@@ -328,6 +330,12 @@ S.assertOperational = async (branchId, action = 'can_book') => {
   const p = js(b.permissions) || {}; if (p[action] === false) throw fail(409, `Branch ${b.name} is not permitted to perform this operation (${action}).`);
 };
 S.saveDocument = async (branchId, f, u, t) => {
+  // Only business documents / images, max 10 MB, never empty (executables and scripts used to be accepted).
+  if (!f || !f.buffer) throw fail(422, 'Choose a file to upload.', { file: 'Required' });
+  const ext = (String(f.originalname || '').match(/\.[A-Za-z0-9]+$/) || [''])[0].toLowerCase();
+  if (!['.pdf', '.png', '.jpg', '.jpeg', '.doc', '.docx', '.xls', '.xlsx', '.csv', '.txt'].includes(ext)) throw fail(422, 'File type not allowed. Upload a PDF, image, Word, Excel, CSV or text file.', { file: 'Invalid type' });
+  if (!f.size) throw fail(422, 'The file is empty.', { file: 'Empty' });
+  if (f.size > 10 * 1024 * 1024) throw fail(413, 'The file is larger than 10 MB.', { file: 'Too large' });
   const fs = require('node:fs'); const path = require('node:path'); const dir = path.join(__dirname, '../../storage/branch-docs'); fs.mkdirSync(dir, { recursive: true });
   const name = Date.now() + '-' + String(f.originalname).replace(/[^\w.\-]/g, '_'); fs.writeFileSync(path.join(dir, name), f.buffer);
   await ex('INSERT INTO branch_documents (branch_id, name, path, mime, size, uploaded_by, created_at, updated_at) VALUES (:b,:n,:p,:m,:s,:u,:t,:t)', { b: branchId, n: f.originalname, p: name, m: f.mimetype, s: f.size, u: u.id, t: now() }, t);
@@ -379,7 +387,10 @@ S.configUpdate = async (id, b, u) => {
   if (!set.length) throw fail(422, 'Nothing to update.');
   await tx(async (t) => {
     await ex(`UPDATE branches SET ${set.join(', ')}, updated_at = :n WHERE id = :i`, rep, t);
-    const act = Object.keys(changes).some((c) => ['opens_at', 'closes_at', 'operating_days', 'holidays'].includes(c)) ? 'branch.hours_configured' : Object.keys(changes).includes('services') ? 'branch.services_configured' : Object.keys(changes).includes('permissions') ? 'branch.permissions_configured' : 'branch.config_updated';
+    // Only record fields that actually changed (the form posts every field, so unchanged ones used to pollute the history).
+    for (const c of Object.keys(changes)) if (JSON.stringify(changes[c][0] ?? null) === JSON.stringify(changes[c][1] ?? null)) delete changes[c];
+    if (!Object.keys(changes).length) return;
+    const act =Object.keys(changes).some((c) => ['opens_at', 'closes_at', 'operating_days', 'holidays'].includes(c)) ? 'branch.hours_configured' : Object.keys(changes).includes('services') ? 'branch.services_configured' : Object.keys(changes).includes('permissions') ? 'branch.permissions_configured' : 'branch.config_updated';
     await audit(u, act, 'branch', id, id, changes, null, t); await notify('branch_config_updated', 'info', 'Configuration updated: ' + old.name, Object.keys(changes).join(', '), id, t);
   });
   return branchRow(id);

@@ -8,8 +8,8 @@ const { sequelize } = require('../models');
 const { ApiError } = require('../utils/apiResponse');
 const Geo = require('../support/Geo');
 
-const SERVED = ['CM', 'GA', 'CF', 'TD', 'CG', 'CD'];
-const BOXES = { CM: [1.65, 13.09, 8.49, 16.2], GA: [-3.98, 2.32, 8.7, 14.5], CF: [2.22, 11.01, 14.42, 27.46], TD: [7.44, 23.45, 13.47, 24.0], CG: [-5.03, 3.7, 11.2, 18.65], CD: [-13.46, 5.39, 12.2, 31.31] };   // [minLat, maxLat, minLng, maxLng]
+const SERVED = ['CM', 'GA', 'CF', 'TD', 'CG', 'CD', 'IN'];   // IN: India has a road rate card (rp_* tables)
+const BOXES = { CM: [1.65, 13.09, 8.49, 16.2], GA: [-3.98, 2.32, 8.7, 14.5], CF: [2.22, 11.01, 14.42, 27.46], TD: [7.44, 23.45, 13.47, 24.0], CG: [-5.03, 3.7, 11.2, 18.65], CD: [-13.46, 5.39, 12.2, 31.31], IN: [6.5, 35.7, 68.1, 97.4] };   // [minLat, maxLat, minLng, maxLng]
 const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
 const ex = (sql, r = {}) => sequelize.query(sql, { replacements: r });
 const has = (v) => v !== undefined && v !== null && String(v).trim() !== '';

@@ -34,7 +34,7 @@ const SERVICE_TYPES = ['Warehousing', 'Parcel Express', 'Project & Heavy Lift', 
 S.MODE_SQL = "COALESCE(b.transport_mode, CASE b.mode WHEN 'air' THEN 'Air' WHEN 'sea' THEN 'Sea' END, 'Road')";
 // Wording shared with the customer app: international air/sea bookings read 'Air Freight' / 'Sea Freight'.
 S.LABEL_SQL = "CASE WHEN b.scope = 'international' AND b.mode = 'air' THEN 'Air Freight' WHEN b.scope = 'international' AND b.mode = 'sea' THEN 'Sea Freight' ELSE b.service END";
-S.TYPE_SQL = `CASE WHEN b.service IN (${SERVICE_TYPES.map((x) => `'${x}'`).join(', ')}) THEN REPLACE(b.service, 'Parcel Express', 'Parcel & Express') ELSE COALESCE(b.booking_type, CASE WHEN b.service = 'International' OR b.scope = 'international' THEN 'International Freight' ELSE 'Domestic Freight' END) END`;
+S.TYPE_SQL = `CASE WHEN b.service IN (${SERVICE_TYPES.map((x) => `'${x}'`).join(', ')}) THEN REPLACE(b.service, 'Parcel Express', 'Parcel & Express') ELSE COALESCE(CASE WHEN b.booking_type IN ('Domestic Air Freight', 'Domestic Sea Freight') THEN 'Domestic Freight' ELSE b.booking_type END, CASE WHEN b.service = 'International' OR b.scope = 'international' THEN 'International Freight' ELSE 'Domestic Freight' END) END`;
 // Keep both COALESCE operands the same type on PostgreSQL (booking_date is DATE,
 // while the created_at fallback is sliced text). The ISO text still sorts and
 // compares correctly for the yyyy-mm-dd filters used by this API.
@@ -115,16 +115,16 @@ function validate(b, draft) {
   if (draft) { if (!String(p.city || '').trim() || !String(d.city || '').trim()) e['pickup.city'] = 'A draft needs at least pickup and delivery cities.'; } else {
     if (!b.transport_mode) e.transport_mode = 'Transport mode is required.';
     if (!b.pickup_date) e.pickup_date = 'Preferred pickup date is required.';
-    if (!b.expected_delivery_date) e.expected_delivery_date = 'Expected delivery date is required.';
+    // optional: bookings made in the Customer app have none; downstream code falls back to the pickup date
     for (const [k, l] of [['name', 'Pickup contact name'], ['phone', 'Pickup mobile number'], ['country', 'Pickup country'], ['city', 'Pickup city'], ['address', 'Pickup address']]) if (!String(p[k] || '').trim()) e['pickup.' + k] = `${l} is required.`;
     for (const [k, l] of [['name', 'Consignee name'], ['phone', 'Consignee mobile number'], ['country', 'Delivery country'], ['city', 'Delivery city'], ['address', 'Delivery address']]) if (!String(d[k] || '').trim()) e['delivery.' + k] = `${l} is required.`;
     if (!String(cg.description || '').trim()) e['cargo.description'] = 'Cargo description is required.';
     if (!(Number(cg.weight) > 0)) e['cargo.weight'] = 'Total weight must be greater than zero.';
     if (!(Number(cg.packages) >= 1)) e['cargo.packages'] = 'Number of packages must be at least 1.';
-    if (String(p.city || '').trim().toLowerCase() === String(d.city || '').trim().toLowerCase() && String(p.country || '') === String(d.country || '') && String(p.address || '').trim().toLowerCase() === String(d.address || '').trim().toLowerCase()) e['delivery.address'] = 'Pickup and delivery locations must differ.';
+    if (String(d.address || '').trim() && String(p.city || '').trim().toLowerCase() === String(d.city || '').trim().toLowerCase() && String(p.country || '') === String(d.country || '') && String(p.address || '').trim().toLowerCase() === String(d.address || '').trim().toLowerCase()) e['delivery.address'] = 'Pickup and delivery locations must differ.';
   }
   if (type === 'Domestic Freight') {
-    const domCountry = b.source === 'marketplace' && p.country && p.country === d.country ? p.country : C.DOMESTIC_COUNTRY; /* a marketplace load keeps its own country; other bookings stay limited to the home country */
+    const domCountry = p.country && p.country === d.country && (b.source === 'marketplace' || C.GEO[p.country]) ? p.country : C.DOMESTIC_COUNTRY;   /* a domestic booking stays inside ONE country (its own), never rewritten to the home country */ /* a marketplace load keeps its own country; other bookings stay limited to the home country */
     for (const [k, pe] of [['pickup', p], ['delivery', d]]) if (pe.country && pe.country !== domCountry) e[k + '.country'] = `Domestic bookings are limited to ${domCountry}.`;
     if (b.transport_mode && !draft && b.transport_mode !== 'Road' && b.transport_mode !== 'Rail') e.transport_mode = 'Domestic freight moves by road or rail.';
   }
@@ -241,7 +241,7 @@ async function requiredDocs(b, cargo, tr, addr, t) {
 async function assess(id, t) {
   await require('./FreightAdminSync').ensureRecords(id, t);   // international air/sea bookings made in the customer app: build the admin detail records + quote once
   const b = await mustBook(id, t); const cargo = await one('SELECT * FROM booking_cargo_details WHERE booking_id = :id', { id }, t); const tr = await one('SELECT * FROM booking_transport_requirements WHERE booking_id = :id', { id }, t);
-  const addr = {}; for (const a of await rows('SELECT * FROM booking_addresses WHERE booking_id = :id', { id }, t)) addr[a.type] = a;
+  const addr = {}; for (const a of await rows('SELECT * FROM booking_addresses WHERE booking_id = :id', { id }, t)) addr[a.type] = { ...a, time: a.scheduled_time, point: require('./GeoPoints').view(a.latitude, a.longitude, a.geo_source) };   // the details page reads the same saved point as the edit form
   const docs = await rows('SELECT doc_type, status FROM booking_documents WHERE booking_id = :id', { id }, t); const kind = kindOf(b.service);
   if (b.scope === 'international') {   // documents the customer uploaded on the freight booking count towards the admin checklist
     const FD = require('../support/FreightConfig').DOCS;
@@ -277,7 +277,12 @@ async function assess(id, t) {
     if (!b.pickup_date) missing.push('Preferred pickup date is missing.');
   }
   if (b.service === 'Specialised & Hazardous') { const f = ex.service_details || {}; if (/hazard|dangerous|explosive|flammable|toxic/i.test(String(f.nature || ''))) { const have = Array.isArray(f.compliance_documents) ? f.compliance_documents : []; for (const k of ['un_classification', 'msds']) if (!have.includes(k)) missing.push(`Hazardous cargo: ${k === 'msds' ? 'MSDS' : 'UN classification'} is missing.`); } }
-  const price = await one('SELECT total FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true }, t); if (!price || !(num(price.total) > 0)) missing.push('Pricing has not been calculated (total must be greater than zero).');
+  const price = await one('SELECT total FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true }, t); if (!price || !(num(price.total) > 0)) {
+    // Road pricing: a locked ASHIA price (or a price-on-request snapshot, which goes out for quotations) needs no typed price.
+    let snap = null; try { if (b.price_snapshot_id) snap = await one('SELECT status, price_on_request, total FROM road_price_snapshots WHERE reference = :s', { s: b.price_snapshot_id }, t); } catch (e) { snap = null; }
+    const okSnap = snap && (snap.price_on_request || (snap.status === 'Locked' && num(snap.total) > 0) || num(b.amount) > 0);
+    if (!okSnap) missing.push('Pricing has not been calculated (total must be greater than zero).');
+  }
   for (const r of req) {
     const have = docs.filter((d) => d.doc_type === r.doc_type);
     if (!have.length) missing.push(`Required document missing: ${r.doc_type}.`);
@@ -289,14 +294,17 @@ async function assess(id, t) {
 }
 
 // ───────────── dashboard / list
-S.stats = async () => {
+S.stats = async (qs = {}) => {
   const T = S.TYPE_SQL; const ST = S.STATUS_SQL;
+  const types = String(qs.booking_type || '').split(',').map((x) => x.trim()).filter(Boolean); const rep = {}; let tw = '';   // optional per-type scope (typed booking screens)
+  if (types.length) { tw = ` AND ${T} IN (${types.map((x, i) => { rep['t' + i] = x; return ':t' + i; }).join(',')})`; }
   const r = await one(`SELECT COUNT(*) total,
     SUM(CASE WHEN ${ST} = 'Submitted' THEN 1 ELSE 0 END) new_requests, SUM(CASE WHEN ${ST} = 'Under Review' THEN 1 ELSE 0 END) pending_review, SUM(CASE WHEN ${ST} = 'Pending Approval' THEN 1 ELSE 0 END) pending_approval,
     SUM(CASE WHEN ${ST} = 'Approved' THEN 1 ELSE 0 END) approved, SUM(CASE WHEN ${ST} = 'Rejected' THEN 1 ELSE 0 END) rejected, SUM(CASE WHEN ${ST} = 'Confirmed' THEN 1 ELSE 0 END) confirmed,
     SUM(CASE WHEN ${T} = 'Domestic Freight' THEN 1 ELSE 0 END) domestic, SUM(CASE WHEN ${T} = 'International Freight' THEN 1 ELSE 0 END) international, SUM(CASE WHEN ${T} IN ('Special Cargo','Heavy Transport') THEN 1 ELSE 0 END) special
-    FROM bookings b WHERE b.deleted_at IS NULL`);
-  const m = await one("SELECT COUNT(*) n FROM booking_modifications WHERE status = 'Pending'"); const cn = await one("SELECT COUNT(*) n FROM booking_cancellations WHERE status = 'Pending'");
+    FROM bookings b WHERE b.deleted_at IS NULL${tw}`, rep);
+  const sub = (tbl) => `SELECT COUNT(*) n FROM ${tbl} x JOIN bookings b ON b.id = x.booking_id WHERE x.status = 'Pending' AND b.deleted_at IS NULL${tw}`;
+  const m = await one(sub('booking_modifications'), rep); const cn = await one(sub('booking_cancellations'), rep);
   const o = {}; for (const [k, v] of Object.entries(r)) o[k] = Number(v || 0); o.modification_requests = Number(m.n); o.cancellation_requests = Number(cn.n); return o;
 };
 const SORT = { number: 'b.number', booking_date: S.DATE_SQL, customer: 'c.name', amount: 'b.amount', status: S.STATUS_SQL, weight: 'b.weight_kg', origin: 'b.origin', destination: 'b.destination', created_at: 'b.created_at', booking_type: S.TYPE_SQL };
@@ -339,7 +347,7 @@ async function paymentSnapshot(t, b) {
   return { invoices: inv, payments: pay, invoiced: r2(amount), paid: r2(paid), status,
     total, balance: r2(Math.max(0, total - paid)), currency,
     on_credit: onCredit, on_credit_by: b.on_credit_by || null, on_credit_by_name: who ? who.name : null, on_credit_at: b.on_credit_at || null, on_credit_reason: why ? why.remarks : null,
-    needs_invoice: priced && !inv.length && !['international'].includes(b.scope || '') };   // priced but nothing invoiced yet: staff can create the invoice
+    needs_invoice: priced && !inv.length && !['international'].includes(b.scope || '') && b.booking_type !== 'International Freight' && !['International Freight'].includes(b.booking_type_v || '') };   // priced but nothing invoiced yet: staff can create the invoice
 }
 /** Staff view of a booking's documents: staff uploads (booking_documents) plus the files the customer uploaded in the app (freight_documents, ids "f<id>"). */
 const FSTATUS = { approved: 'Verified', verified: 'Verified', accepted: 'Verified', rejected: 'Rejected', pending: 'Pending' };
@@ -362,6 +370,7 @@ function docChecklist(required, docs, bid) {
 S.get = async (id, c) => {
   const b = await one(`SELECT b.*, ${S.TYPE_SQL} booking_type_v, ${S.DATE_SQL} booking_date_v, ${S.MODE_SQL} transport_mode_v, ${S.LABEL_SQL} service_label, c.code customer_code, c.name customer_name, c.phone customer_phone, c.city customer_city, c.kyc_status customer_kyc, u.name created_by_name ${BASE} WHERE b.id = :id AND b.deleted_at IS NULL`, { id });
   if (!b) throw err(404, 'Booking not found.');
+  try { await require('./SmartAlert').healAssignment(id); } catch (e) { /* never block the page */ }   // self-heal: copy a smart-alert assignment onto the booking if an older version never did (no dependency on a one-off migration)
   b.status = normStatus(b.status); b.booking_type = b.booking_type_v; b.booking_date = b.booking_date_v; b.transport_mode = b.transport_mode_v; b.booking_type_label = b.service_label && require('./FreightAdminSync').isFreight(b) ? b.service_label : b.booking_type; if (!b.service_type && require('./FreightAdminSync').isFreight(b)) b.service_type = b.service_label; delete b.transport_mode_v; delete b.booking_type_v; delete b.booking_date_v;
   { const FS0 = require('./FreightAdminSync'); b.freight_info = await FS0.syncDetails(b);
     if (b.freight_info) {   // everything the customer app sent, plus the 4 (category-dependent) required documents with their upload status
@@ -382,9 +391,13 @@ S.get = async (id, c) => {
   }
   const shipment = await one('SELECT s.id, s.number, s.status FROM shipments s WHERE s.booking_id = :id AND s.deleted_at IS NULL', { id });
   const user = ctxOf(c).user; const level = Number(b.approval_level || 1);
-  const trn = a.transport; let fleet = null;
+  let trn = a.transport; let fleet = null;
+  if (trn && trn.vehicle_type && (trn.load_capacity_tonnes === null || trn.load_capacity_tonnes === undefined || trn.load_capacity_tonnes === '')) {   // blank capacity: take it from the vehicle class the price assumed
+    try { const vc = await one('SELECT capacity_kg FROM rp_vehicle_classes WHERE LOWER(name) = LOWER(:n) OR LOWER(code) = LOWER(:n)', { n: String(trn.vehicle_type) }); if (vc && Number(vc.capacity_kg) > 0) trn = { ...trn, load_capacity_tonnes: +(Number(vc.capacity_kg) / 1000).toFixed(2) }; } catch (e) { /* rp tables may not exist */ }
+  }
   if (trn && (trn.transporter_id || trn.vehicle_id || trn.driver_id)) fleet = await one(`SELECT (SELECT name FROM transporters WHERE id = :t) transporter, (SELECT plate FROM vehicles WHERE id = :v) vehicle, (SELECT name FROM drivers WHERE id = :d) driver`, { t: trn.transporter_id || 0, v: trn.vehicle_id || 0, d: trn.driver_id || 0 });
   const st = b.status; const w = canWrite(user);
+  const smartFlow = !!(await one('SELECT id FROM booking_distributions WHERE booking_id = :id LIMIT 1', { id }));   // smart-alert booking: confirmation comes only from the customer's accepted and paid offer
   const kind = kindOf(b.service); const curPrice = await one('SELECT total FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true });
   const docsAll = await allDocuments(id, b); const FSY = require('./FreightAdminSync');
   if (lq) b.quotation_status_text = FSY.quoteLabel(lq.status);
@@ -393,6 +406,7 @@ S.get = async (id, c) => {
   return {
     booking: qo ? { ...b, weight_kg: null, total_weight: null } : b, service_kind: qo ? 'quote_only' : kind, service_details: serviceDetails(kind, b, a, curPrice), addresses: addr, cargo: a.cargo ? { ...a.cargo, extra: js(a.cargo.extra), ...(qo ? { weight: null, weight_kg: null, quantity: null, total_packages: null } : {}) } : null, transport: trn, fleet,
     pricing: await (async () => { const pl = await rows('SELECT * FROM booking_pricing WHERE booking_id = :id ORDER BY version DESC', { id }); const q = pl.some((p) => p.quotation_id) ? await one('SELECT lines FROM quotations WHERE id = :q', { q: pl.find((p) => p.quotation_id).quotation_id }) : null; const li = q ? (js(q.lines) || {}).line_items || [] : []; return pl.map((p) => ({ ...p, line_items: p.quotation_id && p.is_current ? li : undefined })); })(), documents: docsAll,
+    services: await rows('SELECT code, name, amount, currency, rule, note FROM booking_services WHERE booking_id = :id ORDER BY id', { id }).catch(() => []),
     required_documents: docChecklist(a.required, docsAll, id), missing: a.missing, payment: ps,
     history: (await rows("SELECT * FROM booking_status_history WHERE booking_id = :id AND kind <> 'edit' ORDER BY id DESC", { id })), shipment,
     modifications: (await rows('SELECT m.*, u.name requested_by_name, d.name decided_by_name FROM booking_modifications m LEFT JOIN users u ON u.id = m.requested_by LEFT JOIN users d ON d.id = m.decided_by WHERE m.booking_id = :id ORDER BY m.id DESC', { id })).map((m) => ({ ...m, old_values: js(m.old_values), new_values: js(m.new_values) })),
@@ -400,11 +414,13 @@ S.get = async (id, c) => {
     approvals: await rows('SELECT * FROM booking_approvals WHERE booking_id = :id ORDER BY id DESC', { id }), reviews: await rows('SELECT r.*, u.name created_by_name FROM booking_reviews r LEFT JOIN users u ON u.id = r.created_by WHERE r.booking_id = :id ORDER BY r.id DESC', { id }),
     actions: {
       edit: w && kind === 'freight' && ['Draft', 'Submitted', 'Under Review', 'Additional Information Required'].includes(st), submit: w && st === 'Draft', review: w && st === 'Submitted', requestInfo: w && ['Submitted', 'Under Review', 'Pending Approval'].includes(st),
-      sendForApproval: w && st === 'Under Review', approve: st === 'Pending Approval' && isApprover(user, level), reject: st === 'Pending Approval' && isApprover(user, level), confirm: w && st === 'Approved' && isApprover(user),
-      generateReference: w && ['Approved', 'Confirmed', 'Shipment Created'].includes(st) && !b.booking_reference, createShipment: w && st === 'Confirmed' && isApprover(user),
+      override: w && !['Cancelled', 'Rejected', 'Completed', 'Delivered', 'Draft'].includes(st),
+      sendForApproval: w && st === 'Under Review', approve: st === 'Pending Approval' && isApprover(user, level), reject: st === 'Pending Approval' && isApprover(user, level), confirm: w && st === 'Approved' && isApprover(user) && !smartFlow,
+      generateReference: w && ['Approved', 'Confirmed', 'Shipment Created'].includes(st) && !b.booking_reference && !smartFlow, createShipment: w && st === 'Confirmed' && isApprover(user),
       modify: w && ['Approved', 'Confirmed', 'Shipment Created'].includes(st), cancel: w && !['Cancelled', 'Closed', 'Rejected', 'Modification Requested', 'Modification Pending Approval', 'Cancellation Requested', 'Cancellation Pending Approval'].includes(st),
       remark: w, upload: w && !['Cancelled', 'Closed'].includes(st), verifyDocs: w && isApprover(user), close: w && ['Rejected', 'Shipment Created'].includes(st), decideChange: isApprover(user),
     },
+    trip_stage: await (async () => { const o = smartFlow ? await one('SELECT booking_status FROM booking_offers WHERE booking_id = :id', { id }) : null; const L = { VEHICLE_ASSIGNED: 'Vehicle assigned', DRIVER_ASSIGNED: 'Driver assigned', PICKED_UP: 'Picked up', IN_TRANSIT: 'In transit', DELIVERED: 'Delivered', COMPLETED: 'Completed' }; return o && L[o.booking_status] ? L[o.booking_status] : null; })(),   // separate from bookings.status, which stays Confirmed
     approval_level: level, level2_required: level >= 2, ...(await (async () => { const g = await require('./Wallets').gate(id); return { payment_required: g.required, balance_due: g.balance_due, on_credit: g.on_credit, payment_gate_reason: g.blocked ? g.reason : null, payment_gate_enforced: require('./Wallets').enforced() }; })()),
   };
 };
@@ -436,7 +452,9 @@ async function writeChildren(t, id, b) {
     const GP = require('./GeoPoints'); let pt = null; const key = type.toLowerCase();
     if ((p.latitude !== undefined && p.latitude !== null && p.latitude !== '') || (p.longitude !== undefined && p.longitude !== null && p.longitude !== '')) {
       try { pt = { ...GP.parse(p.latitude, p.longitude), source: 'manual' }; } catch (e) { throw err(422, `${type} coordinates are invalid.`, { [`${key}.latitude`]: (e.errors && (e.errors.lat || e.errors.lng) || ['Invalid coordinates.'])[0] }); }
-    } else if (!ex || ex.latitude == null) pt = await GP.geocode({ address: v.addr, city: v.city, state: v.state, country: v.country, port: p.port }).catch(() => null);
+    } else if (!ex || ex.latitude == null || p.regeocode) pt = await GP.geocode({ address: v.addr, city: v.city, state: v.state, country: v.country, port: p.port }).catch(() => null);
+    // item 123: a submitted booking must have a pickup map point (picked on the map or found by the geocoder), never a silent blank
+    if (type === 'Pickup' && !pt && !(ex && ex.latitude != null) && (b.draft === false || b.draft === 'false')) throw err(422, 'Pick the pickup point on the map: the pickup needs coordinates.', { 'pickup.latitude': 'Pickup latitude and longitude are required.' });
     v.la = pt ? pt.lat : null; v.lo = pt ? pt.lng : null; v.gs = pt ? pt.source : null;
     if (ex) await run('UPDATE booking_addresses SET latitude=COALESCE(:la, latitude), longitude=COALESCE(:lo, longitude), geo_source=COALESCE(:gs, geo_source), name=:name, company=:co, phone=:ph, email=:em, country=:country, state=:state, city=:city, address=:addr, postal_code=:pc, scheduled_date=:sd, scheduled_time=:st, instructions=:ins, tax_id=:tax, port=:port, warehouse_id=:wh, updated_at=:at WHERE id=:eid', { ...v, eid: ex.id }, t);
     else await run('INSERT INTO booking_addresses (booking_id, type, name, company, phone, email, country, state, city, address, postal_code, scheduled_date, scheduled_time, instructions, tax_id, port, warehouse_id, latitude, longitude, geo_source, created_at, updated_at) VALUES (:id,:type,:name,:co,:ph,:em,:country,:state,:city,:addr,:pc,:sd,:st,:ins,:tax,:port,:wh,:la,:lo,:gs,:at,:at)', v, t);
@@ -549,6 +567,43 @@ S.requestInfo = async (id, b, c) => {
   });
   await notify(out.customer_id, 'booking', 'Additional information required', `Booking ${out.number}: ${String(b.message).trim().slice(0, 200)}`, { booking_id: id }); return { id, status: 'Additional Information Required' };
 };
+/** Admin price override: new locked price version with a mandatory reason; a change above 10% needs a level-2 approver. */
+S.overridePrice = async (id, b, c) => {
+  b = b || {}; const user = needWrite(c); const total = Math.round(Number(b.total) * 100) / 100; const reason = str(b.reason, 500);
+  if (!(total > 0)) throw err(422, 'Enter the new total price.', { total: 'Must be greater than zero.' });
+  if (!reason || reason.length < 5) throw err(422, 'A reason is required for a price override.', { reason: 'Required.' });
+  const out = await sq.transaction(async (t) => {
+    const cur = await mustBook(id, t); if (['Cancelled', 'Rejected', 'Completed', 'Delivered'].includes(cur.status)) throw err(409, `A ${cur.status} booking cannot be re-priced.`);
+    const p = await one('SELECT * FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true }, t); const old = p ? Number(p.total) : Number(cur.amount || 0);
+    let thr = 10; try { const st = await one("SELECT value FROM smart_alert_settings WHERE name = 'pricing.override_threshold_pct'", {}, t); const tv = st ? Number(typeof st.value === 'string' ? JSON.parse(st.value) : st.value) : NaN; if (Number.isFinite(tv) && tv >= 0) thr = tv; } catch (_) { /* default 10% */ }   // Admin setting, default 10
+    if (old > 0 && Math.abs(total - old) / old > thr / 100 && !isApprover(user, 2)) throw err(403, `A price change above ${thr}% needs a level-2 approver.`);
+    const diff = Math.round((total - old) * 100) / 100; const ver = Number((await one('SELECT MAX(version) v FROM booking_pricing WHERE booking_id = :id', { id }, t) || {}).v || 0) + 1;
+    await run('UPDATE booking_pricing SET is_current = :f WHERE booking_id = :id', { f: false, id }, t);
+    const g = (k) => (p ? Number(p[k] || 0) : 0);
+    await run(`INSERT INTO booking_pricing (booking_id, version, is_current, freight, loading, unloading, handling, insurance, additional, discount, tax_rate, tax, total, currency, payment_terms, source, locked, note, created_by, created_at, updated_at)
+      VALUES (:id,:ver,:t,:fr,:lo,:un,:ha,:ins,:ad,:di,:tr,:tx,:tot,:cu,:pt,'admin_override',:t,:note,:u,:at,:at)`,
+    { id, ver, t: true, fr: g('freight'), lo: g('loading'), un: g('unloading'), ha: g('handling'), ins: g('insurance'), ad: Math.round((g('additional') + diff) * 100) / 100, di: g('discount'), tr: g('tax_rate'), tx: g('tax'), tot: total, cu: (p && p.currency) || cur.currency || 'INR', pt: p ? p.payment_terms : null, note: `Override: ${reason}`.slice(0, 255), u: user.id, at: now() }, t);
+    await run('UPDATE bookings SET amount = :a, updated_at = :at WHERE id = :id', { a: total, at: now(), id }, t);
+    await hist(t, id, c, { kind: 'pricing', action: 'Price overridden', remarks: reason, old: { total: old }, new: { total } });
+    return { number: cur.number, customer_id: cur.customer_id, old, currency: (p && p.currency) || cur.currency };
+  });
+  await notify(out.customer_id, 'booking', 'Price updated by ASHIA', `Booking ${out.number}: the price changed from ${out.old} to ${total} ${out.currency || ''}.`.trim(), { booking_id: id });
+  return { id, old_total: out.old, total, version_note: 'Price updated by ASHIA' };
+};
+/** Staff edit of the declared goods value (it drives insurance). A reason is required and the change is written to the booking history. */
+S.setDeclaredValue = async (id, b, c) => {
+  b = b || {}; needWrite(c); const reason = str(b.reason, 500);
+  const empty = b.declared_value === null || b.declared_value === '' || b.declared_value === undefined; const val = empty ? 0 : Math.round(Number(b.declared_value) * 100) / 100;
+  if (!empty && !(val >= 0)) throw err(422, 'Enter a valid declared value.', { declared_value: 'Must be zero or more.' });
+  if (!reason || reason.length < 5) throw err(422, 'A reason is required to change the declared value.', { reason: 'Required.' });
+  return sq.transaction(async (t) => {
+    const cur = await mustBook(id, t); if (['Cancelled', 'Rejected', 'Completed', 'Delivered'].includes(cur.status)) throw err(409, `A ${cur.status} booking cannot be changed.`);
+    const cg = await one('SELECT declared_value FROM booking_cargo_details WHERE booking_id = :id', { id }, t); if (!cg) throw err(404, 'This booking has no cargo details.');
+    await run('UPDATE booking_cargo_details SET declared_value = :v, updated_at = :at WHERE booking_id = :id', { v: val, at: now(), id }, t);
+    await hist(t, id, c, { kind: 'cargo', action: 'Declared goods value changed', remarks: reason, old: { declared_value: cg.declared_value }, new: { declared_value: val } });
+    return { id, declared_value: val };
+  });
+};
 S.sendForApproval = async (id, b, c) => {
   needWrite(c);
   return sq.transaction(async (t) => {
@@ -560,7 +615,10 @@ S.sendForApproval = async (id, b, c) => {
 const authorise = (user, b) => { const lv = Number(b.approval_level || 1); if (!isApprover(user, lv)) throw err(403, lv >= 2 ? 'This booking needs level-2 approval by a super admin.' : 'You are not authorised to approve or reject bookings.'); };
 S.approve = async (id, b, c) => {
   b = b || {}; const user = ctxOf(c).user; if (!user || !Access.can(user, 'bookings')) throw err(403, 'You are not permitted to approve bookings.');
-  await require('./Wallets').assertPaid(id);   // payment gate (ENFORCE_PAYMENT_GATE=1): unpaid bookings cannot be approved unless on credit
+  /* Smart-alert flow: approval only sends the booking to nearby transporters; the customer pays after accepting the final offer.
+     So the payment gate applies at approval only if the customer already accepted an offer (legacy/non-smart-alert path). */
+  const accepted = await one("SELECT id FROM booking_offers WHERE booking_id = :id AND customer_status = 'ACCEPTED'", { id }).catch(() => null);
+  if (accepted) await require('./Wallets').assertPaid(id);   // payment gate (ENFORCE_PAYMENT_GATE=1)
   const out = await sq.transaction(async (t) => {
     const cur = await mustBook(id, t); authorise(user, cur); if (cur.status !== 'Pending Approval') throw err(409, `Only bookings pending approval can be approved (this one is ${cur.status}).`);
     const a = await assess(id, t); if (a.missing.length) throw err(422, 'The booking does not pass pre-approval validation.', { missing: a.missing });
@@ -570,6 +628,7 @@ S.approve = async (id, b, c) => {
   });
   const approved = await models.Booking.findByPk(id);
   if (approved) await require('../utils/serviceKit').dispatchEvent('BookingApproved', approved);
+  require('./SmartAlert').distributeAfterApproval(id, c);   // after commit: radius match + transporter alerts (idempotent)
   await require('./FreightAdminSync').raiseInvoiceIfReady(id);   // international freight: invoice once the customer has also accepted the quote
   return { id, status: 'Approved' };
 };
@@ -741,11 +800,11 @@ S.requestModification = async (id, b, c) => {
 S.modifications = async (id) => { await mustBook(id); return (await rows('SELECT m.*, u.name requested_by_name, d.name decided_by_name FROM booking_modifications m LEFT JOIN users u ON u.id = m.requested_by LEFT JOIN users d ON d.id = m.decided_by WHERE m.booking_id = :id ORDER BY m.id DESC', { id })).map((m) => ({ ...m, old_values: js(m.old_values), new_values: js(m.new_values) })); };
 S.allModifications = async (qs = {}) => {
   const w = ['b.deleted_at IS NULL']; const r = {}; if (qs.status) { r.s = qs.status; w.push('m.status = :s'); }
-  return (await rows(`SELECT m.*, b.number booking_number, c.name customer_name, u.name requested_by_name FROM booking_modifications m JOIN bookings b ON b.id = m.booking_id LEFT JOIN customers c ON c.id = b.customer_id LEFT JOIN users u ON u.id = m.requested_by WHERE ${w.join(' AND ')} ORDER BY m.id DESC LIMIT 200`, r)).map((m) => ({ ...m, old_values: js(m.old_values), new_values: js(m.new_values) }));
+  return (await rows(`SELECT m.*, b.currency booking_currency, b.number booking_number, c.name customer_name, u.name requested_by_name FROM booking_modifications m JOIN bookings b ON b.id = m.booking_id LEFT JOIN customers c ON c.id = b.customer_id LEFT JOIN users u ON u.id = m.requested_by WHERE ${w.join(' AND ')} ORDER BY m.id DESC LIMIT 200`, r)).map((m) => ({ ...m, old_values: js(m.old_values), new_values: js(m.new_values) }));
 };
 S.allCancellations = async (qs = {}) => {
   const w = ['b.deleted_at IS NULL']; const r = {}; if (qs.status) { r.s = qs.status; w.push('x.status = :s'); }
-  return rows(`SELECT x.*, b.number booking_number, c.name customer_name, u.name requested_by_name FROM booking_cancellations x JOIN bookings b ON b.id = x.booking_id LEFT JOIN customers c ON c.id = b.customer_id LEFT JOIN users u ON u.id = x.requested_by WHERE ${w.join(' AND ')} ORDER BY x.id DESC LIMIT 200`, r);
+  return rows(`SELECT x.*, b.currency booking_currency, b.number booking_number, c.name customer_name, u.name requested_by_name FROM booking_cancellations x JOIN bookings b ON b.id = x.booking_id LEFT JOIN customers c ON c.id = b.customer_id LEFT JOIN users u ON u.id = x.requested_by WHERE ${w.join(' AND ')} ORDER BY x.id DESC LIMIT 200`, r);
 };
 S.decideModification = async (id, rid, decision, b, c) => {
   b = b || {}; const user = ctxOf(c).user; if (!isApprover(user)) throw err(403, 'You are not authorised to decide modification requests.');
@@ -757,10 +816,13 @@ S.decideModification = async (id, rid, decision, b, c) => {
     if (decision === 'reject') { await run("UPDATE booking_modifications SET status='Rejected', decided_by=:u, decision_note=:n, decided_at=:at, updated_at=:at WHERE id=:r", { u: user.id, n: str(b.note, 500), at: now(), r: rid }, t); await resume(t, cur, c, 'Modification rejected', `${m.request_no}: ${b.note}`); return { number: cur.number, customer_id: cur.customer_id, status: 'Rejected' }; }
     const sh = await one('SELECT id, number, status FROM shipments WHERE booking_id = :id AND deleted_at IS NULL', { id }, t); if (sh && C.SHIPMENT_NO_MODIFY.includes(sh.status) && Object.keys(nv).some((k) => k !== 'special_instructions')) throw err(409, `Shipment ${sh.number} is already ${sh.status}; this change can no longer be applied.`);
     const full = await assembled(id, cur, {}, t); const upd = { ...full, pickup: { ...full.pickup }, delivery: { ...full.delivery }, cargo: { ...full.cargo }, transport: { ...full.transport } };
+    const oldPu = await one("SELECT latitude, longitude FROM booking_addresses WHERE booking_id = :id AND type = 'Pickup'", { id }, t);
+    if ('pickup_address' in nv) upd.pickup.regeocode = true; if ('delivery_address' in nv) upd.delivery.regeocode = true;   // a changed address text must not keep the old map point
     for (const [k, v] of Object.entries(nv)) { if (k === 'pickup_address') upd.pickup.address = v; else if (k === 'delivery_address') upd.delivery.address = v; else if (k === 'cargo_description') upd.cargo.description = v; else if (k === 'packages') upd.cargo.packages = v; else if (k === 'weight') upd.cargo.weight = v; else if (k === 'vehicle_type') upd.transport.vehicle_type = v; else if (k === 'transport_mode') { upd.transport_mode = v; upd.transport.transport_mode = v; } else if (k === 'consignee_name') upd.delivery.name = v; else if (k === 'consignee_phone') upd.delivery.phone = v; else upd[k] = v; }
     upd.pricing = { ...upd.pricing, use_tariff: undefined }; const cp = await one('SELECT source FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true }, t);
     if (!cp || cp.source !== 'tariff') upd.pricing.use_tariff = false; let pr; try { pr = await calcPricing(upd, t); } catch (x) { pr = null; }
     await writeChildren(t, id, upd); const p = upd.pickup; const d = upd.delivery; const g = upd.cargo;
+    let pickupMoved = false; { const np = await one("SELECT latitude, longitude FROM booking_addresses WHERE booking_id = :id AND type = 'Pickup'", { id }, t); pickupMoved = !!(oldPu && np && (Number(oldPu.latitude) !== Number(np.latitude) || Number(oldPu.longitude) !== Number(np.longitude))); if (pickupMoved) await hist(t, id, c, { kind: 'modification', action: 'Pickup point changed', remarks: `${m.request_no}: ${oldPu.latitude},${oldPu.longitude} -> ${np.latitude},${np.longitude}`, old: { lat: oldPu.latitude, lng: oldPu.longitude }, new: { lat: np.latitude, lng: np.longitude } }); }
     await run('UPDATE bookings SET pickup_date=:pd, expected_delivery_date=:edd, cargo_description=:cd, weight_kg=:wk, pickup_address=:pa, delivery_address=:da, transport_mode=:tm, special_instructions=:si, total_packages=:pk, updated_at=:at WHERE id=:id', { id, pd: ymd(upd.pickup_date), edd: ymd(upd.expected_delivery_date), cd: str(g.description), wk: weightKg(g.weight, g.weight_unit), pa: str(p.address), da: str(d.address), tm: upd.transport_mode, si: str(upd.special_instructions, 2000), pk: Math.round(num(g.packages, 1)), at: now() }, t);
     if (pr) { const prev = await one('SELECT * FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true }, t); if (!prev || num(prev.total) !== num(pr.total) || prev.source !== pr.source) await savePricing(t, id, { ...pr, note: `Modification ${m.request_no}` }, user); }
     if (sh) { // keep the linked shipment in step (only fields the shipment owns; history stays in the shipment audit)
@@ -768,8 +830,9 @@ S.decideModification = async (id, rid, decision, b, c) => {
       if (sets.length) await run(`UPDATE shipments SET ${sets.join(', ')}, updated_at = :at WHERE id = :sid`, rep, t);
     }
     await run("UPDATE booking_modifications SET status='Approved', decided_by=:u, decision_note=:n, decided_at=:at, price_after=:pa, updated_at=:at WHERE id=:r", { u: user.id, n: str(b.note, 500), at: now(), pa: pr ? pr.total : m.price_after, r: rid }, t);
-    await hist(t, id, c, { kind: 'modification', action: 'Modification applied', remarks: m.request_no, old: ov, new: nv }); await resume(t, cur, c, 'Modification approved', m.request_no); return { number: cur.number, customer_id: cur.customer_id, status: 'Approved' };
+    await hist(t, id, c, { kind: 'modification', action: 'Modification applied', remarks: m.request_no, old: ov, new: nv }); await resume(t, cur, c, 'Modification approved', m.request_no); return { number: cur.number, customer_id: cur.customer_id, status: 'Approved', pickupMoved };
   });
+  if (out.pickupMoved && await one('SELECT id FROM booking_distributions WHERE booking_id = :id LIMIT 1', { id }).catch(() => null)) require('./SmartAlert').distribute(id, { redistribute: true, note: 'Pickup point changed' }, c).catch((e) => console.error('[booking] redistribute failed', id, e.message));   // the alert radius is measured from the pickup: restart the distribution (audited in the history above)
   await run("UPDATE booking_changes SET status = :s, updated_at = :at WHERE booking_id = :id AND change_type IN ('Modification','Reschedule') AND status = 'Requested'", { s: out.status === 'Approved' ? 'Approved' : 'Rejected', at: now(), id }).catch(() => {});
   await notify(out.customer_id, 'booking', out.status === 'Approved' ? 'Booking modified' : 'Modification rejected', `The change request on booking ${out.number} was ${out.status.toLowerCase()}.`, { booking_id: id }); return { id, status: out.status };
 };
@@ -811,7 +874,7 @@ S.decideCancellation = async (id, decision, b, c) => {
     return sq.transaction(async (t) => {
       const cur = await mustBook(id, t); const x = await one("SELECT * FROM booking_cancellations WHERE id = :r AND status = 'Pending'", { r: x0.id }, t); if (!x) throw err(409, 'The cancellation request was already decided.');
       if (decision === 'reject') { await run("UPDATE booking_cancellations SET status='Rejected', decided_by=:u, decision_note=:n, decided_at=:at, updated_at=:at WHERE id=:r", { u: user.id, n: str(b.note, 500), at: now(), r: x.id }, t); await resume(t, cur, c, 'Cancellation rejected', `${x.request_no}: ${b.note}`); return { number: cur.number, customer_id: cur.customer_id, status: 'Rejected' }; }
-      const charge = b.charge_amount !== undefined && b.charge_amount !== '' ? r2(num(b.charge_amount, -1)) : num(x.charge_amount); if (charge < 0) throw err(422, 'Invalid cancellation charge.', { charge_amount: 'Must be zero or more.' });
+      const charge = b.charge_amount !== undefined && b.charge_amount !== null && b.charge_amount !== '' ? r2(num(b.charge_amount, -1)) : num(x.charge_amount); if (charge < 0) throw err(422, 'Invalid cancellation charge.', { charge_amount: 'Must be zero or more.' });
       const refund = x.refund_eligible ? r2(Math.max(0, num(x.paid_amount) - charge)) : 0;
       await run("UPDATE booking_cancellations SET status='Approved', charge_amount=:ch, refund_amount=:rf, refund_status=:rs, decided_by=:u, decision_note=:n, decided_at=:at, updated_at=:at WHERE id=:r", { ch: charge, rf: refund, rs: x.refund_eligible ? (refund > 0 ? 'Review Required' : 'Not Applicable') : 'Not Applicable', u: user.id, n: str(b.note, 500), at: now(), r: x.id }, t);
       await run('UPDATE bookings SET prev_status = NULL, status = :s, payment_status = :ps, updated_at = :at WHERE id = :id', { s: 'Cancelled', ps: x.refund_eligible && refund > 0 ? 'Refund Pending' : cur.payment_status, at: now(), id }, t);

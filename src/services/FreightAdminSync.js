@@ -134,7 +134,7 @@ async function raiseInvoiceIfReady(bookingId, t) {
 /** A fixed-price domestic, parcel or warehousing booking is payable as soon as it is submitted. */
 async function raiseInvoiceForPriced(bookingId, t) {
   const b = await one('SELECT * FROM bookings WHERE id=:i AND deleted_at IS NULL', { i: bookingId }, t);
-  const eligible = b && ['Road Freight FTL', 'Road Freight LTL', 'Parcel Express', 'Express Courier', 'Cold Chain', 'Warehousing'].includes(b.service);
+  const eligible = b && ['Road Freight', 'Road Freight FTL', 'Road Freight LTL', 'Parcel Express', 'Express Courier', 'Cold Chain', 'Warehousing'].includes(b.service);
   if (!eligible || isFreight(b) || b.source === 'marketplace' || ['Rejected', 'Cancelled', 'Draft'].includes(b.status) || !(Number(b.amount) > 0)) return null;
   const invoiceView = (inv, created) => ({
     id: inv.id, number: inv.number, booking_id: b.id, booking_number: b.number,

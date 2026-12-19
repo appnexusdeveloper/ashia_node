@@ -10,6 +10,7 @@
         const ExecutiveDashboard = require('../services/ExecutiveDashboard');
         notes = await (await ExecutiveDashboard.make({ query: {} }, auth_user)).alerts();
         try { notes = notes.concat(await require('../services/IntlAgents').bellItems(auth_user)); } catch (e) { /* agent alerts are optional */ }
+        try { notes = notes.concat(await require('../services/SmartAlert').bellItems(auth_user)); } catch (e) { /* smart-alert items are optional */ }
         try { notes = notes.concat(await require('../services/support/cases').bellItems(auth_user)); } catch (e) { /* support alerts are optional */ }
         __nCache.set(__nKey, { v: notes, exp: Date.now() + 10000 });
     }

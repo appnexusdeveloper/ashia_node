@@ -27,22 +27,31 @@ class AuthController {
       return res.backWith({ input: req.only('email'), errors: { email: 'Too many attempts. Try again in ' + RateLimiter.availableIn(key) + ' seconds.' } });
     }
     const { User, Sequelize } = db();
-    const user = await User.findOne({ where: { [Sequelize.Op.and]: [Sequelize.where(Sequelize.fn('lower', Sequelize.col('email')), String(cred.email).toLowerCase()), { is_active: true }] } });
-    if (user && await Hash.check(cred.password, user.password)) {
+    const Iam = require('../services/Iam'); const login = String(cred.email).toLowerCase();
+    const user = await User.findOne({ where: { [Sequelize.Op.or]: [Sequelize.where(Sequelize.fn('lower', Sequelize.col('email')), login), ...(User.rawAttributes.username ? [Sequelize.where(Sequelize.fn('lower', Sequelize.col('username')), login)] : [])] } });
+    const pwOk = !!(user && await Hash.check(cred.password, user.password));
+    const blocked = user ? Iam.loginPrecheck(user) : null;
+    if (user && pwOk && !blocked) {
       RateLimiter.clear(key);
       try { await require('../services/OpsLog').action(user.id, 'Sign-in', '/login', 'login', 'ip ' + req.ip); } catch (_) { /* logging must never block sign-in */ }
       await req.regenerateSession();
       req.login(user, req.boolean('remember'));
       await req.regenerateSession();
+      try { await Iam.openSession(req, user); } catch (e) { console.error('[iam] openSession', e.message); }
+      // TOTP authenticator (IAM) takes precedence over the e-mail code: password + authenticator/recovery code.
+      if (user.tfa_enabled) { req.session['2fa_ok'] = false; req.session.tfa_totp = true; return res.redirect(route(req, '2fa')); }
+      const done = async () => { await Iam.recordLogin(req, { userId: user.id, username: user.email, status: 'success' }); await Iam.audit(user, req, { action: 'login_success', module: 'users', type: 'user', id: user.id }); };
       // 2FA is off: go straight to the dashboard after login. Set ADMIN_2FA_ENABLED=true to bring the email-code step back.
-      if (String(process.env.ADMIN_2FA_ENABLED || '').toLowerCase() !== 'true') { req.session['2fa_ok'] = true; return res.redirect(route(req, 'dashboard')); }
+      if (String(process.env.ADMIN_2FA_ENABLED || '').toLowerCase() !== 'true') { req.session['2fa_ok'] = true; await done(); return res.redirect(route(req, 'dashboard')); }
       // DEV ONLY: ADMIN_2FA_BYPASS=true skips the email code, and only when APP_ENV is local / dev / development / testing (ignored in production)
-      if (String(process.env.ADMIN_2FA_BYPASS || '').toLowerCase() === 'true' && ['local', 'dev', 'development', 'testing'].includes(String(config.app.env))) { req.session['2fa_ok'] = true; return res.redirect(route(req, 'dashboard')); }
+      if (String(process.env.ADMIN_2FA_BYPASS || '').toLowerCase() === 'true' && ['local', 'dev', 'development', 'testing'].includes(String(config.app.env))) { req.session['2fa_ok'] = true; await done(); return res.redirect(route(req, 'dashboard')); }
+      req.session.iam_login_pending = true;
       await AuthController.issueCode(req, user);
       return res.redirect(route(req, '2fa'));
     }
     RateLimiter.hit(key, 60);
     try { await require('../services/OpsLog').action(user ? user.id : null, 'Sign-in', '/login', 'login_failed', 'ip ' + req.ip); } catch (_) { /* logging must never block sign-in */ }
+    await Iam.loginFailed(user, req, cred.email, !user ? 'unknown account' : blocked || 'invalid credentials');
     return res.backWith({ input: req.only('email'), errors: { email: 'Invalid username or password.' } });
   }
 
@@ -59,6 +68,7 @@ class AuthController {
     const input = req.only('email', 'password', 'password_confirmation', 'token');
     const status = await Password.reset(input, async (user, pw) => {
       // $user->forceFill(['password' => Hash::make($pw), 'remember_token' => Str::random(60)])->save()
+      await require('../services/Iam').audit(user, req, { action: 'password_reset', module: 'users', type: 'user', id: user.id });
       await sequelize.query('UPDATE users SET password = :password, remember_token = :remember, updated_at = :now WHERE id = :id', {
         replacements: { password: await Hash.make(pw), remember: str(60), now: new Date(), id: user.id },
       });
@@ -78,10 +88,17 @@ class AuthController {
 
   static async twoFactor(req, res) {
     if (req.session['2fa_ok'] === true) return res.redirect(route(req, 'dashboard'));
-    return res.render('auth/two-factor', { email: req.user.email });
+    return res.render('auth/two-factor', { email: req.user.email, totp: !!(req.user.tfa_enabled && req.session.tfa_totp) });
   }
 
   static async verifyTwoFactor(req, res) {
+    if (req.user.tfa_enabled && req.session.tfa_totp) {
+      const Iam = require('../services/Iam'); const rawT = req.input('code', []); const rec = String(req.input('recovery', '') || '').trim();
+      const val = rec || (Array.isArray(rawT) ? rawT : [rawT]).join('').replace(/\D/g, '');
+      if (await Iam.tfaCheckLogin(req.user, val, req)) { delete req.session.tfa_totp; req.session['2fa_ok'] = true; await Iam.recordLogin(req, { userId: req.user.id, username: req.user.email, status: 'success' }); await Iam.audit(req.user, req, { action: 'login_success', module: 'users', type: 'user', id: req.user.id, desc: 'with 2FA' }); return res.redirect(route(req, 'dashboard')); }
+      await Iam.recordLogin(req, { userId: req.user.id, username: req.user.email, status: 'failed', reason: 'invalid 2FA code' });
+      return res.backWith({ errors: { code: 'Invalid authenticator or recovery code.' } });
+    }
     const raw = req.input('code', []);
     const code = (Array.isArray(raw) ? raw : (raw !== null && typeof raw === 'object' ? Object.values(raw) : [raw])).join('').replace(/\D/g, '');
     const key = '2fa:' + req.user.id;
@@ -98,15 +115,18 @@ class AuthController {
     }
     Cache.forget(key);
     req.session['2fa_ok'] = true;
+    try { const Iam = require('../services/Iam'); await Iam.recordLogin(req, { userId: req.user.id, username: req.user.email, status: 'success' }); await Iam.audit(req.user, req, { action: 'login_success', module: 'users', type: 'user', id: req.user.id, desc: 'with e-mail code' }); } catch (_) { /* */ }
     return res.redirect(route(req, 'dashboard'));
   }
 
   static async resendTwoFactor(req, res) {
+    if (req.user.tfa_enabled && req.session.tfa_totp) return res.backWith({ flash: { status: 'Open your authenticator app for the current code.' } });
     await AuthController.issueCode(req, req.user);
     return res.backWith({ flash: { status: 'A new code has been sent.' } });
   }
 
   static async logout(req, res) {
+    try { const Iam = require('../services/Iam'); if (req.user) { await Iam.endSession(req, 'logout'); await Iam.audit(req.user, req, { action: 'logout', module: 'users', type: 'user', id: req.user.id }); } } catch (_) { /* never block logout */ }
     req.logout();
     await req.invalidateSession();
     req.regenerateToken();

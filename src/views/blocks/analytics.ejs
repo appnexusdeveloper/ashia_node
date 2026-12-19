@@ -1,0 +1,25 @@
+<div class="analytics-board" data-src="<%= b['src'] %>" style="grid-column:1/-1">
+  <div class="ab-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin-bottom:16px"></div>
+  <div class="ab-bars" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;margin-bottom:16px"></div>
+  <div class="ab-table"></div>
+</div>
+<script>
+(function () {
+  var root = document.currentScript.previousElementSibling;
+  var esc = function (s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
+  var tint = { blue: '#EAF1FA', green: '#EEF9F1', yellow: '#FFF8DB', purple: '#F1ECFB', sky: '#E8F6FD', pink: '#FDE8F1' };
+  fetch('/admin/smart-alert-api/analytics/' + root.dataset.src, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+    .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+    .then(function (j) {
+      var d = j.data;
+      root.querySelector('.ab-kpis').innerHTML = d.kpis.map(function (k) { return '<div style="background:' + (tint[k[2]] || tint.blue) + ';border-radius:14px;padding:16px"><div style="font-size:12px;font-weight:600;color:#475569">' + esc(k[0]) + '</div><div style="font-size:22px;font-weight:700;color:#123B78;word-break:break-word">' + esc(k[1]) + '</div></div>'; }).join('');
+      root.querySelector('.ab-bars').innerHTML = d.bars.map(function (g) {
+        var max = Math.max.apply(null, g.items.map(function (i) { return i[1]; }).concat([1]));
+        return '<div class="card"><div class="card-h"><h3>' + esc(g.title) + '</h3></div><div class="card-b">' + (g.items.length ? g.items.map(function (i) { return '<div style="margin-bottom:10px"><div style="display:flex;justify-content:space-between;font-size:13px;font-weight:600"><span>' + esc(i[0]) + '</span><span>' + Number(i[1]).toLocaleString() + '</span></div><div style="background:#EAF1FA;border-radius:99px;height:8px"><div style="background:#1765C0;border-radius:99px;height:8px;width:' + Math.round(i[1] / max * 100) + '%"></div></div></div>'; }).join('') : '<div class="li-s">No data yet.</div>') + '</div></div>';
+      }).join('');
+      var t = d.table;
+      root.querySelector('.ab-table').innerHTML = t ? '<div class="card"><div class="card-h"><h3>' + esc(t.title) + '</h3></div><div class="card-b" style="overflow:auto"><table class="table" style="width:100%"><thead><tr>' + t.cols.map(function (c) { return '<th>' + esc(c) + '</th>'; }).join('') + '</tr></thead><tbody>' + (t.rows.length ? t.rows.map(function (r) { return '<tr>' + r.map(function (c) { return '<td>' + esc(c) + '</td>'; }).join('') + '</tr>'; }).join('') : '<tr><td colspan="' + t.cols.length + '" style="text-align:center;padding:20px;color:#64748b">No records yet.</td></tr>') + '</tbody></table></div></div>' : '';
+    })
+    .catch(function (e) { root.innerHTML = '<div class="card"><div class="card-b" style="color:#B42318">Could not load data (' + esc(e.message) + ').</div></div>'; });
+})();
+</script>

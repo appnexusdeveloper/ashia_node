@@ -25,7 +25,7 @@ module.exports = {
       preferred_vehicle_type: S.string(60).nullable(), preferred_employment_type: S.string(30).nullable(), preferred_location: S.string(120).nullable(),
       licence_no: S.string(60).index(), licence_type: S.string(30).nullable(), licence_category: S.string(30).nullable(), licence_authority: S.string(120).nullable(), licence_issue: S.date().nullable(), licence_expiry: S.date().nullable(),
       emergency_contact: S.string(160).nullable(), medical_fit: S.boolean().def(false), certificates: S.text().nullable(),
-      transporter_id: S.fk('transporters', { nullOnDelete: true }).nullable().index(), submitted_by: usr(), driver_id: drv(), reviewed_by: usr(), decided_at: S.timestamp().nullable(), decision_reason: S.string(500).nullable(), info_requested: S.string(500).nullable(), ...tail(),
+      transporter_id: S.fk('transporters', { nullOnDelete: true }).nullable().index(), submitted_by: S.bigint().nullable(), driver_id: drv(), reviewed_by: usr(), decided_at: S.timestamp().nullable(), decision_reason: S.string(500).nullable(), info_requested: S.string(500).nullable(), ...tail(),
     });
     await S.create('driver_application_reviews', {
       id: S.id(), application_id: S.fk('driver_applications').index(), action: S.string(40), from_status: S.string(32).nullable(), to_status: S.string(32).nullable(), remarks: S.string(500).nullable(), user_id: usr(), user_name: S.string(120).nullable(), ...S.timestamps(),

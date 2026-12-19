@@ -76,7 +76,7 @@ function fieldHtml(f, v, locked) {
   let inp;
   if (f.t === 'textarea') inp = `<textarea id="${id}" data-k="${f.k}">${h(v ?? '')}</textarea>`;
   else if (f.t === 'select') inp = `<select id="${id}" data-k="${f.k}"><option value="">—</option>${f.o.map((o) => `<option ${(v ?? f.def) === o ? 'selected' : ''}>${h(o)}</option>`).join('')}</select>`;
-  else if (f.t === 'ref' || isMulti(f)) inp = `<select id="${id}" data-k="${f.k}" data-ref="${f.ref}" ${isMulti(f) ? 'multiple size="4"' : ''} ${locked ? 'disabled' : ''}><option value="">Loading…</option></select>`;
+  else if (f.t === 'ref' || isMulti(f)) inp = `<select id="${id}" data-k="${f.k}" data-ref="${f.ref}" data-no-search="1" ${isMulti(f) ? 'multiple size="4"' : ''} ${locked ? 'disabled' : ''}><option value="">Loading…</option></select>`;
   else if (f.t === 'tags') inp = `<input id="${id}" data-k="${f.k}" data-tags="1" value="${h([].concat(v || []).join(', '))}" placeholder="comma separated" ${f.o ? `list="dl_${f.k}"` : ''}>${f.o ? `<datalist id="dl_${f.k}">${f.o.map((o) => `<option value="${h(o)}">`).join('')}</datalist>` : ''}`;
   else inp = `<input id="${id}" data-k="${f.k}" type="${{ number: 'number', int: 'number', date: 'date', datetime: 'datetime-local' }[f.t] || 'text'}" ${f.t === 'number' ? 'step="any" min="0"' : f.t === 'int' ? 'min="0"' : ''} value="${h(f.t === 'datetime' && v ? String(v).replace(' ', 'T').slice(0, 16) : (v ?? f.def ?? ''))}">`;
   return `<div class="ix-f${w}" data-wrap="${f.k}">${lbl}${inp}<span class="ix-err"></span></div>`;
@@ -85,17 +85,29 @@ const countryKeyFor = (k) => (/_(port|airport)_id$/.test(k) ? k.replace(/_(port|
 async function fillRefs(box, values, fixed) {
   for (const sel of box.querySelectorAll('select[data-ref]')) {
     const k = sel.dataset.k; const src = sel.dataset.ref; const cur = values ? values[k] : undefined; const ck = countryKeyFor(k);
-    const load = async () => {
+    const load = async (term) => {
       const extra = {}; const form = sel.closest('form') || box;
       if (ck && form.querySelector(`[data-k="${ck}"]`)) extra.country_id = form.querySelector(`[data-k="${ck}"]`).value;
       if (k === 'vessel_id' && form.querySelector('[data-k="line_id"]')) extra.line_id = form.querySelector('[data-k="line_id"]').value;
       if (k === 'leg_id' && form.querySelector('[data-k="shipment_id"]')) extra.shipment_id = form.querySelector('[data-k="shipment_id"]').value;
+      if (term) extra.q = term;
       const list = await opts(src, extra); const keep = sel.multiple ? [...sel.selectedOptions].map((o) => o.value) : [sel.value || (cur != null ? String(cur) : '')];
       const curArr = sel.multiple ? (cur || []).map(String).concat(keep) : keep;
       sel.innerHTML = (sel.multiple ? '' : '<option value="">— select —</option>') + list.map((o) => `<option value="${o.id}" ${curArr.includes(String(o.id)) ? 'selected' : ''}>${h(o.l)}</option>`).join('');
-      if (fixed && fixed[k] != null) { sel.value = String(fixed[k]); }
+      if (!term && fixed && fixed[k] != null) { sel.value = String(fixed[k]); }
     };
     await load();
+    // The generic client-side select-search.js only hides/shows options that are already loaded, but a ref
+    // list can hold thousands of rows (e.g. the global airports table) while /options/:src caps at 300 —
+    // so a record outside that first page (alphabetically) could never be found or selected. Query the
+    // server as the user types instead, same as the options endpoint already supports via its `q` param.
+    if (!sel.disabled) {
+      const searchBox = document.createElement('input');
+      searchBox.type = 'search'; searchBox.placeholder = 'Search…'; searchBox.setAttribute('aria-label', 'Search options'); searchBox.autocomplete = 'off';
+      searchBox.style.cssText = 'display:block;width:100%;box-sizing:border-box;margin-bottom:4px;padding:5px 8px;font-size:12.5px;border:1px solid #cfd8e6;border-radius:6px';
+      sel.parentNode.insertBefore(searchBox, sel);
+      let t; searchBox.addEventListener('input', () => { clearTimeout(t); t = setTimeout(() => load(searchBox.value.trim()), 250); });
+    }
     if (ck) { const c = (sel.closest('form') || box).querySelector(`[data-k="${ck}"]`); if (c) c.addEventListener('change', () => { sel.value = ''; load(); }); }
     if (k === 'vessel_id' || k === 'leg_id') { const dep = (sel.closest('form') || box).querySelector(`[data-k="${k === 'vessel_id' ? 'line_id' : 'shipment_id'}"]`); if (dep) dep.addEventListener('change', () => { sel.value = ''; load(); }); }
   }
@@ -113,8 +125,13 @@ function showErrors(form, e) {
 async function openForm(key, row, preset) {
   const R = META.resources[key]; const editing = !!row; const fields = R.fields.filter((f) => !f.ro);
   const ro = R.fields.filter((f) => f.ro && editing && row[f.k] != null && !f.k.endsWith('_id'));
+  // A preset value only *locks* a field (and so must be force-applied on submit, since a disabled
+  // select/ref is excluded from the form's own serialization) when it is actually rendered disabled.
+  // Plain text/number/date fields merely show the preset as an editable starting value — anything the
+  // user changes it to must be kept, not silently overwritten by the preset again at submit time.
+  const lockedKeys = new Set(fields.filter((f) => preset && preset[f.k] != null && (f.t === 'ref' || isMulti(f))).map((f) => f.k));
   modal(`<h2>${editing ? 'Edit' : 'New'} ${h(NAME[key] || 'Record')} ${editing ? `<small class="ix-muted">${h(row.ref)}</small>` : ''}</h2><form id="ix-form" novalidate><div class="ix-formerr ix-err" style="margin-bottom:8px"></div>
-    <div class="ix-form">${fields.map((f) => fieldHtml(f, row ? row[f.k] : undefined, preset && preset[f.k] != null)).join('')}</div>
+    <div class="ix-form">${fields.map((f) => fieldHtml(f, row ? row[f.k] : (preset ? preset[f.k] : undefined), lockedKeys.has(f.k))).join('')}</div>
     ${ro.length ? `<div class="ix-note">${ro.map((f) => `${h(f.l)}: ${f.k === 'status' ? pill(row[f.k]) : h(row[f.k])}`).join(' · ')} (changed via workflow actions, not this form)</div>` : ''}
     <div class="ix-inline" style="margin-top:14px"><button class="ix-btn pri" type="submit">${editing ? 'Save changes' : 'Create'}</button><button type="button" class="ix-btn" id="ix-cancel">Cancel</button></div></form>`);
   const form = $('ix-form'); await fillRefs(form, row || preset, preset);
@@ -123,7 +140,8 @@ async function openForm(key, row, preset) {
   form.onsubmit = async (ev) => {
     ev.preventDefault(); const btn = form.querySelector('button[type=submit]'); btn.disabled = true; btn.textContent = 'Saving…';
     try {
-      const body = { ...collect(form), ...(preset || {}) }; let saved;
+      const forced = Object.fromEntries(Object.entries(preset || {}).filter(([k]) => lockedKeys.has(k)));
+      const body = { ...collect(form), ...forced }; let saved;
       if (key === 'legs') saved = editing ? await api('PUT', `/legs/${row.id}`, body) : await api('POST', `/multi-routes/${preset.multi_route_id}/legs`, body);
       else saved = editing ? await api('PUT', `/${SLUGS[key]}/${row.id}`, body) : await api('POST', `/${SLUGS[key]}`, body);
       resetOpts(); msg(`${NAME[key] || 'Record'} ${editing ? 'updated' : 'created'}.`); closeModal(); if (key === 'legs') openDetail('multi_routes', row ? row.multi_route_id : preset.multi_route_id); else { await loadTab(); if (MODE !== 'list') history.replaceState(null, '', `${BASE}/${SLUG}`); }

@@ -200,6 +200,7 @@ class Part2 extends Presets {
             'contract-rates' : Part2.lst('Customer Contract Rates & Discounts', 'contract_rates', [
                 'Contract Customers|386|+12|handshake|blue', 'Avg. Discount|9.2%|+0.4%|percent|green', 'Expiring (60d)|31|+6|calendar-clock|yellow', 'Pending Approval|0|0|clock|pink',
             ], {'actions' : ['New Contract Rate|plus|primary']}),
+            'road-setup' : Part2.s('Road Pricing Setup', [], 'Vehicle classes, rate cards, fuel, toll, levies, insurance, facilities and surcharges for road freight'),   // rendered by routes/pricing.js (screens/road-setup.ejs)
             'quotation-approval' : Part2.s('Quotation Approval', [
                 B.kpis('Pending Quotes|38|+6|file-clock|yellow', 'Approved Today|24|+5|check-circle|green', 'Rejected|4|0|x-circle|pink', 'Avg. Margin|24.6%|+1.2%|percent|blue'),
                 {'t' : 'quote_pricing', 'title' : 'Quote Requests - price & send', 'span' : 12},

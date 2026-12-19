@@ -3,7 +3,7 @@
 // The key stays in GOOGLE_MAPS_API_KEY (.env). Apps never need it for these calls.
 const router = require('express').Router();
 const KEY = () => process.env.GOOGLE_MAPS_API_KEY || '';
-const COUNTRIES = 'country:cm|country:ga|country:cf|country:td|country:cg|country:cd|country:gq|country:ng';
+const COUNTRIES = 'country:cm|country:ga|country:cf|country:td|country:cg|country:cd|country:gq|country:ng|country:in';
 const hits = new Map();
 router.use((req, res, next) => {   // 60 req/min per IP
   const k = req.ip, now = Date.now(), h = (hits.get(k) || []).filter((t) => now - t < 60000);
@@ -23,7 +23,7 @@ const call = async (res, path, params) => {
 };
 const need = (res, v, n) => (v == null || v === '') ? (res.status(422).json({ success: false, message: n + ' is required' }), false) : true;
 
-router.get('/config', (req, res) => res.json({ success: true, data: { enabled: !!KEY(), default_center: { lat: 4.5, lng: 13 }, default_zoom: 5, countries: ['CM', 'GA', 'CF', 'TD', 'CG', 'CD', 'GQ', 'NG'] } }));
+router.get('/config', (req, res) => res.json({ success: true, data: { enabled: !!KEY(), default_center: { lat: 4.5, lng: 13 }, default_zoom: 5, countries: ['CM', 'GA', 'CF', 'TD', 'CG', 'CD', 'GQ', 'NG', 'IN'] } }));
 router.get('/geocode', (req, res) => need(res, req.query.address, 'address') && call(res, 'geocode', { address: req.query.address, components: COUNTRIES.replace(/\|/g, '|').replace(/country:/g, 'country:') }));
 router.get('/reverse', (req, res) => need(res, req.query.lat, 'lat') && need(res, req.query.lng, 'lng') && call(res, 'geocode', { latlng: req.query.lat + ',' + req.query.lng }));
 router.get('/autocomplete', (req, res) => need(res, req.query.q, 'q') && call(res, 'place/autocomplete', { input: req.query.q, components: COUNTRIES, language: req.query.lang === 'fr' ? 'fr' : 'en' }));

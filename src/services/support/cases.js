@@ -29,7 +29,7 @@ async function bookingCheck(b, sh) {
 }
 
 /* ═══════════════════════ complaints ═══════════════════════ */
-const CCAT = ['Shipment Delay', 'Missed Pickup', 'Missed Delivery', 'Incorrect Tracking Information', 'Shipment Not Received', 'Partial Delivery', 'Wrong Delivery', 'Packaging Issue', 'Customs Delay', 'Documentation Issue', 'Handling Issue'];
+const CCAT = ['Shipment Delay', 'Missed Pickup', 'Missed Delivery', 'Incorrect Tracking Information', 'Shipment Not Received', 'Partial Delivery', 'Wrong Delivery', 'Packaging Issue', 'Customs Delay', 'Documentation Issue', 'Handling Issue', 'Shipment Delayed', 'Shipment Not Delivered', 'Missing Package', 'Shipment Tracking Issue', 'Pickup Failure', 'Delivery Failure', 'Service Quality', 'Other'];
 const CAT_ALIAS = { delay: 'Shipment Delay', damage: 'Handling Issue', conduct: 'Handling Issue', billing: 'Documentation Issue', 'wrong delivery': 'Wrong Delivery' };
 const CSTATUS = ['Open', 'In Progress', 'Info Requested', 'Resolution Proposed', 'Resolved', 'Closed'];
 const CNEXT = { Open: ['In Progress', 'Info Requested', 'Resolution Proposed'], 'In Progress': ['Info Requested', 'Resolution Proposed'], Escalated: ['In Progress', 'Info Requested', 'Resolution Proposed'], 'Info Requested': ['In Progress', 'Resolution Proposed'], 'Resolution Proposed': ['In Progress', 'Resolved'], Resolved: ['Closed'], Closed: [] };
@@ -127,6 +127,7 @@ const complaints = {
     need(u, 'complaint_manage'); const n = s(b.resolution_notes || b.resolution); if (!n || n.length < 3) throw err(422, 'Record the resolution.', { resolution_notes: 'Required.' }); let cu;
     await complaints.mutate(id, u, async (c, t) => {
       if (!CACTIVE.includes(c.status)) throw err(409, `This complaint is already ${c.status.toLowerCase()}.`); if (!c.root_cause) throw err(422, 'Record the root cause before resolving.', { root_cause: 'Required.' }); cu = c;
+      const openEsc = await one("SELECT number FROM support_escalations WHERE complaint_id = :i AND status IN ('Open','In Progress','Reopened') LIMIT 1", { i: c.id }, t); if (openEsc && !b.force) throw err(409, `Escalation ${openEsc.number} is still open. Resolve it first (or resolve both from the escalation).`);
       const refund = await one("SELECT number FROM support_refund_requests WHERE complaint_id = :i AND status IN ('Pending Approval','Approved','Processing') LIMIT 1", { i: c.id }, t); if (refund && !b.force) throw err(409, `Refund request ${refund.number} is still in progress. Finish it first or resolve with force.`);
       await upd('complaints', c.id, { status: 'Resolved', resolution_notes: n, resolved_at: new Date() }, t); await log('complaint', c.id, 'resolved', { actor: A(u), from: c.status, to: 'Resolved', detail: n.slice(0, 500), visibility: 'public' }, t);
     });
@@ -404,7 +405,7 @@ const refunds = {
   async row(id, u) { const r = await one(`${RSEL} WHERE r.id = :i`, { i: parseInt(id, 10) || 0 }); if (!r) throw err(404, 'Request not found.'); return rDecor(r); },
   async get(id, u) {
     const r = await refunds.row(id, u); const m = (p) => can(u, p); const a = [];
-    if (m('refund_create') && ['Draft', 'Pending Approval'].includes(r.status)) a.push('edit'); if (m('refund_create') && r.status === 'Draft') a.push('submit'); if (m('refund_verify') && r.status === 'Pending Approval') a.push('verify'); if (m('refund_approve') && r.status === 'Pending Approval') a.push('approve', 'reject');
+    if (m('refund_create') && ['Draft', 'Pending Approval'].includes(r.status)) a.push('edit'); if (m('refund_create') && r.status === 'Draft') a.push('submit'); if (m('refund_verify') && r.status === 'Pending Approval') a.push('verify'); if (m('refund_approve') && r.status === 'Pending Approval') { let ok = true; try { await refunds.authority(r.requested_amount, r.currency, u); } catch (e) { ok = false; } if (ok) a.push('approve', 'reject'); }
     if (m('refund_process') && r.status === 'Approved') a.push('process'); if (m('refund_process') && r.status === 'Processing') a.push('confirm_payment', 'fail_payment'); if (m('refund_create') && ['Draft', 'Pending Approval', 'Approved'].includes(r.status)) a.push('cancel'); if (m('refund_create') && ['Draft', 'Pending Approval'].includes(r.status)) a.push('evidence');
     return { refund: r, attachments: await K.attachmentsOf('refund', r.id), activities: await K.activities('refund', r.id), payment: r.payment_transaction_id ? await one('SELECT id, reference, amount, currency, method, status, paid_on, journal_entry_id FROM payment_transactions WHERE id = :i', { i: r.payment_transaction_id }) : null,
       claim: r.claim_id ? await one('SELECT id, number, status, claimed, approved_amount FROM claims WHERE id = :i', { i: r.claim_id }) : null, actions: a };

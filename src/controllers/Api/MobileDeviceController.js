@@ -12,7 +12,7 @@ const devId = (req) => (req.get('X-Device-Id') || req.body.device_id || req.quer
 async function userId(req) {
   const m = /^Bearer\s+(.+)$/i.exec(req.get('Authorization') || '');
   const claims = m && T.verifyAccess(m[1]);
-  const u = claims && await models.User.findByPk(claims.sub);
+  const u = claims && await models.findAccount(claims.sub);
   return u && u.is_active ? u.id : null;
 }
 async function load(uid, device) {

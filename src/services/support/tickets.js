@@ -5,8 +5,8 @@ const { q, one, ins, upd, tx, err, s, D, pageOf, pick, can, need, A, log, notify
 
 const CATS = {
   customer: ['Booking Issues', 'Quotation Issues', 'Payment Issues', 'Invoice Issues', 'Shipment Tracking', 'Pickup Delays', 'Delivery Delays', 'Missing Shipment', 'Damaged Shipment', 'Customs Issues', 'Documentation Issues', 'Account Issues', 'General Enquiry', 'Other'],
-  transporter: ['Vehicle Allocation Issues', 'Driver Allocation Issues', 'Booking Assignment Issues', 'Payment and Settlement Issues', 'Contract Issues', 'Commission Issues', 'Route Problems', 'Pickup Delays', 'Delivery Delays', 'Documentation Issues', 'Operational Disputes', 'General Enquiry'],
-  driver: ['App Login Issues', 'GPS and Location Issues', 'Vehicle Issues', 'Trip Assignment Issues', 'Payment Issues', 'Allowance Issues', 'Fuel Issues', 'Route Issues', 'Accident Reporting', 'Emergency Assistance', 'Delivery Issues', 'General Support'],
+  transporter: ['Vehicle Allocation Issues', 'Driver Allocation Issues', 'Booking Assignment Issues', 'Payment and Settlement Issues', 'Contract Issues', 'Commission Issues', 'Route Problems', 'Pickup Delays', 'Delivery Delays', 'Documentation Issues', 'Operational Disputes', 'General Enquiry', 'Booking Issues', 'Shipment Assignment', 'Pickup Problems', 'Delivery Problems', 'Payment Issues', 'Invoice Issues', 'Operational Issues', 'Service Disputes'],
+  driver: ['App Login Issues', 'GPS and Location Issues', 'Vehicle Issues', 'Trip Assignment Issues', 'Payment Issues', 'Allowance Issues', 'Fuel Issues', 'Route Issues', 'Accident Reporting', 'Emergency Assistance', 'Delivery Issues', 'General Support', 'App/Login Issues', 'Pickup Problems', 'Delivery Problems', 'Vehicle Problems', 'Route Problems', 'Shipment Documentation', 'Accident/Incident Reporting', 'Other Issues'],
 };
 /** Short codes the mobile apps already send, mapped onto the unified categories. */
 const CODES = {
@@ -14,7 +14,7 @@ const CODES = {
   transporter: { trip: 'Route Problems', payment: 'Payment and Settlement Issues', vehicle: 'Vehicle Allocation Issues', driver: 'Driver Allocation Issues', booking: 'Booking Assignment Issues', contract: 'Contract Issues', commission: 'Commission Issues', route: 'Route Problems', pickup: 'Pickup Delays', delivery: 'Delivery Delays', documents: 'Documentation Issues', dispute: 'Operational Disputes', app: 'General Enquiry', account: 'General Enquiry', other: 'General Enquiry', general: 'General Enquiry' },
   driver: { trip: 'Trip Assignment Issues', payment: 'Payment Issues', vehicle: 'Vehicle Issues', app: 'App Login Issues', login: 'App Login Issues', gps: 'GPS and Location Issues', allowance: 'Allowance Issues', fuel: 'Fuel Issues', route: 'Route Issues', accident: 'Accident Reporting', emergency: 'Emergency Assistance', delivery: 'Delivery Issues', account: 'General Support', other: 'General Support', general: 'General Support' },
 };
-const EMERGENCY = ['Emergency Assistance', 'Accident Reporting'];
+const EMERGENCY = ['Emergency Assistance', 'Accident Reporting', 'Accident/Incident Reporting'];
 const STATUSES = ['New', 'Open', 'Assigned', 'In Progress', 'Pending Customer Response', 'Pending Internal Response', 'Resolved', 'Closed', 'Reopened'];
 const PRIORITIES = ['Low', 'Medium', 'High', 'Urgent'];
 const SOURCES = ['App', 'Phone', 'Email', 'WhatsApp', 'Walk-in', 'Web', 'Admin'];

@@ -77,7 +77,7 @@ async function saveContact(customerId, id, b, user) {
   const name = str(b.name); if (name.length < 2) throw E({ name: ['The contact name is required.'] });
   const email = str(b.email); if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw E({ email: ['A valid email is required.'] });
   const phone = str(b.phone); if (phone && !require('../support/Phones').valid(phone)) throw E({ phone: [require('../support/Phones').message()] });
-  const prim = flag(b.is_primary); if (prim) await run('UPDATE business_contacts SET is_primary=:f WHERE customer_id=:c', { f: false, c: customerId });
+  const prim = flag(b.is_primary) === 1; if (prim) await run('UPDATE business_contacts SET is_primary=:f WHERE customer_id=:c', { f: false, c: customerId });
   if (id) {
     if (!(await one('SELECT id FROM business_contacts WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: id, c: customerId }))) throw E({ id: ['Contact not found.'] });
     await run('UPDATE business_contacts SET name=:n,role=:r,phone=:p,email=:e,is_primary=:pr,updated_at=:t WHERE id=:i', { n: name, r: str(b.role) || null, p: phone || null, e: email || null, pr: prim, t: now(), i: id });
@@ -96,7 +96,7 @@ async function saveAddress(customerId, id, b, user) {
   await BA.detail(customerId);
   const kind = str(b.kind || 'delivery').toLowerCase(); if (!KINDS.includes(kind)) throw E({ kind: ['kind must be billing or delivery.'] });
   const line1 = str(b.line1 || b.address); if (line1.length < 3) throw E({ line1: ['The address is required.'] });
-  const def = flag(b.is_default); if (def) await run('UPDATE business_addresses SET is_default=:f WHERE customer_id=:c AND kind=:k', { f: false, c: customerId, k: kind });
+  const def = flag(b.is_default) === 1; if (def) await run('UPDATE business_addresses SET is_default=:f WHERE customer_id=:c AND kind=:k', { f: false, c: customerId, k: kind });
   const v = { c: customerId, k: kind, l: str(b.label) || null, a: line1, ci: str(b.city) || null, co: str(b.country) || null, d: def, t: now() };
   if (id) {
     if (!(await one('SELECT id FROM business_addresses WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: id, c: customerId }))) throw E({ id: ['Address not found.'] });

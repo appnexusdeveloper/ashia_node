@@ -102,6 +102,7 @@ route('POST', '/admin/master/partner-options/{id}/disable', 'partner.options.dis
 route('GET', '/admin/push/devices', 'push.devices', ...A, bind(require('../controllers/PushAdminController'), 'devices'));
 route('POST', '/admin/push/settings', 'push.settings', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'saveSettings'));
 route('POST', '/admin/push/test-token', 'push.test.token', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'testToken'));
+route('POST', '/admin/push/test-device', 'push.test.device', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'testDevice'));
 route('POST', '/admin/push/test', 'push.test', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'test'));
 route('POST', '/admin/workflow/bookings', 'workflow.booking.store', ...A, bind(WorkflowController, 'storeBooking'));
 route('POST', '/admin/workflow/bookings/{booking}/approve', 'workflow.booking.approve', ...A, bind(WorkflowController, 'approveBooking'));
@@ -200,6 +201,7 @@ route('GET', '/admin/shipments/all-shipments/{id}/edit', 'shipments.edit', ...A,
 route('GET', '/admin/shipments/shipment-details/{id}', 'shipments.show', ...A, SP('detail'));
 // Bookings & Requests: JSON API + detail / edit pages (registered before the generic /admin/{module}/{screen})
 router.use('/admin/bookings-api', require('./bookingOps'));
+router.use('/admin/smart-alert-api', require('./smartAlert'));
 const BP = (mode) => (req, res, next) => ScreenController.bookingPage(req, res, next, mode);
 route('GET', '/admin/bookings/booking-details/{id}', 'bookings.show', ...A, BP('detail'));
 route('GET', '/admin/bookings/create-booking/{id}/edit', 'bookings.edit', ...A, ensureAbility('write'), BP('edit'));

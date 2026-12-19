@@ -38,7 +38,7 @@ test('approved booking without invoice: declaration, then fake payment settles i
   const [inv] = await sql('SELECT amount, paid FROM invoices WHERE booking_id=:b', { b: bk.id }); assert.equal(Number(inv.paid), Number(inv.amount));
   assert.equal(p.body.data.currency, 'XAF'); assert.equal(p.body.data.booking_id, bk.id);
   const g = await api('GET', `/payments/${p.body.data.id}`, { token: A }); assert.equal(g.body.data.currency, 'XAF'); assert.equal(g.body.data.booking_id, bk.id);
-  const b = await api('GET', `/customer/bookings/${bk.id}`, { token: A }); assert.equal(b.body.data.payment_status, 'paid'); assert.equal(b.body.data.status, 'Confirmed');
+  const b = await api('GET', `/customer/bookings/${bk.id}`, { token: A }); assert.equal(b.body.data.payment_status, 'FULLY_PAID'); assert.equal(b.body.data.status, 'Confirmed');
   assert.equal(b.body.data.amount_paid, 5); assert.equal(b.body.data.balance_due, 0); assert.ok(b.body.data.last_paid_at); assert.equal(b.body.data.payments.length, 1); assert.equal(b.body.data.payments[0].number, p.body.data.number); assert.equal(b.body.data.payments[0].currency, 'XAF');
   const [row] = await sql('SELECT payment_status FROM bookings WHERE id=:b', { b: bk.id }); assert.equal(row.payment_status, 'Paid');
   assert.equal((await api('POST', '/payments/intents', { token: A, body: { booking_id: String(bk.id), method: 'card' } })).status, 409, 'already paid');

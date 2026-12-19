@@ -69,6 +69,10 @@ app.use(csrf);
 app.use(require('./routes/finance'));   // Finance & Accounting pages + API (before the generic /admin/{module}/{screen})
 app.use(require('./routes/pricing'));   // Pricing, Tariffs & Quotations screens + API before the generic /admin/{module}/{screen}
 app.use(require('./routes/supportDesk').web);   // Support & Claims screens + API before the generic /admin/{module}/{screen}
+app.use((req, res, next) => require('./services/Iam').actionGuard(req, res, next));   // per-action RBAC from the permission matrix
+const iamRoutes = require('./routes/iam'); app.use(iamRoutes.pub); app.use(iamRoutes.web); app.use('/admin/iam-api', iamRoutes.api); app.use('/api/v1/access', iamRoutes.api);   // Users, Roles & Permissions (IAM)
+require('./services/Iam').refresh().catch(() => {}); { const t = setInterval(() => require('./services/Iam').refresh().catch(() => {}), 30000); t.unref && t.unref(); }
+const hrRoutes = require('./routes/hr'); app.use(hrRoutes.web); app.use('/admin/hr-api', hrRoutes.api); app.use('/api/v1/hr', hrRoutes.api);   // HR & Employees screens + API
 app.use(require('./routes/crm'));       // CRM & Marketing screens + API before the generic /admin/{module}/{screen}
 app.use(require('./routes/wallets'));   // Finance -> Wallets (admin) before the generic /admin/{module}/{screen}
 app.use(require('./routes/web'));

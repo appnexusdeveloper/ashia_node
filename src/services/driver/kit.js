@@ -84,14 +84,26 @@ async function notifyDriver(driverId, type, title, body, data, t) {
     const d = await one('SELECT id, email, user_id FROM drivers WHERE id = :id', { id: driverId }, t); if (!d) return;
     await run("INSERT INTO driver_records (driver_id, kind, status, ref, data, created_at, updated_at) VALUES (:d,'notification','unread',:r,:data,:at,:at)", { d: driverId, r: String(title).slice(0, 80), data: JSON.stringify({ type: type || 'trips', title, body, ...(data || {}) }), at: ts() }, t);
     if (d.email && String(process.env.NOTIFY_EMAIL || 'on').toLowerCase() !== 'off') require('../../utils/mailer').send({ to: d.email, subject: `ASHIA Logistics: ${title}`, text: `${title}\n\n${body}\n\n- ASHIA Logistics` }).catch(() => {});
-    if ((type || 'trips') === 'trips') {   // trip notifications also go out as a real push: data = { type, dispatch_id, assignment_id } (all strings)
+    if (data && data.entity && data.entity_id != null) {   // entity notification (document, account...): push {type, entity, id, status}
+      const dd = { type: String(data.event || type), entity: String(data.entity), entity_id: String(data.entity_id), entity_status: String(data.entity_status), id: String(data.entity_id), status: String(data.entity_status), scope: String(data.scope || data.entity), ref_id: String(data.ref_id || data.entity_id), ref: String(data.ref || `${data.entity}:${data.entity_id}`) }; const Push = require('../Push');
+      for (const r of await q("SELECT data FROM driver_records WHERE driver_id = :d AND kind = 'device' AND status NOT IN ('revoked','inactive','removed')", { d: driverId }, t)) { let x = {}; try { x = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {}); } catch (e) { x = {}; } if (x.fcm_token) Push.send({ token: x.fcm_token, platform: x.platform }, title, String(body), null, dd).catch(() => false); }
+    } else if ((type || 'trips') === 'trips') {   // trip notifications also go out as a real push: data = { type, dispatch_id, assignment_id } (all strings)
       const kind = { 'New assignment': 'new_assignment', 'Assignment updated': 'assignment_updated', 'Assignment cancelled': 'assignment_cancelled' }[title] || 'trip_update';
       const dd = { type: kind, dispatch_id: data && data.dispatch_id != null ? String(data.dispatch_id) : '', assignment_id: data && data.assignment_id != null ? String(data.assignment_id) : '' };
       const Push = require('../Push');
-      for (const r of await q("SELECT data FROM driver_records WHERE driver_id = :d AND kind = 'device' AND status <> 'revoked'", { d: driverId }, t)) { let x = {}; try { x = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {}); } catch (e) { x = {}; } if (x.fcm_token) Push.send({ token: x.fcm_token, platform: x.platform }, title, String(body), null, dd).catch(() => false); }
+      for (const r of await q("SELECT data FROM driver_records WHERE driver_id = :d AND kind = 'device' AND status NOT IN ('revoked','inactive','removed')", { d: driverId }, t)) { let x = {}; try { x = typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {}); } catch (e) { x = {}; } if (x.fcm_token) Push.send({ token: x.fcm_token, platform: x.platform }, title, String(body), null, dd).catch(() => false); }
     }
   } catch (e) { /* best effort */ }
 }
 const mailTo = (email, title, body) => { if (email && String(process.env.NOTIFY_EMAIL || 'on').toLowerCase() !== 'off') require('../../utils/mailer').send({ to: email, subject: `ASHIA Logistics: ${title}`, text: `${title}\n\n${body}\n\n- ASHIA Logistics` }).catch(() => {}); };
 
-module.exports = { sequelize, num, nz, ts, today, addDays, ymd, dateOk, bad, invalid, q, one, run, insert, update, tx, stamp, like, paged, pageOf, sortRows, audit, diff, nextNo, saveFile, filePath, pick, can, need, ROLE_PERMS, ALL, settings, saveSettings, DEFAULTS, notifyDriver, mailTo, MIME };
+/** Admin decision about a driver (document, licence, activation, suspension...): in-app + push to the driver AND the transporter that owns the driver. Payload {type, entity, entity_id, entity_status} + ref/scope/ref_id. Best effort. */
+async function driverEvent(driverId, entity, entityId, status, title, body, t) {
+  try {
+    const ref = `${entity}:${entityId}`;
+    await notifyDriver(driverId, 'account', title, body, { event: 'driver', entity, entity_id: entityId, entity_status: status, scope: entity, ref_id: entityId, ref }, t);
+    const d = await one('SELECT transporter_id, name FROM drivers WHERE id = :d', { d: driverId }, t);
+    if (d && d.transporter_id) await require('../PartnerAppAdmin').pushEvent(d.transporter_id, { type: 'driver', entity, id: entityId, status }, title, `${d.name || 'Driver'}: ${body}`);
+  } catch (e) { /* notifications must never fail the admin action */ }
+}
+module.exports = { driverEvent, sequelize, num, nz, ts, today, addDays, ymd, dateOk, bad, invalid, q, one, run, insert, update, tx, stamp, like, paged, pageOf, sortRows, audit, diff, nextNo, saveFile, filePath, pick, can, need, ROLE_PERMS, ALL, settings, saveSettings, DEFAULTS, notifyDriver, mailTo, MIME };

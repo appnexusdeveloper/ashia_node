@@ -47,12 +47,13 @@ async function accessToken() {
 const strData = (d) => { const o = {}; for (const [k, v] of Object.entries(d || {})) if (v !== undefined && v !== null) o[k] = typeof v === 'object' ? JSON.stringify(v) : String(v); return o; };
 
 /** One FCM v1 send. Returns { ok, invalid, error }. */
-async function sendFcm(token, title, body, data) {
+async function sendFcm(token, title, body, data, opts) {
+  opts = opts || {};
   try {
     const k = serviceAccount(); const project = process.env.FCM_PROJECT_ID || k.project_id || 'aashia-e279b';
     const base = process.env.FCM_API_BASE || 'https://fcm.googleapis.com';
     const res = await fetch(`${base}/v1/projects/${project}/messages:send`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await accessToken()}` },
-      body: JSON.stringify({ message: { token, notification: { title: String(title).slice(0, 120), body: String(body || '').slice(0, 240) }, data: strData(data), android: { priority: 'HIGH', notification: { sound: 'default' } }, apns: { payload: { aps: { sound: 'default' } } } } }) });
+      body: JSON.stringify({ message: { token, notification: { title: String(title).slice(0, 120), body: String(body || '').slice(0, 240) }, data: strData(data), android: { priority: 'HIGH', notification: { ...(opts.silent ? {} : { sound: opts.sound || 'default' }), ...(opts.channel_id ? { channel_id: opts.channel_id } : {}) } }, apns: { payload: { aps: { sound: 'default' } } } } }) });
     if (res.ok) return { ok: true };
     const j = await res.json().catch(() => ({})); const e = j.error || {}; const codes = (e.details || []).map((d) => d.errorCode).filter(Boolean);
     const invalid = codes.includes('UNREGISTERED') || e.status === 'NOT_FOUND' || (e.status === 'INVALID_ARGUMENT' && /registration token|not a valid FCM/i.test(e.message || ''));
@@ -61,7 +62,48 @@ async function sendFcm(token, title, body, data) {
   } catch (e) { return { ok: false, invalid: false, error: e.message }; }
 }
 
+const RECENT = new Map();
+/** SQL "column contains :t" that works on PostgreSQL, MySQL and SQLite (a LIKE would treat the "_" in FCM tokens as a wildcard). */
+const hasTxt = (col) => { const d = models.sequelize.getDialect(); return d === 'postgres' ? `strpos(CAST(${col} AS TEXT), :t) > 0` : d === 'mysql' ? `LOCATE(:t, ${col}) > 0` : `instr(${col}, :t) > 0`; };
+/** Partner (partner_records ref = token) and driver (driver_records data.fcm_token) devices: record the outcome of a send; an invalid token is deactivated in the table where it is stored. */
+async function markToken(token, r) {
+  const t = String(token || ''); if (!t) return; const n = new Date(); const stamp = { last_sent_at: n.toISOString(), last_error: r.ok ? null : String(r.error || 'failed').slice(0, 190) };
+  try {
+    for (const row of await q("SELECT id, data FROM partner_records WHERE kind = 'device' AND ref = :t AND status <> 'removed'", { t })) {
+      await run('UPDATE partner_records SET status = :s, data = :d, updated_at = :n WHERE id = :i', { s: r.invalid ? 'inactive' : (row.status || 'active'), d: JSON.stringify({ ...parse(row.data), ...stamp, ...(r.invalid ? { last_error: 'UNREGISTERED' } : {}) }), n, i: row.id });
+    }
+    if (r.invalid) await run("UPDATE partner_records SET status = 'inactive', updated_at = :n WHERE kind = 'device' AND ref = :t AND status NOT IN ('inactive', 'removed')", { n, t });
+    for (const row of await q(`SELECT id, data, status FROM driver_records WHERE kind = 'device' AND ${hasTxt('data')}`, { t })) {
+      const x = parse(row.data); if (x.fcm_token !== t) continue;
+      await run('UPDATE driver_records SET status = :s, data = :d, updated_at = :n WHERE id = :i', { s: r.invalid ? 'inactive' : row.status, d: JSON.stringify({ ...x, ...stamp, ...(r.invalid ? { fcm_token: null, dead_token: t.slice(0, 12), last_error: 'UNREGISTERED' } : {}) }), n, i: row.id });
+    }
+  } catch (e) { console.warn('[push] could not record token result:', e.message); }
+}
+/** FCM said NOT_FOUND / UNREGISTERED: stop using this token everywhere it is stored (customer, transporter and driver devices). */
+async function deactivateToken(token) {
+  const t = String(token || ''); if (!t) return;
+  await run("UPDATE device_tokens SET status = 'inactive', last_error = 'UNREGISTERED', updated_at = :n WHERE token = :t", { n: new Date(), t }).catch(() => {});
+  await markToken(t, { ok: false, invalid: true, error: 'UNREGISTERED' });
+}
+/** A device registered a new token: older tokens of the same device (same device_id) and the same token held by another row stop being used. */
+async function retireOldTokens({ party, token, deviceId, keepId, ownerId }) {
+  const n = new Date(); const t = String(token || ''); try {
+    if (party === 'partner') {
+      if (deviceId) for (const row of await q("SELECT id, data FROM partner_records WHERE kind = 'device' AND status = 'active' AND transporter_id = :o AND id <> :k", { o: ownerId, k: keepId })) {
+        const x = parse(row.data); if (String(x.device_id || '') === String(deviceId)) await run("UPDATE partner_records SET status = 'inactive', data = :d, updated_at = :n WHERE id = :i", { d: JSON.stringify({ ...x, last_error: 'Replaced by a newer token' }), n, i: row.id });
+      }
+      await run("UPDATE partner_records SET status = 'inactive', updated_at = :n WHERE kind = 'device' AND status = 'active' AND ref = :t AND id <> :k AND (transporter_id IS NULL OR transporter_id <> :o)", { n, t, k: keepId, o: ownerId || 0 });   // same token registered under another account
+      await run("UPDATE partner_records SET status = 'removed', updated_at = :n WHERE kind = 'device' AND ref = :t AND id <> :k AND transporter_id = :o AND status <> 'removed'", { n, t, k: keepId, o: ownerId || 0 });   // duplicate rows of the same token on this account
+    } else {
+      for (const row of await q(`SELECT id, data FROM driver_records WHERE kind = 'device' AND id <> :k AND ${hasTxt('data')}`, { k: keepId, t })) {
+        const x = parse(row.data); if (x.fcm_token === t) await run("UPDATE driver_records SET status = 'inactive', data = :d, updated_at = :n WHERE id = :i", { d: JSON.stringify({ ...x, fcm_token: null, last_error: 'Replaced by a newer token' }), n, i: row.id });
+      }
+    }
+  } catch (e) { console.warn('[push] retireOldTokens:', e.message); }
+}
+
 const Push = {
+  deactivateToken, retireOldTokens, markToken,
   fcmConfigured, fcmSource, loadSettings,
   /** Status for the admin page (never exposes the private key). */
   async status() { await loadSettings(true); const k = serviceAccount(); return { configured: !!k, source: fcmSource(), project_id: k ? (process.env.FCM_PROJECT_ID || k.project_id) : (process.env.FCM_PROJECT_ID || null), client_email: k ? k.client_email : null, gateway: !!process.env.PUSH_GATEWAY_URL, notify_push: String(process.env.NOTIFY_PUSH || 'on').toLowerCase() !== 'off' }; },
@@ -95,12 +137,13 @@ const Push = {
   },
 
   /** Generic single-device send (campaigns, partner app). FCM when configured, else the HTTP relay. */
-  async send(device, title, body, url = null, data = null) {
+  async send(device, title, body, url = null, data = null, opts = null) {
     await loadSettings();
+    { const k = `${device.token}|${title}|${body}`; const nowMs = Date.now(); for (const [kk, v] of RECENT) if (nowMs - v > 30000) RECENT.delete(kk); if (RECENT.has(k)) return true; RECENT.set(k, nowMs); }   // the same push to the same token within 30s is one push, whichever code path asked
     const label = `${device.platform || 'device'}:${String(device.token).slice(0, 12)}`;
     if (fcmConfigured()) {
-      const r = await sendFcm(device.token, title, body, { ...(data || {}), ...(url ? { url } : {}) });
-      if (r.invalid) await run("UPDATE device_tokens SET status = 'inactive', last_error = 'UNREGISTERED', updated_at = :n WHERE token = :t", { n: new Date(), t: device.token });
+      const r = await sendFcm(device.token, title, body, { ...(data || {}), ...(url ? { url } : {}) }, opts);
+      if (r.invalid) await deactivateToken(device.token); else await markToken(device.token, r);
       await OpsLog.message('Push', label, title, r.ok ? 'Sent' : 'Failed', r.ok ? null : r.error, data && data.type).catch(() => {}); return r.ok;
     }
     const gw = process.env.PUSH_GATEWAY_URL;
@@ -112,6 +155,16 @@ const Push = {
     } catch (e) { await OpsLog.message('Push', label, title, 'Failed', e.message, data && data.type).catch(() => {}); return false; }
   },
 
+  /** Push to every active device of a transporter (partner_records kind 'device', ref = FCM token). Optional { channel_id, sound }. Never throws. */
+  async sendToPartner(transporterId, title, body, data = {}, opts = null) {
+    const out = [];
+    try {
+      const rows = await q("SELECT ref, data FROM partner_records WHERE kind = 'device' AND status = 'active' AND transporter_id = :t AND ref IS NOT NULL", { t: transporterId });
+      const seen = new Set();
+      for (const r of rows) { if (seen.has(r.ref)) continue; seen.add(r.ref); const d = parse(r.data); out.push({ token: String(r.ref).slice(0, 12), sent: await Push.send({ token: r.ref, platform: d.platform || 'android' }, title, body, null, data, opts) }); }
+    } catch (e) { /* best effort */ }
+    return out;
+  },
   /** Push to every active device of a customer, honouring the push_enabled preference. Returns [{ device, platform, sent, skipped, error }]. */
   async sendToCustomer(customerId, title, body, data = {}) {
     const out = []; await loadSettings();

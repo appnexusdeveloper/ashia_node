@@ -97,6 +97,8 @@ const iso = (v) => { if (!v) return null; const d = new Date(v); return Number.i
 /** "payment" push + in-app notice for a customer-app payment outcome (best effort). */
 const notifyPayment = async (c, inv, pay, ok_, reason) => {
   try {
+    // 177: a verified payment of any method must also move the smart-alert offer to PAID / CONFIRMED and tell the winning transporter (no-op when the booking has no accepted offer)
+    if (ok_ && inv.booking_id) { try { await require('../../services/SmartAlert').recordVerifiedPayment(inv.booking_id, pay.number, pay.amount); } catch (e) { if (e && e.status !== 409) console.error('[payment] smart-alert offer not updated', inv.booking_id, e.message); } }
     const bk = inv.booking_id ? await one('SELECT id, number FROM bookings WHERE id=:i', { i: inv.booking_id }) : null; const cur = String((inv.booking_id && (await require('../../services/FreightAdminSync').fillInvoice(inv.id).catch(() => null) || {}).currency) || inv.currency || (bk && bk.currency) || '').trim();
     await require('../../services/Notifier').notify(c.id, 'payment', ok_ ? 'Payment received' : 'Payment failed', ok_ ? `${[num(pay.amount), cur].filter(Boolean).join(' ')} received for ${bk ? 'booking ' + bk.number : 'invoice ' + inv.number} (${pay.number}).` : `Payment ${pay.number} for ${bk ? 'booking ' + bk.number : 'invoice ' + inv.number} failed${reason ? ': ' + reason : ''}.`, { invoice: inv.number, receipt: pay.number, booking_id: bk ? bk.id : '', status: ok_ ? 'Success' : 'Failed' });
   } catch (e) { /* best effort */ }
@@ -305,6 +307,7 @@ module.exports = { validAt,
     if (await one("SELECT id FROM payments WHERE invoice_id=:i AND status='Pending' AND deleted_at IS NULL", { i: inv.id })) throw conflict('A payment for this invoice is already awaiting confirmation.');
     if (b.method === 'wallet') {
       const Wl = require('../../services/Wallets'); const number = code('PAY'); const w = await Wl.get('customer', c.id);
+      if (inv.booking_id) { const bkc = await one('SELECT currency FROM bookings WHERE id=:i', { i: inv.booking_id }); const bc = String((bkc && bkc.currency) || '').toUpperCase(); const wc = String(w.currency || 'XAF').toUpperCase(); if (bc && wc !== bc) throw new ApiError(422, `Your wallet is in ${wc} but this booking is in ${bc}. Pay with another method, or top up a ${bc} wallet.`, { method: [`Wallet currency (${wc}) does not match the booking (${bc}).`] }); }
       if (num(w.balance) < amount) throw new ApiError(422, `Your wallet balance (${num(w.balance)} ${w.currency || 'XAF'}) is too low for this payment.`, { amount: [`Insufficient wallet balance (${num(w.balance)}).`] });
       try { await Wl.move('customer', c.id, 'debit', amount, { bookingId: inv.booking_id || null, source: 'payment', reference: number, actor: { id: req.apiUser.id, name: c.name, role: 'customer' }, note: `Payment of invoice ${inv.number}` }); } catch (e) { throw new ApiError(e.status || 409, e.message, e.errors || {}); }
       await sequelize.query("INSERT INTO payments (number, invoice_id, customer_id, method, amount, fee, paid_on, status, created_at, updated_at) VALUES (:n,:i,:c,'Wallet',:a,0,:d,'Success',:t,:t)", { replacements: { n: number, i: inv.id, c: c.id, a: amount, d: today(), t: new Date() } });

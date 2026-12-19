@@ -2,7 +2,7 @@
 const StaticOtp = require('../../support/StaticOtp');
 /** Customer app account: auth extras, settings, contact, company, addresses, saved payment methods, sessions, closure, wallet. */
 const crypto = require('node:crypto');
-const { sequelize, User } = require('../../models');
+const { sequelize, AppUser: User } = require('../../models');
 const GP = require('../../services/GeoPoints');
 const T = require('../../services/ApiTokens');
 const config = require('../../config');

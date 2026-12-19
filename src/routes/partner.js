@@ -20,9 +20,39 @@ module.exports = (authApi, limit) => {
     const u = req.apiUser; if (u && u.phone_verified_at) return next();
     next(new ApiError(403, 'Verify your phone number with the code we sent before continuing.', {}, 'PHONE_NOT_VERIFIED'));
   };
-  const sec = (m, p, h) => (m !== 'get' && GATED.test(p) ? r[m](p, authApi, verified, wrap(h)) : r[m](p, authApi, wrap(h)));
+  // Server-side lock (item 72): until onboarding + KYC are approved and partner_status is Active, every /partner endpoint except these answers 403 PARTNER_NOT_ACTIVE.
+  const OPEN = /^\/partner\/(register|onboarding|kyc|documents|compliance|payout-accounts|payment-preferences|support|support-tickets|review-status|review-notes|notifications|devices|events|profile|coverage)(\/|$)/;
+  const active = async (req, res, next) => {
+    try {
+      const t = await H.partnerOf(req);
+      if (t.status === 'Active' && t.kyc_status === 'Approved' && t.onboarding_status === 'Approved') return next();
+      next(new ApiError(403, 'Your account is not active yet. KYC approval and account activation are required.', { partner_status: t.status, kyc: t.kyc_status, onboarding_status: t.onboarding_status }, 'PARTNER_NOT_ACTIVE'));
+    } catch (e) { next(e); }
+  };
+  const sec = (m, p, h) => { const mw = []; if (p.startsWith('/partner/') && !OPEN.test(p)) mw.push(wrap(active)); if (m !== 'get' && GATED.test(p)) mw.push(verified); return r[m](p, authApi, ...mw, wrap(h)); };
   const lim = (m, p, ...h) => r[m](p, limit, ...h.map(wrap));
 
+  // Smart alerts: operating location, radius alerts, quotations (partner must be Active; /partner/smart/* is not in OPEN)
+  const SA = require('../services/SmartAlert'); const tid = async (req) => (await H.partnerOf(req)).id; const sm = (fn) => async (req, res) => ok(res, await fn(req, await tid(req)));
+  sec('put', '/partner/smart/location', sm((q, t) => SA.updateLocation(t, q.body || {}))); sec('put', '/partner/smart/base-location', sm((q, t) => SA.setBaseLocation(t, q.body || {})));
+  sec('put', '/partner/smart/opt-out', sm((q, t) => SA.setOptOut(t, (q.body || {}).opt_out)));
+  sec('get', '/partner/smart/location', sm((q, t) => SA.locationState(t)));
+  sec('get', '/partner/smart/alerts', async (req, res) => { const t = await tid(req); const rows = await SA.availableFor(t, req.query); res.json({ success: true, data: rows, message: 'OK', meta: { unread: SA.unreadOf(await SA.availableFor(t)), total: rows.length, paged: false } }); });
+  sec('get', '/partner/smart/bookings/:id', sm((q, t) => SA.bookingForTransporter(t, q.params.id)));
+  sec('get', '/partner/bookings/:id/extra-charges', sm((q, t) => SA.extraChargesForTransporter(t, q.params.id)));
+  sec('put', '/partner/drivers/:id/duty', sm(async (q, t) => { const tn = (await require('../models').sequelize.query('SELECT name FROM transporters WHERE id = :i', { replacements: { i: t }, type: 'SELECT' }))[0]; return SA.setDutyByStaff(q.params.id, (q.body || {}).on_duty === true || (q.body || {}).on_duty === 'true', (tn && tn.name) || 'Transporter', t); }));
+  sec('get', '/partner/smart/summary', sm((q, t) => SA.partnerSummary(t)));
+  sec('get', '/partner/smart/extra-charges', sm((q, t) => SA.extraChargesForTransporter(t, q.query.booking_id)));
+  sec('get', '/partner/bookings/:id/payout', sm((q, t) => SA.payoutOf(t, q.params.id))); sec('put', '/partner/smart/alerts/:id/viewed', sm((q, t) => SA.markViewed(t, q.params.id)));
+  sec('post', '/partner/smart/bookings/:id/quotation', sm((q, t) => SA.submitQuotation(t, q.params.id, q.body || {}))); sec('delete', '/partner/smart/bookings/:id/quotation', sm((q, t) => SA.withdrawQuotation(t, q.params.id)));
+  sec('get', '/partner/geofence/settings', sm((q, t) => require('../services/TripGeo').settingsOf(t)));
+  sec('put', '/partner/geofence/settings', sm((q, t) => require('../services/TripGeo').saveSettings(t, q.body || {}).catch((e) => { if (e.status === 422) throw new ApiError(422, 'The given data was invalid.', Object.fromEntries(Object.entries(e.errors || {}).map(([k, v]) => [k, [v]]))); throw e; })));
+  sec('get', '/partner/smart/bookings/:id/live-location', sm(async (q, t) => { const o = (await require('../models').sequelize.query('SELECT transporter_id FROM booking_offers WHERE booking_id = :b', { replacements: { b: q.params.id }, type: 'SELECT' }))[0]; if (!o || String(o.transporter_id) !== String(t)) throw new ApiError(404, 'Booking not found.'); return require('../services/FleetGeo').liveForBooking(q.params.id); }));
+  sec('get', '/partner/smart/bookings/:id/inspection', sm((q, t) => require('../services/TripInspection').forPartner(t, q.params.id)));
+  sec('post', '/partner/smart/bookings/:id/inspection', async (req, res) => { const r = await require('../services/TripInspection').submit(await tid(req), req.params.id, req); ok(res, r, r.already ? 'Inspection already submitted.' : 'Inspection submitted.', r.already ? 200 : 201); });
+  sec('get', '/partner/smart/bookings/:id/route-plan', sm((q, t) => SA.routePlan(t, q.params.id)));
+  sec('put', '/partner/smart/bookings/:id/assignment', sm((q, t) => SA.changeAssignment(t, q.params.id, q.body || {})));
+  sec('post', '/partner/smart/bookings/:id/trip', sm((q, t) => SA.advanceTrip(q.params.id, (q.body || {}).status, t, q.body || {})));
   const WC = require('../controllers/Api/WalletController');
   sec('get', '/partner/wallet', WC.partner.show); sec('get', '/partner/wallet/transactions', WC.partner.transactions); sec('post', '/partner/wallet/test-topup', WC.partner.topup);
   // 1-2 app content
@@ -62,11 +92,19 @@ module.exports = (authApi, limit) => {
   // 7 dashboard
   sec('get', '/partner/dashboard', H.dashboard); sec('get', '/partner/dashboard/readiness', H.readiness); sec('get', '/partner/dashboard/opportunities', H.dOpportunities); sec('get', '/partner/dashboard/active-jobs', H.dActive); sec('get', '/partner/dashboard/fleet', H.dFleet); sec('get', '/partner/dashboard/drivers', H.dDrivers);
   sec('get', '/partner/earnings/summary', H.earningsSummary); sec('get', '/partner/earnings/trend', H.earningsTrend); sec('get', '/partner/performance', H.performance); sec('get', '/partner/jobs', H.jobs); sec('get', '/partner/alerts', H.alerts);
+  sec('get', '/partner/events', (req, res) => { // SSE: pushes {type,entity,id,status} the moment Admin acts on this partner
+    const bus = require('../services/PartnerAppAdmin').bus; return H.partnerOf(req).then((t) => {
+      res.set({ 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' }); res.flushHeaders && res.flushHeaders(); res.write(': connected\n\n');
+      const on = (e) => res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`); const ch = 'partner:' + t.id; bus.on(ch, on); const hb = setInterval(() => res.write(': ping\n\n'), 25000);
+      req.on('close', () => { clearInterval(hb); bus.off(ch, on); });
+    });
+  });
   sec('get', '/partner/notifications', H.notifications); sec('put', '/partner/notifications/read-all', H.notifReadAll); sec('put', '/partner/notifications/:id/read', H.notifRead);
   sec('post', '/partner/devices', H.deviceAdd); sec('delete', '/partner/devices', H.deviceRemoveByToken); sec('delete', '/partner/devices/:id', H.deviceDelete);
   // 8 fleet
   sec('get', '/partner/fleet/summary', H.fleetSummary); sec('get', '/partner/vehicles', H.vehicles); sec('post', '/partner/vehicles', H.vehicleCreate); sec('get', '/partner/vehicles/:id', H.vehicleShow); sec('put', '/partner/vehicles/:id', H.vehicleUpdate); sec('delete', '/partner/vehicles/:id', H.vehicleDelete);
   pub('get', '/master/vehicle-types', H.master('vehicleTypes'));
+  sec('get', '/partner/vehicles/:id/photos', ls('vehicle_photo', 'vehicle'));
   sec('post', '/partner/vehicles/:id/photos', cr({ scope: 'vehicle', kind: 'vehicle_photo', files: true, status: 'uploaded' }));
   sec('post', '/partner/vehicles/:id/documents', cr({ scope: 'vehicle', kind: 'vehicle_document', files: true, need: ['type'], status: 'pending_review', check: (b) => { inList(b, 'type', M.vehicleDocTypes); H.docAlias(b); H.future(b, 'expiry_date'); }, fn: async (req, v, b) => { const approved = await H.supersedePending(req, v.id, b.type, 0); return approved ? { replaces: approved } : {}; } }));
   sec('get', '/partner/vehicles/:id/documents', ls('vehicle_document', 'vehicle')); sec('delete', '/partner/vehicles/:id/documents/:docId', H.vehicleDocDelete); sec('put', '/partner/vehicles/:id/documents/:docId', H.vehicleDocReplace);
@@ -77,7 +115,8 @@ module.exports = (authApi, limit) => {
   sec('get', '/partner/vehicles/:id/history', H.vehicleHistory);
   sec('get', '/partner/trailers', H.trailers); sec('post', '/partner/trailers', cr({ kind: 'trailer', need: ['plate', 'type'], status: 'active' })); sec('put', '/partner/trailers/:id', H.trailerUpdate);
   // 9 drivers
-  sec('get', '/partner/drivers/summary', H.driverSummary); sec('get', '/partner/drivers', H.drivers); sec('post', '/partner/drivers', H.driverCreate); sec('get', '/partner/drivers/:id', H.driverShow); sec('put', '/partner/drivers/:id', H.driverUpdate); sec('delete', '/partner/drivers/:id', H.driverDelete);
+  r.use('/partner/drivers', (req, res, next) => { if (req.method !== 'GET') return next(); SA.healDriverStatuses().then(() => next(), () => next()); });
+  sec('get', '/partner/drivers/summary', H.driverSummary); sec('get', '/partner/drivers', H.drivers); sec('post', '/partner/drivers', H.driverCreate); sec('get', '/partner/drivers/:id', H.driverShow); sec('get', '/partner/drivers/:id/photo', H.driverPhoto); sec('put', '/partner/drivers/:id', H.driverUpdate); sec('delete', '/partner/drivers/:id', H.driverDelete);
   sec('post', '/partner/drivers/:id/documents', cr({ scope: 'driver', kind: 'driver_document', files: true, need: ['type'], status: 'pending_review', check: (b) => { inList(b, 'type', ['licence', 'id', 'passport', 'medical', 'photo', 'other']); H.docAlias(b); H.future(b, 'expiry_date'); } }));
   sec('get', '/partner/drivers/:id/documents', H.driverDocs); sec('delete', '/partner/drivers/:id/documents/:docId', H.driverDocDelete); sec('put', '/partner/drivers/:id/documents/:docId', H.driverDocReplace);
   sec('put', '/partner/drivers/:id/vehicle', H.driverVehicle); sec('put', '/partner/drivers/:id/status', H.driverStatus);

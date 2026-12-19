@@ -34,6 +34,10 @@ async function decide(docId, decision, reason) {
   const [c] = await q("SELECT SUM(CASE WHEN status='Rejected' THEN 1 ELSE 0 END) rej, SUM(CASE WHEN status='Pending' THEN 1 ELSE 0 END) pen, SUM(CASE WHEN status='Verified' THEN 1 ELSE 0 END) ok FROM customer_documents WHERE customer_id=:c AND deleted_at IS NULL AND file_path IS NOT NULL", { c: d.customer_id });
   const [cur] = await q('SELECT kyc_status FROM customers WHERE id=:i', { i: d.customer_id }); const next = Number(c.rej) ? 'Rejected' : (['Verified', 'Under Review', 'Additional Information Required'].includes(cur.kyc_status) ? cur.kyc_status : 'Pending'); // verification itself is a separate reviewer action (Customers > KYC)
   await sequelize.query('UPDATE customers SET kyc_status=:s, updated_at=:t WHERE id=:i', { replacements: { s: next, t: new Date(), i: d.customer_id } });
+  try {
+    const lbl = (LABELS && LABELS[d.doc_type || d.type]) || String(d.doc_type || d.type || 'document').replace(/_/g, ' ').replace(/^./, (m) => m.toUpperCase());
+    await require('./Notifier').notify(d.customer_id, 'document', 'Document ' + (decision === 'approve' ? 'verified' : 'rejected'), decision === 'approve' ? `${lbl} was verified.` : `${lbl}: ${String(reason).trim()}`, { entity: 'customer_document', id: docId, status: decision === 'approve' ? 'verified' : 'rejected', entity_id: docId, scope: 'customer_document', ref_id: docId, ref: `customer_document:${docId}`, document: d.id });
+  } catch (_) { /* best effort */ }
   return { id: docId, status: st, customer_status: next };
 }
 module.exports = { list, decide, LABELS };

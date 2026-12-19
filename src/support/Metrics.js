@@ -570,7 +570,8 @@ class Metrics {
       'Total Customers': n(await M('Customer').count()),
       'In Transit': n(await M('Shipment').whereIn('status', ['In Transit','Dispatched','Arrived at Hub','Out for Delivery','Delivery Attempted']).count()),
       Delivered: n(await M('Shipment').where('status', 'Delivered').count()),
-      Delayed: n(await M('Shipment').where('status', 'Delayed').count()),
+      // Delayed = flagged Delayed, or still active past its expected delivery date (same rule as the Delayed & At-Risk screen).
+      Delayed: n(Number(await M('Shipment').where('status', 'Delayed').count()) + Number(await M('Shipment').whereIn('status', ['Created','Confirmed','Pending','Pending Pickup','Picked Up','Dispatched','In Transit','Arrived at Hub','Out for Delivery','On Hold','Delivery Attempted']).where('eta', '<', fmtD(dayjs())).count())),
       'Pending Dispatch': n(await readyForDispatch().count()),
     });
   }

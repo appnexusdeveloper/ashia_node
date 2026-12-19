@@ -288,7 +288,7 @@ async function updateCustomer(id, b, c, forcedType) {
   });
   return getCustomer(id, c);
 }
-const maskDoc = (v) => (v ? `${'*'.repeat(Math.max(0, String(v).length - 3))}${String(v).slice(-3)}` : v);
+const maskDoc = (v) => require('../support/Mask').id(v);
 async function getCustomer(id, c) {
   const cu = await loadCustomer(id); const sens = !c || can(c.user, 'sensitive');
   const profile = cu.customer_type === 'Individual' ? await one('SELECT * FROM individual_customers WHERE customer_id = :i AND deleted_at IS NULL', { i: cu.id }) : await one('SELECT * FROM corporate_customers WHERE customer_id = :i AND deleted_at IS NULL', { i: cu.id });
@@ -298,7 +298,20 @@ async function getCustomer(id, c) {
   const cr = await one('SELECT status, credit_limit FROM credit_accounts WHERE customer_id = :i AND deleted_at IS NULL', { i: cu.id });
   const addresses = await rows('SELECT * FROM customer_addresses WHERE customer_id = :i AND deleted_at IS NULL ORDER BY is_default DESC, id', { i: cu.id });
   const cnt = async (tbl) => Number((await one(`SELECT COUNT(*) n FROM ${tbl} WHERE customer_id = :i AND deleted_at IS NULL`, { i: cu.id })).n);
-  return { ...cu, profile, kyc: kyc ? { ...kyc, data: sens ? js(kyc.data) : null } : null, credit_status: creditStatus(cr), addresses,
+  // Details the customer saved in the Customer app (personal details, emergency contact, email, country, alternate phone) + Firebase phone verification.
+  // The app writes to the customer row found by its login (customers.user_id); an admin-approved customer can be a different row with the same login or phone, so read every linked row.
+  const usr = cu.user_id ? await one('SELECT id, email, locale, phone_verified_at, firebase_verified_at FROM app_accounts WHERE id = :i', { i: cu.user_id }).catch(() => null) : (cu.phone ? await one('SELECT id, email, locale, phone_verified_at, firebase_verified_at FROM app_accounts WHERE phone = :p', { p: cu.phone }).catch(() => null) : null);
+  const uid = usr ? Number(usr.id) : (cu.user_id ? Number(cu.user_id) : null); const lw = ['id = :i']; const lr = { i: cu.id }; if (uid) { lw.push('user_id = :u'); lr.u = uid; } if (cu.phone) { lw.push('phone = :p'); lr.p = cu.phone; }
+  const linked = (await rows(`SELECT id FROM customers WHERE deleted_at IS NULL AND (${lw.join(' OR ')})`, lr).catch(() => [{ id: cu.id }])).map((x) => Number(x.id));
+  const ids = linked.length ? linked : [Number(cu.id)]; const idList = ids.join(',');
+  const rec = async (k) => { const r = await one(`SELECT data FROM customer_records WHERE customer_id IN (${idList}) AND kind = :k AND deleted_at IS NULL ORDER BY updated_at DESC, id DESC LIMIT 1`, { k }).catch(() => null); return (r && js(r.data)) || null; };
+  const cp = await one(`SELECT country, alt_phone, alt_phone_verified FROM customer_profiles WHERE customer_id IN (${idList}) ORDER BY updated_at DESC LIMIT 1`).catch(() => null);
+  const reg = await one(`SELECT email, country FROM customer_requests WHERE deleted_at IS NULL AND (customer_id IN (${idList})${uid ? ' OR user_id = ' + uid : ''}) ORDER BY id DESC LIMIT 1`).catch(() => null);
+  const real = (e) => (e && !/@phone\.ashia\.local$/i.test(e) ? e : null);
+  const email = real(usr && usr.email) || cu.email || (reg && reg.email) || null; const country = (cp && cp.country) || cu.country || (reg && reg.country) || require('../support/Phones').countryOf(cu.phone) || null;
+  const app_profile = { personal: await rec('profile_personal'), emergency_contact: await rec('emergency_contact'), email, country, alt_phone: (cp && cp.alt_phone) || null, alt_phone_verified: !!(cp && cp.alt_phone_verified), language: usr ? usr.locale : null, phone_verified_at: usr ? usr.phone_verified_at : null, firebase_verified_at: usr ? usr.firebase_verified_at : null };
+  if (app_profile.personal && app_profile.personal.id_number && !sens) app_profile.personal = { ...app_profile.personal, id_number: maskDoc(app_profile.personal.id_number), id_number_masked: true };   // full number only for roles that may see sensitive customer data
+  return { ...cu, email: cu.email || email, country: cu.country || country, app_profile, profile, kyc: kyc ? { ...kyc, data: sens ? js(kyc.data) : null } : null, credit_status: creditStatus(cr), addresses,
     counts: { bookings: await cnt('bookings'), shipments: await cnt('shipments'), invoices: await cnt('invoices'), documents: await cnt('customer_documents') } };
 }
 const creditStatus = (cr) => (!cr ? 'None' : (cr.status === 'Active' ? 'Approved' : cr.status));
@@ -669,8 +682,15 @@ async function paymentTerms(id, b, c) {
   if (b.billing_cycle && !CYCLES.includes(b.billing_cycle)) e.billing_cycle = `Billing cycle must be one of: ${CYCLES.join(', ')}.`; const disc = num(b.discount_pct, 0); if (disc < 0 || disc > 100) e.discount_pct = 'Discount must be between 0 and 100.'; fin(e);
   await sq.transaction(async (t) => {
     const a = await creditRow(cu, t); const label = type === 'Custom' ? `Custom ${days}d` : type;
-    await run('UPDATE credit_accounts SET payment_terms=:p, terms_type=:ty, due_days=:d, billing_cycle=:bc, payment_method=:pm, late_rules=:lr, discount_pct=:ds, updated_at=:t WHERE id=:i', { p: label.slice(0, 20), ty: type, d: days, bc: b.billing_cycle || a.billing_cycle || 'Monthly', pm: str(b.payment_method, 30), lr: str(b.late_rules), ds: disc, t: now(), i: a.id }, t);
-    await audit(t, { entity: 'credit', customer_id: cu.id, action: 'Payment terms updated', remarks: `${a.payment_terms} -> ${label}` }, c);
+    const newCycle = b.billing_cycle || a.billing_cycle || 'Monthly'; const newMethod = str(b.payment_method, 30); const newLate = str(b.late_rules); const newDisc = disc;
+    await run('UPDATE credit_accounts SET payment_terms=:p, terms_type=:ty, due_days=:d, billing_cycle=:bc, payment_method=:pm, late_rules=:lr, discount_pct=:ds, updated_at=:t WHERE id=:i', { p: label.slice(0, 20), ty: type, d: days, bc: newCycle, pm: newMethod, lr: newLate, ds: newDisc, t: now(), i: a.id }, t);
+    const changes = [];
+    if (a.payment_terms !== label) changes.push(`Terms ${a.payment_terms} -> ${label}`);
+    if ((a.billing_cycle || null) !== (newCycle || null)) changes.push(`Billing cycle ${a.billing_cycle || '—'} -> ${newCycle || '—'}`);
+    if ((a.payment_method || null) !== (newMethod || null)) changes.push(`Payment method ${a.payment_method || '—'} -> ${newMethod || '—'}`);
+    if ((a.late_rules || null) !== (newLate || null)) changes.push(`Late rules ${a.late_rules || '—'} -> ${newLate || '—'}`);
+    if (Number(a.discount_pct || 0) !== Number(newDisc || 0)) changes.push(`Discount ${Number(a.discount_pct || 0)}% -> ${Number(newDisc || 0)}%`);
+    await audit(t, { entity: 'credit', customer_id: cu.id, action: 'Payment terms updated', remarks: changes.length ? changes.join('; ') : `${a.payment_terms} -> ${label}` }, c);
   });
   return getCredit(id, c);
 }

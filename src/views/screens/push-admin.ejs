@@ -49,6 +49,18 @@
   </tr><% } %>
   </tbody></table></div>
 
+<div class="card" style="overflow:auto;margin-bottom:14px"><table class="tbl" style="width:100%">
+  <thead><tr><th colspan="8">Transporter and driver devices</th></tr><tr><th>Owner</th><th>Platform</th><th>Device</th><th>Token</th><th>Status</th><th>Last error</th><th>Updated</th><th>Test</th></tr></thead>
+  <tbody>
+  <% if (!push.partnerDevices.length) { %><tr><td colspan="8" style="text-align:center;padding:18px;color:#6b7a90">No transporter or driver devices registered yet.</td><td><form data-push-form action="/admin/push/test-device" style="display:flex;gap:6px;align-items:center"><%- csrf_field() %><input type="hidden" name="kind" value="<%= d.kind %>"><input type="hidden" name="id" value="<%= d.id %>"><input type="hidden" name="channel_id" value="<%= d.party === 'Transporter' ? 'ashia_booking_alerts' : '' %>"><input type="hidden" name="sound" value="<%= d.party === 'Transporter' ? 'booking_alert' : '' %>"><button class="btn" type="submit"<%= d.status === 'inactive' ? ' disabled' : '' %>>Send test</button><small data-out></small></form></td>
+  </tr><% } %>
+  <% for (const d of push.partnerDevices) { %><tr>
+    <td><b><%= d.owner %></b><small style="display:block;color:var(--muted)"><%= d.party %> · #<%= d.owner_id %> · <%= d.owner_code %></small></td>
+    <td><%= d.platform || '—' %></td><td><small><%= d.device_id || '—' %></small></td><td><small style="font-family:monospace"><%= d.token %></small></td>
+    <td><span class="pill <%= d.status === 'inactive' ? 'red' : 'green' %>"><%= d.status %></span></td><td><small><%= d.last_error || '' %></small></td><td><small><%= d.updated_at ? String(d.updated_at).slice(0, 16) : '' %></small></td>
+  </tr><% } %>
+  </tbody></table></div>
+
 <div class="card" style="overflow:auto"><table class="tbl" style="width:100%">
   <thead><tr><th colspan="5">Recent push attempts</th></tr><tr><th>Device</th><th>Event</th><th>Title</th><th>Result</th><th>When</th></tr></thead>
   <tbody>

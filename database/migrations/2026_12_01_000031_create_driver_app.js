@@ -4,7 +4,7 @@ const schema = require('../schema');
 module.exports = {
   async up({ context: qi }) {
     const S = schema(qi);
-    await S.addColumns('drivers', { user_id: S.fk('users', { nullOnDelete: true }).nullable() });
+    await S.addColumns('drivers', { user_id: S.bigint().nullable().index() });
     // One row per driver-app record: inspections, expenses, incidents, events, pings, documents, messages, tickets, requests ... keyed by `kind`.
     await S.create('driver_records', {
       id: S.id(), driver_id: S.fk('drivers').index(), dispatch_id: S.fk('dispatches').nullable().index(), kind: S.string(40).index(),

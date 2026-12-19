@@ -78,7 +78,7 @@ module.exports = {
   // ── tickets (central support_tickets: the same record the admin portal works on; internal notes are never returned) ──
   tickets: wrap(async (req, res, c) => { const r = await run(() => Desk.appList('customer', c, req.query)); ok(res, { items: r.items.map(ticketView), meta: r.meta }); }),
   createTicket: wrap(async (req, res, c) => {
-    const b = req.body || {}; const subject = str(b.subject); const message = str(b.message); const errs = {};
+    const b = req.body || {}; const subject = str(b.subject); const message = str(b.message || b.description); const errs = {};
     if (subject.length < 3) errs.subject = ['The subject must be at least 3 characters.'];
     if (!message) errs.message = ['The message field is required.'];
     const pr = PRIORITIES[str(b.priority).toLowerCase() || 'medium']; if (!pr) errs.priority = ['The priority must be low, medium or high.'];

@@ -65,7 +65,17 @@ class Marketplace {
     }, outer);
   }
 
+  /** Best-effort push to the transporter when Admin decides a bid. */
+  static pushBid(b, status) { if (b && b.transporter_id) require('./PartnerAppAdmin').pushEvent(b.transporter_id, { type: 'bid', entity: 'bid', id: b.id, status }, `Bid ${status}`, `Your bid ${b.number || ''} was ${status}.`).catch(() => {}); }
+
   static async award(load, bid, u = null, outer = null) {
+    const res = await Marketplace.awardTx(load, bid, u, outer);
+    Marketplace.pushBid(res.bid, 'accepted');
+    models.MarketplaceBid.findAll({ where: { load_id: res.load.id, status: 'Rejected' } }).then((rs) => rs.forEach((x) => Marketplace.pushBid(x, 'rejected'))).catch(() => {});
+    return res;
+  }
+
+  static async awardTx(load, bid, u = null, outer = null) {
     return k.transaction(async (t) => {
       const l = await k.findOrFail(models.MarketplaceLoad, load.id, k.lock(t));
       ['Open', 'Open for Bidding'].includes(l.status) || Marketplace.fail(`Load ${l.number} is ${l.status} and cannot be awarded.`);
@@ -111,6 +121,7 @@ class Marketplace {
       const b = await k.findOrFail(models.MarketplaceBid, bid.id, k.lock(t));
       ['Submitted', 'Negotiating'].includes(b.status) || Marketplace.fail(`Bid ${b.number} is ${b.status}.`);
       await b.update({ status: 'Rejected' }, { transaction: t });
+      Marketplace.pushBid(b, 'rejected');
       return b;
     }, outer);
   }

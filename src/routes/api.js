@@ -49,17 +49,26 @@ router.use((req, res, next) => (['POST', 'PUT', 'PATCH'].includes(req.method) &&
   ? require('../utils/apiResponse').fail(req, res, 422, 'The text contains invalid characters. Send the request as UTF-8.')
   : next()));
 
+// Item 102: every API request gets an id (the client's X-Request-Id, else generated) echoed in the X-Request-Id header, and every 401 is logged with the exact check that failed.
+router.use((req, res, next) => { req.requestId = String(req.get('X-Request-Id') || '').slice(0, 64) || undefined; req.id = require('../utils/apiResponse').requestId(req); res.set('X-Request-Id', req.id); next(); });   // same id as error.request_id in the response body
+const logAuthFail = (req, code, extra) => {
+  const line = `${new Date().toISOString()} ${req.id} ${req.method} ${req.originalUrl} 401 ${code}${extra ? ' ' + extra : ''}`; console.warn('[auth401]', line);
+  try { const fs = require('node:fs'); const d = require('node:path').resolve(__dirname, '../../storage/logs'); fs.mkdirSync(d, { recursive: true }); fs.appendFileSync(d + '/auth-401.log', line + '\n'); } catch (_) { /* logging is best effort */ }
+};
 const authApi = wrap(async (req, res, next) => {
   const m = /^Bearer\s+(.+)$/i.exec(req.get('Authorization') || '');
   const claims = m && T.verifyAccess(m[1]);
-  const user = claims && await models.User.findByPk(claims.sub);
-  if (!user || !user.is_active) throw new ApiError(401, 'Unauthenticated.');
+  let code = null; let user = null; let extra = '';
+  if (!m) code = 'NO_TOKEN';
+  else if (!claims) { let exp = null; try { exp = JSON.parse(Buffer.from(m[1].split('.')[1] || '', 'base64url').toString()).exp; } catch (_) { /* malformed */ } code = exp && exp < Date.now() / 1000 ? 'ACCESS_TOKEN_EXPIRED' : 'ACCESS_TOKEN_INVALID'; }
+  else { user = await models.findAccount(claims.sub); extra = `sub=${claims.sub}`; if (!user) code = 'ACCOUNT_NOT_FOUND'; else if (!user.is_active) code = 'ACCOUNT_INACTIVE'; }
+  if (code) { logAuthFail(req, code, extra); throw new ApiError(401, 'Unauthenticated.', {}, code); }
   req.apiUser = user; next();
 });
 
 const optionalAuth = wrap(async (req, res, next) => {   // sets req.apiUser when a valid token is sent; anonymous calls continue
   const m = /^Bearer\s+(.+)$/i.exec(req.get('Authorization') || ''); const claims = m && T.verifyAccess(m[1]);
-  const user = claims && await models.User.findByPk(claims.sub); if (user && user.is_active) req.apiUser = user; next();
+  const user = claims && await models.findAccount(claims.sub); if (user && user.is_active) req.apiUser = user; next();
 });
 
 const v1 = express.Router();
@@ -70,8 +79,13 @@ v1.use('/warehouse', WMS.build((req, res, next) => authApi(req, res, (err) => { 
 const limit = throttle(Number(process.env.API_AUTH_THROTTLE) || 20, 1, 'api-auth');
 v1.post('/auth/register', limit, wrap(C.register));
 v1.post('/auth/login', limit, wrap(C.login));
-v1.post('/auth/refresh', limit, wrap(C.refresh));
+v1.post('/auth/refresh', wrap(C.refresh));   // not rate-limited like login: repeated app starts are normal
 v1.post('/auth/logout', authApi, wrap(C.logout));
+const FA = require('../controllers/Api/FirebaseAuthController');
+v1.post('/auth/firebase/verify-phone', limit, wrap(FA.verifyPhone));
+v1.post('/auth/firebase/login', limit, wrap(FA.partner));
+v1.post('/partner/auth/firebase/login', limit, wrap(FA.partner));
+v1.post('/customer/auth/firebase/login', limit, wrap(FA.customer));
 v1.post('/auth/otp/send', limit, wrap(C.otpSend));
 v1.post('/auth/otp/verify', limit, wrap(C.otpVerify));
 v1.post('/auth/otp/resend', limit, wrap(C.otpResend));
@@ -147,12 +161,18 @@ v1.get('/services/international', wrap(GAP.withParams(SC.show, { id: 'internatio
 v1.get('/services/:id/notices', wrap(GAP.serviceNotices));
 v1.get('/search', authApi, wrap(GAP.search));
 v1.get('/search/suggestions', wrap(GAP.suggestions));
+// Smart-alert offer (customer sees the final payable price only - never quotation, payout or margin).
+v1.get('/customer/bookings/:id/offer', authApi, wrap(async (req, res) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); ok(res, await require('../services/SmartAlert').customerOffer(req.params.id, c.id)); }));
+v1.post('/customer/bookings/:id/offer/accept', authApi, wrap(async (req, res) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); ok(res, await require('../services/SmartAlert').customerRespond(req.params.id, c.id, true)); }));
+v1.post('/customer/bookings/:id/offer/reject', authApi, wrap(async (req, res) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); ok(res, await require('../services/SmartAlert').customerRespond(req.params.id, c.id, false)); }));
+v1.get('/customer/bookings/:id/payment-status', authApi, wrap(async (req, res) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); ok(res, await require('../services/SmartAlert').paymentStatus(req.params.id, c.id)); }));
 v1.get('/customer/bookings/recent', authApi, wrap(GAP.recentBookings));
 v1.get('/customer/booking-drafts', authApi, wrap(GAP.draftList));
 v1.get('/customer/routes/recent', authApi, wrap(GAP.recentRoutes));
 v1.get('/customer/statement', authApi, wrap(CA.statement));
 v1.get('/customer/quick-booking', authApi, wrap(GAP.draftList));
 v1.get('/customer/shipments/:id/milestones', authApi, wrap(CA.tracking));
+v1.get('/customer/shipments/:id/live-location', authApi, wrap(CA.liveLocation));
 v1.get('/customer/shipments/:id/eta', authApi, wrap(GAP.shipmentEta));
 v1.post('/customer/shipments/:id/share', authApi, wrap(GAP.shipmentShare));
 v1.get('/customer/shipments/:id/exception', authApi, wrap(GAP.shipmentException));
@@ -399,6 +419,13 @@ v1.post('/crm/customer/promo/apply', authApi, crmC((req, c) => CRM.redeem(req.bo
 v1.get('/crm/customer/communication-preferences', authApi, crmC((req, c) => CRM.prefsGet(c.id)));
 v1.put('/crm/customer/communication-preferences', authApi, crmC((req, c) => CRM.prefsSet(c.id, req.body || {})));
 v1.get('/crm/customer/communication-history', authApi, crmC((req, c) => CRM.customerHistory(c.id)));
+// Gateway callback for smart-alert offers: the only place a payment becomes VERIFIED (shared secret, idempotent on gateway_ref). Body: { booking_id, gateway_ref, amount, status: 'success'|'failed' }
+v1.post('/webhooks/offer-payment', wrap(async (req, res) => {
+  const secret = process.env.OFFER_PAYMENT_WEBHOOK_SECRET; const got = String(req.get('X-Webhook-Secret') || '');
+  const okSecret = secret && got.length === secret.length && require('node:crypto').timingSafeEqual(Buffer.from(got), Buffer.from(secret)); if (!okSecret) throw new ApiError(401, 'Invalid webhook signature.');
+  const b = req.body || {}; const SA = require('../services/SmartAlert');
+  try { return ok(res, String(b.status || 'success').toLowerCase() === 'success' ? await SA.recordVerifiedPayment(b.booking_id, b.gateway_ref, b.amount) : await SA.recordFailedPayment(b.booking_id, b.gateway_ref, b.amount)); } catch (e) { if (e.status) throw new ApiError(e.status, e.message); throw e; }
+}));
 v1.post('/crm/webhooks/:channel', wrap(async (req, res) => { // provider delivery callbacks; shared secret required
   const secret = process.env.CRM_WEBHOOK_SECRET; if (!secret || req.get('X-Webhook-Secret') !== secret) throw new ApiError(401, 'Invalid webhook signature.');
   const ch = { email: 'Email', sms: 'SMS', push: 'Push' }[req.params.channel]; if (!ch) throw new ApiError(404, 'Unknown channel.');

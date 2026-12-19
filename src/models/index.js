@@ -19,7 +19,7 @@ const { sequelize, Sequelize, Op, dialect } = require('../config/database');
 const db = require('./db');
 
 const NAMES = [
-  'Branch', 'User', 'Customer', 'Booking', 'Shipment', 'Invoice', 'Payment', 'Transporter', 'Vehicle', 'Driver', 'Dispatch',
+  'Branch', 'User', 'AppUser', 'Customer', 'Booking', 'Shipment', 'Invoice', 'Payment', 'Transporter', 'Vehicle', 'Driver', 'Dispatch',
   'MarketplaceLoad', 'MarketplaceBid', 'Warehouse', 'InventoryItem', 'StockMovement', 'Expense', 'TransporterPayout', 'DriverPayout', 'DriverRecord', 'PartnerRecord', 'Complaint', 'Claim',
   'CustomsDeclaration', 'StatusHistory', 'DatasetRecord', 'FormEntry',
   'Agent', 'Vendor', 'Department', 'Employee', 'Lead', 'Campaign', 'Offer', 'Ticket', 'Commission',
@@ -102,7 +102,11 @@ many(M.Department, M.Employee, 'employees', 'department_id');
 belongs(M.Commission, M.Agent, 'agent', 'agent_id');
 many(M.Agent, M.Commission, 'commissions', 'agent_id');
 
+/** A token's `sub` -> its account: mobile-app account first, then portal staff (the two id ranges never overlap). */
+const findAccount = async (id) => (await models.AppUser.findByPk(id)) || models.User.findByPk(id);
+
 module.exports = {
+  findAccount,
   sequelize, Sequelize, Op, DataTypes: Sequelize.DataTypes, QueryTypes: Sequelize.QueryTypes,
   fn: Sequelize.fn, col: Sequelize.col, literal: Sequelize.literal, where: Sequelize.where,
   dialect, db, models, Entity,

@@ -22,8 +22,8 @@ async function link(order, tripId, vehicleId, driverId, t) {
 async function sync(trip, to, t) {
   if (!trip.shipment_id || !SHIP[to]) return;
   const now = new Date();
-  await run('UPDATE shipments SET status=:s, dispatched_at=COALESCE(dispatched_at,:n), delivered_at=CASE WHEN :s=\'Delivered\' THEN :n ELSE delivered_at END, updated_at=:n WHERE id=:i', { s: SHIP[to], n: now, i: trip.shipment_id }, t);
-  await run('UPDATE dispatches SET status=:s, completed_at=CASE WHEN :s=\'Completed\' THEN :n ELSE completed_at END, updated_at=:n WHERE id=:i', { s: DISP[to], n: now, i: trip.dispatch_id }, t);
+  await run('UPDATE shipments SET status=:s, dispatched_at=COALESCE(dispatched_at,:n), delivered_at=COALESCE(:da,delivered_at), updated_at=:n WHERE id=:i', { s: SHIP[to], n: now, da: SHIP[to] === 'Delivered' ? now : null, i: trip.shipment_id }, t);
+  await run('UPDATE dispatches SET status=:s, completed_at=COALESCE(:ca,completed_at), updated_at=:n WHERE id=:i', { s: DISP[to], n: now, ca: DISP[to] === 'Completed' ? now : null, i: trip.dispatch_id }, t);
 }
 async function forOrder(orderId) { return q('SELECT t.id trip_id, s.id shipment_id, s.number shipment_no, s.status shipment_status, d.id dispatch_id, d.status dispatch_status FROM transport_trips t LEFT JOIN shipments s ON s.id=t.shipment_id LEFT JOIN dispatches d ON d.id=t.dispatch_id WHERE t.order_id=:o ORDER BY t.id', { o: orderId }); }
 module.exports = { link, sync, forOrder };

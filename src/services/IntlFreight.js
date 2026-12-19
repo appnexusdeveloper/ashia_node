@@ -311,9 +311,12 @@ async function partnerEligible(partnerId, leg, t) {
   if (areas.length) { const cs = await q('SELECT name, iso2 FROM countries WHERE id IN (:a, :b)', { a: leg.origin_country_id, b: leg.destination_country_id }, t); const ok = cs.some((c) => areas.includes(norm(c.name)) || areas.includes(norm(c.iso2))); if (!ok) return `Partner "${p.company_name}" does not serve these countries.`; }
   return null;
 }
+// Postgres returns TIMESTAMP columns as JS Date objects, while SQLite (used in tests) returns plain
+// "YYYY-MM-DD HH:MM:SS" strings; this must handle both or the subtraction below silently becomes NaN on Postgres.
+const asMs = (v) => { if (v == null) return null; if (v instanceof Date) return v.getTime(); const s = String(v); const t = new Date(/[zZ]$|[+-]\d{2}:?\d{2}$/.test(s) ? s : `${s.replace(' ', 'T')}Z`).getTime(); return Number.isNaN(t) ? null : t; };
 async function recompute(multiId, t) {
   const legs = await q("SELECT est_departure, est_arrival FROM international_route_legs WHERE multi_route_id = :i AND status <> 'Cancelled'", { i: multiId }, t);
-  const hrs = legs.reduce((a, l) => (l.est_departure && l.est_arrival ? a + Math.max(0, (new Date(String(l.est_arrival).replace(' ', 'T') + 'Z') - new Date(String(l.est_departure).replace(' ', 'T') + 'Z')) / 36e5) : a), 0);
+  const hrs = legs.reduce((a, l) => { const dep = asMs(l.est_departure); const arr = asMs(l.est_arrival); return dep != null && arr != null ? a + Math.max(0, (arr - dep) / 36e5) : a; }, 0);
   await run('UPDATE international_multi_leg_routes SET legs_count = :n, total_hours = :h, updated_at = :t WHERE id = :i', { n: legs.length, h: Math.round(hrs * 10) / 10, t: ts(), i: multiId }, t);
 }
 HOOKS.multi_routes = {

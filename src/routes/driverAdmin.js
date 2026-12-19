@@ -24,6 +24,16 @@ const csv = (res, name, columns, rows) => { const qt = (v) => '"' + String(v == 
 const fileRoute = (fn) => async (req, res) => { try { req.user.ip = req.ip; await fn(req, res); } catch (e) { res.status(e.status || 500).json({ success: false, message: e.status ? e.message : 'Unexpected server error.' }); } };
 
 r.use(auth, portalAccess, view, Scope.guard);
+/** On duty / off duty exactly as the Driver app keeps it (driver_records 'availability'), attached to a list ({rows|items|data: []}), a single driver ({id}) or a plain array. Best effort: never blocks the answer. */
+const withDuty = async (out) => {
+  try {
+    const SA = require('../services/SmartAlert'); const list = Array.isArray(out) ? out : (out && (Array.isArray(out.rows) ? out.rows : Array.isArray(out.items) ? out.items : Array.isArray(out.data) ? out.data : null));
+    const one = !list && out && out.id ? [out] : null; const rows = list || one || []; const ids = rows.map((x) => x && x.id).filter(Boolean); if (!ids.length) return out;
+    const m = await SA.dutyMap(ids); for (const x of rows) if (x && m[x.id]) { x.on_duty = m[x.id].on_duty; x.duty_changed_at = m[x.id].duty_changed_at; }
+  } catch (e) { /* duty is informational here */ }
+  return out;
+};
+r.use((req, res, next) => { if (req.method !== 'GET') return next(); require('../services/SmartAlert').healDriverStatuses().then(() => next(), () => next()); });   // a driver on a smart-alert trip never reads Available
 r.get('/reference', h(async (req) => Scope.trimReference(await C.reference(req.user), req.user.transporter_scope)));
 r.get('/summary', h(() => O.summary()));
 r.get('/settings', h(() => K.settings()));
@@ -35,10 +45,10 @@ r.post('/sweep', P('documents.approve'), h((req) => C.sweep(req.user)));
 r.get('/audit-logs', P('audit.view'), h((req) => C.auditLogs(null, req.query)));
 
 // directory
-r.get('/drivers', h((req) => C.list(req.query, req.user)));
+r.get('/drivers', h(async (req) => withDuty(await C.list(req.query, req.user))));
 r.post('/drivers', P('driver.create'), h((req) => C.save(B(req), req.user, null, F(req)), 201));
 r.get('/drivers/export', fileRoute(async (req, res) => { const d = await C.list({ ...req.query, size: 5000, page: 1 }, req.user); csv(res, 'drivers', [['code', 'Driver ID'], ['name', 'Name'], ['phone', 'Phone'], ['email', 'Email'], ['country', 'Country'], ['transporter_name', 'Transporter'], ['employment_type', 'Employment type'], ['employment_status', 'Employment status'], ['licence_status', 'Licence status'], ['document_status', 'Document status'], ['availability', 'Availability'], ['status', 'Driver status']], d.rows); }));
-r.get('/drivers/:id', h((req) => C.get(id(req), req.user)));
+r.get('/drivers/:id', h(async (req) => withDuty(await C.get(id(req), req.user))));
 r.get('/drivers/:id/profile', h((req) => C.get(id(req), req.user)));
 r.put('/drivers/:id', P('driver.edit'), h((req) => C.save(B(req), req.user, id(req), F(req))));
 r.put('/drivers/:id/profile', P('driver.edit'), h((req) => C.save(B(req), req.user, id(req), F(req))));
@@ -66,6 +76,7 @@ r.post('/drivers/:id/documents', P('driver.edit'), h((req) => C.addDocument(id(r
 r.post('/drivers/:id/documents/request', P('documents.approve'), h((req) => C.requestDocument(id(req), B(req), req.user)));
 r.post('/drivers/:id/documents/not-applicable', P('documents.approve'), h((req) => C.markNotApplicable(id(req), B(req), req.user), 201));
 r.get('/drivers/:id/assignments', h((req) => O.assignments({ ...req.query, driver_id: id(req) })));
+r.put('/drivers/:id/duty', P('availability.manage'), h((req) => require('../services/SmartAlert').setDutyByStaff(id(req), B(req).on_duty === true || B(req).on_duty === 'true', 'ASHIA Admin', null, req.user && req.user.id)));   // On / off duty switch: logged, driver told by push
 r.put('/drivers/:id/availability', P('availability.manage'), h((req) => O.setAvailability(id(req), B(req), req.user)));
 r.get('/drivers/:id/availability-history', h((req) => O.availabilityHistory(id(req))));
 r.get('/drivers/:id/suspensions', h((req) => O.suspensions({ ...req.query, driver_id: id(req) })));
@@ -101,7 +112,7 @@ for (const a of ['verify', 'reject', 'request-correction', 'review']) r.post(`/d
 r.get('/documents/:id/file', fileRoute(async (req, res) => { const { x, file } = await C.documentFile(id(req), req.user); send(res, file, x.filename, x.mime, !!req.query.download); }));
 
 // availability, shifts, leave
-r.get('/availability', h((req) => O.availability(req.query)));
+r.get('/availability', h(async (req) => withDuty(await O.availability(req.query))));
 r.get('/calendar', h((req) => O.calendar(req.query)));
 r.get('/shifts', h((req) => O.shifts(req.query)));
 r.post('/shifts', P('availability.manage'), h((req) => O.saveShift(B(req), req.user), 201));

@@ -40,6 +40,8 @@ class DatabaseSeeder {
     };
     await seedUser('admin@ashialogistics.com', 'Gyan Jaiswal', 'super_admin', 'ADMIN_PASSWORD', 'Admin@12345');
     await seedUser('viewer@ashialogistics.com', 'Read-only Viewer', 'viewer', 'VIEWER_PASSWORD', 'Viewer@12345');
+    // QA second approver (driver reinstatement is two-person: a different user from the one who suspended / requested). Outside production always; in production only when QA_APPROVER_PASSWORD is set.
+    if (!prod || process.env.QA_APPROVER_PASSWORD) await seedUser('qa.approver@ashialogistics.com', 'QA Approver (Operations Manager)', 'operations_manager', 'QA_APPROVER_PASSWORD', 'QaApprove@12345');
     if (process.env.SKIP_TARIFF_SEED !== '1') await DatabaseSeeder.seedTariffs();
     // Store::seedAll() (support/Store.js) fills dataset_records / dataset_meta from the Mock generators.
     let Store;
