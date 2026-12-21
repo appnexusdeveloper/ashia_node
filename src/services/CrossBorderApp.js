@@ -103,7 +103,7 @@ async function addVehiclePermit(tid, vid, b, files) {
   return (await vehiclePermits(tid, vid)).find((x) => x.id === row.id);
 }
 const DOC_IN = { passport: 'passport', visa: 'visa', licence_class: 'licence', licence: 'licence' }; const DOC_OUT = { passport: 'passport', visa: 'visa', licence: 'licence_class' };
-const driverDocRow = (r) => ({ id: r.id, document_type: DOC_OUT[r.doc_type] || r.doc_type, number: r.number, issuing_country: r.issuing_country || r.countries || null, licence_class: r.licence_class || null, expiry_date: ymd(r.expires_on), ...docStatus(r.expires_on, r.status) });
+const driverDocRow = (r) => ({ id: r.id, document_type: DOC_OUT[r.doc_type] || r.doc_type, number: require('./CrossBorderFlow').mask(r.number), issuing_country: r.issuing_country || r.countries || null, licence_class: r.licence_class || null, expiry_date: ymd(r.expires_on), ...docStatus(r.expires_on, r.status) });
 async function driverDocs(tid, did) {
   const [d] = await q('SELECT id FROM drivers WHERE id = :i AND transporter_id = :t', { i: did, t: tid }); if (!d) throw new ApiError(404, 'Driver not found.');
   return (await q('SELECT * FROM xb_driver_docs WHERE driver_id = :d AND transporter_id = :t ORDER BY expires_on', { d: did, t: tid })).map(driverDocRow);

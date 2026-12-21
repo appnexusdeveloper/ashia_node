@@ -52,7 +52,19 @@ async function myCompliance(tid) {
 async function review(kind, id, decision, reason) {
   const T = { corridor: 'xb_provider_corridors', vehicle_permit: 'xb_vehicle_permits', driver_doc: 'xb_driver_docs' }[kind]; if (!T) throw new HttpError(404, 'Unknown kind.');
   if (!['approve', 'reject'].includes(decision)) throw new HttpError(422, 'decision must be approve or reject.'); if (decision === 'reject' && String(reason || '').trim().length < 3) throw new HttpError(422, 'A reason is required to reject.');
-  const st = decision === 'approve' ? 'approved' : 'rejected'; await run(`UPDATE ${T} SET status = :s, updated_at = CURRENT_TIMESTAMP WHERE id = :i`, { s: st, i: id }); return { id: Number(id), status: st };
+  const st = decision === 'approve' ? 'approved' : 'rejected'; await run(`UPDATE ${T} SET status = :s, updated_at = CURRENT_TIMESTAMP WHERE id = :i`, { s: st, i: id }); if (kind === 'driver_doc') await run('UPDATE xb_driver_docs SET blocked_reason = :r WHERE id = :i', { r: decision === 'reject' ? String(reason).slice(0, 255) : null, i: id }); return { id: Number(id), status: st };
+}
+/** One list for Admin: vehicle permits / cross-border insurance and driver travel documents (passport, visa, licence class). Identity numbers stay masked; use revealDriverDoc for the full value (logged). */
+async function travelDocuments(status) {
+  const st = ['pending', 'approved', 'rejected'].includes(status) ? status : null; const w = st ? ' AND x.status = :s' : ''; const r = st ? { s: st } : {};
+  const vp = await q(`SELECT x.id, x.vehicle_id, x.transporter_id, x.number, x.countries, x.expires_on, x.status, x.created_at, x.file_ref, t.name AS type_name, v.plate, tr.name AS transporter_name FROM xb_vehicle_permits x JOIN xb_permit_types t ON t.id = x.permit_type_id LEFT JOIN vehicles v ON v.id = x.vehicle_id LEFT JOIN transporters tr ON tr.id = x.transporter_id WHERE 1=1${w} ORDER BY x.id DESC`, r);
+  const dd = await q(`SELECT x.id, x.driver_id, x.transporter_id, x.doc_type, x.number, x.countries, x.licence_class, x.expires_on, x.status, x.blocked_reason, x.created_at, x.file_ref, d.name AS driver_name, d.code AS driver_code, tr.name AS transporter_name FROM xb_driver_docs x LEFT JOIN drivers d ON d.id = x.driver_id LEFT JOIN transporters tr ON tr.id = x.transporter_id WHERE x.purged_at IS NULL${w} ORDER BY x.id DESC`, r);
+  const day = (v) => (v ? String(v).slice(0, 10) : null);
+  const rows = [
+    ...vp.map((x) => ({ kind: 'vehicle_permit', id: x.id, category: 'Vehicle permit / insurance', document: x.type_name, holder: `Vehicle ${x.plate || '#' + x.vehicle_id}`, transporter: x.transporter_name, number: x.number, countries: x.countries, expires_on: day(x.expires_on), status: x.status, has_file: !!x.file_ref, submitted_at: x.created_at })),
+    ...dd.map((x) => ({ kind: 'driver_doc', id: x.id, category: 'Driver travel document', document: x.doc_type === 'licence' && x.licence_class ? `Licence class ${x.licence_class}` : String(x.doc_type).replace(/^./, (c) => c.toUpperCase()), holder: `Driver ${x.driver_name || '#' + x.driver_id}${x.driver_code ? ' (' + x.driver_code + ')' : ''}`, transporter: x.transporter_name, number: F.mask(x.number), countries: x.countries, expires_on: day(x.expires_on), status: x.status, reason: x.blocked_reason || null, has_file: !!x.file_ref, submitted_at: x.created_at })),
+  ];
+  return rows.sort((a, b) => String(b.submitted_at).localeCompare(String(a.submitted_at)));
 }
 const pendingReview = async () => ({ corridors: await q("SELECT * FROM xb_provider_corridors WHERE status = 'pending'"), vehicle_permits: await q("SELECT * FROM xb_vehicle_permits WHERE status = 'pending'"), driver_docs: (await q("SELECT * FROM xb_driver_docs WHERE status = 'pending'")).map((d) => ({ ...d, number: F.mask(d.number) })) });
 /** Full identity number for an authorised reviewer; every view is logged (SRS 15). */
@@ -153,4 +165,4 @@ async function compare(bookingId) {
   return out.sort((a, b) => a.total_base - b.total_base);
 }
 const myPayouts = (tid) => St.myPayouts(tid);
-module.exports = { revealDriverDoc, declareCorridor, addProviderPermit, addVehiclePermit, addDriverDoc, addPartner, myCompliance, review, pendingReview, providerBlockers, resourceBlockers, offerLeg, respondLeg, assignResources, myLegs, recommend, invite, opportunities, submitQuote, compare, myPayouts };
+module.exports = { travelDocuments, revealDriverDoc, declareCorridor, addProviderPermit, addVehiclePermit, addDriverDoc, addPartner, myCompliance, review, pendingReview, providerBlockers, resourceBlockers, offerLeg, respondLeg, assignResources, myLegs, recommend, invite, opportunities, submitQuote, compare, myPayouts };

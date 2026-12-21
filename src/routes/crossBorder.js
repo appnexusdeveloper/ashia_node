@@ -90,6 +90,7 @@ r.get('/alerts', wrap(() => CT.alerts()));
 r.get('/bookings/:id/closure-blockers', wrap((req) => CT.closureBlockers(req.params.id)));
 r.post('/bookings/:id/close', P('admin'), wrap((req) => CT.closeBooking(req.params.id, req.user)));
 // provider compliance review, sourcing, assignment
+r.get('/travel-documents', wrap((req) => PR.travelDocuments(req.query.status)));
 r.get('/review/pending', wrap(() => PR.pendingReview()));
 r.post('/review/:kind/:id', P('admin'), wrap((req) => PR.review(req.params.kind, req.params.id, (req.body || {}).decision, (req.body || {}).reason)));
 r.get('/providers/:id/compliance', wrap((req) => PR.myCompliance(req.params.id)));
