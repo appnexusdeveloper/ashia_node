@@ -1,9 +1,9 @@
 <% layout('layouts/admin') %>
 <% section('title', screen.title) %>
-<% begin('content', __output) %>
+<% begin('content', __output) %><div data-own>
 <% const base = cur.base; const act = cur.rows.filter((r) => r.status === 'Active').length; %>
 <div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
-<div class="page-head"><div><h1><%= screen.title %></h1><p>One rule for every app: a domestic job is priced in its country's own currency; an international job in <%= cur.international.join(' / ') %>. Rates are "<%= base ? base.code : 'USD' %> per 1 unit", dated, and copied onto each invoice when it is issued.</p></div></div>
+<div class="page-head"><div><h1><%= typeof t === 'function' ? t('nav.screen.master.' + slug, screen.title) : screen.title %></h1><p>One rule for every app: a domestic job is priced in its country's own currency; an international job in <%= cur.international.join(' / ') %>. Rates are "<%= base ? base.code : 'USD' %> per 1 unit", dated, and copied onto each invoice when it is issued.</p></div></div>
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin:14px 0">
   <div class="card" style="padding:14px"><small>Base (reporting) currency</small><div style="font-size:24px;font-weight:800"><%= base ? base.code : '—' %></div><small><%= base ? base.name : 'Not set' %></small></div>
   <div class="card" style="padding:14px"><small>Active currencies</small><div style="font-size:24px;font-weight:800"><%= act %></div></div>
@@ -59,4 +59,5 @@
     var fd = new FormData(f); post('/admin/master/currencies/base', { code: b.getAttribute('data-base'), _token: fd.get('_token') }).then(function (x) { if (!x.ok) { out.style.color = '#c0392b'; out.textContent = x.j.message || 'Failed'; return; } location.reload(); }); }); });
 })();
 </script>
+</div>
 <% __output = end(__output) %>

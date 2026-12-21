@@ -1,0 +1,28 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %><div data-own>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= typeof t === 'function' ? t('nav.screen.master.' + slug, screen.title) : screen.title %></h1><p>Enable events, edit templates, preview and send a test. Variables allowed: <% for (const v of d.vars) { %><code>{{<%= v %>}}</code> <% } %></p></div></div>
+<div class="card" style="padding:12px;margin:12px 0;font-size:13px"><b>Email provider</b> (read-only; set in <code>.env</code>, secrets are never shown): mailer <b><%= d.provider.mailer %></b><% if (d.provider.mailer === 'smtp') { %> · host <b><%= d.provider.host || 'NOT SET' %></b> · password <%= d.provider.password_set ? 'set' : 'NOT SET' %><% } %> · from <b><%- d.provider.from.replace(/</g, '&lt;') %></b> · <span style="color:<%= d.provider.configured ? '#1e8e3e' : '#c0392b' %>"><%= d.provider.configured ? (d.provider.mailer === 'log' ? 'Log mode: emails are written to a log file, not delivered' : 'Configured') : 'Not configured: deliveries will fail' %></span></div>
+<%- csrf_field() %>
+<% for (const e of d.events) { %><div class="card" style="padding:12px;margin-bottom:10px" data-ev="<%= e.event_key %>">
+  <div style="display:flex;justify-content:space-between"><b><%= e.label %></b><label><input type="checkbox" data-f="enabled" <%= e.enabled ? 'checked' : '' %>> Enabled</label></div>
+  <input data-f="subject" value="<%= e.subject %>" style="width:100%;margin:6px 0"><textarea data-f="body" rows="3" style="width:100%"><%= e.body %></textarea>
+  <input data-f="recipients" value="<%= e.recipients || '' %>" placeholder="Extra recipients (comma separated emails)" style="width:100%;margin:6px 0">
+  <button class="btn primary" data-act="save">Save</button> <button class="btn" data-act="preview">Preview</button> <input data-f="to" placeholder="test@email" style="width:180px"> <button class="btn" data-act="test">Send test</button><div data-out style="margin-top:6px;font-size:13px;white-space:pre-wrap"></div></div><% } %>
+<h3>Delivery log</h3><div class="card" style="overflow:auto"><table class="tbl" style="width:100%"><thead><tr><th>When</th><th>Event</th><th>To</th><th>Subject</th><th>Status</th><th>Error</th></tr></thead><tbody>
+<% for (const l of d.logs) { %><tr><td><%= new Date(l.created_at).toISOString().replace('T', ' ').slice(0, 16) %></td><td><%= l.event_key || '—' %></td><td><%= l.to_email %></td><td><%= l.subject %></td><td style="color:<%= l.status === 'Sent' ? '#1e8e3e' : '#c0392b' %>"><%= l.status %></td><td><%= l.error || '' %></td></tr><% } %>
+<% if (!d.logs.length) { %><tr><td colspan="6" style="text-align:center;padding:16px;color:#6b7a90">No emails sent yet.</td></tr><% } %></tbody></table></div>
+<script>
+function mcPost(url, body) { var p = new URLSearchParams(); Object.keys(body).forEach(function (k) { p.append(k, body[k]); }); return fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: p.toString() }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); }); }
+var MC_TOKEN = document.querySelector('input[name=_token]').value;
+</script>
+<script>
+document.querySelectorAll('[data-ev]').forEach(function (c) { var k = c.getAttribute('data-ev'), out = c.querySelector('[data-out]');
+  function val() { return { subject: c.querySelector('[data-f=subject]').value, body: c.querySelector('[data-f=body]').value, recipients: c.querySelector('[data-f=recipients]').value, enabled: c.querySelector('[data-f=enabled]').checked, to: c.querySelector('[data-f=to]').value, _token: MC_TOKEN }; }
+  c.querySelectorAll('[data-act]').forEach(function (b) { b.onclick = function () { var a = b.getAttribute('data-act'); out.style.color = '#333'; out.textContent = 'Working…';
+    mcPost('/admin/master/notifications/' + k + '/' + a, val()).then(function (x) { if (!x.ok) { out.style.color = '#c0392b'; out.textContent = x.j.message || 'Failed'; return; }
+      if (a === 'preview') out.textContent = x.j.subject + '\n\n' + x.j.body; else if (a === 'test') { out.style.color = x.j.sent ? '#1e8e3e' : '#c0392b'; out.textContent = x.j.sent ? 'Accepted by the ' + x.j.mailer + ' mailer. (log mode does not deliver)' : 'FAILED: ' + x.j.error; } else { out.style.color = '#1e8e3e'; out.textContent = 'Saved.'; } }); }; }); });
+</script>
+</div>
+<% __output = end(__output) %>

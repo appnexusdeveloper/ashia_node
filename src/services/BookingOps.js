@@ -90,11 +90,14 @@ S.customerProfile = async (id) => {
 };
 /** Eligible fleet: Active + KYC-approved transporters, verified/available vehicles that fit the load, verified/available drivers. */
 S.fleet = async (qs = {}) => {
-  const cap = num(qs.capacity, 0); const tr = await rows("SELECT id, code, name FROM transporters WHERE deleted_at IS NULL AND status = 'Active' AND kyc_status = 'Approved' AND onboarding_status = 'Approved' ORDER BY name");
+  const cap = num(qs.capacity, 0); let tr = await rows("SELECT id, code, name FROM transporters WHERE deleted_at IS NULL AND status = 'Active' AND kyc_status = 'Approved' AND onboarding_status = 'Approved' ORDER BY name");
+  // Master Data > Partner Options by Country: when the country has partner rules, only eligible active partners are offered
+  try { const MI = require('./MasterItems'); if (qs.country && await MI.hasPartnerRules(qs.country)) { const ok = new Set((await MI.eligiblePartners({ country: qs.country, service: qs.service, mode: qs.mode })).map((p) => String(p.partner_id))); tr = tr.filter((x) => ok.has(String(x.id))); } } catch (e) { /* master data unavailable: no restriction */ }
   let vs = await rows("SELECT id, plate, type, transporter_id, capacity FROM vehicles WHERE deleted_at IS NULL AND status = 'Available' AND verification_status = 'Verified' ORDER BY plate").catch(async () => rows("SELECT id, plate, type, transporter_id FROM vehicles WHERE deleted_at IS NULL AND status = 'Available' AND verification_status = 'Verified' ORDER BY plate"));
   if (cap > 0 && vs.length && 'capacity' in vs[0]) vs = vs.filter((v) => v.capacity === null || num(v.capacity) >= cap);
   if (qs.vehicle_type) { const t = String(qs.vehicle_type).toLowerCase(); const m = vs.filter((v) => String(v.type || '').toLowerCase().includes(t)); if (m.length) vs = m; }
   if (qs.transporter_id) vs = vs.filter((v) => String(v.transporter_id) === String(qs.transporter_id));
+  if (qs.country && tr.length >= 0) { const allowed = new Set(tr.map((x) => String(x.id))); try { if (await require('./MasterItems').hasPartnerRules(qs.country)) vs = vs.filter((v) => allowed.has(String(v.transporter_id))); } catch (e) { /* no restriction */ } }
   let dr = await rows("SELECT id, code, name, transporter_id FROM drivers WHERE deleted_at IS NULL AND status = 'Available' AND verification_status = 'Verified' ORDER BY name");
   if (qs.transporter_id) dr = dr.filter((d) => !d.transporter_id || String(d.transporter_id) === String(qs.transporter_id));
   return { transporters: tr, vehicles: vs, drivers: dr };
@@ -236,6 +239,11 @@ async function requiredDocs(b, cargo, tr, addr, t) {
     if (cargo.permit_required) add('Route Permit', true);
     if (cargo.insurance_required) add('Insurance Certificate', false);
   }
+  // Master Data > Document Types: mandatory documents whose country / service / mode / cargo-classification scope matches this booking
+  try {
+    const dest = (addr.Delivery && addr.Delivery.country) || (addr.Pickup && addr.Pickup.country) || 'CM';
+    for (const d of await require('./MasterItems').requiredDocuments({ country: dest, service: b.booking_type || b.service, mode: b.transport_mode, cargo: cargo && cargo.category, date: b.pickup_date })) if (d.mandatory) add(d.name, d.verification);
+  } catch (e) { /* master data unavailable: keep built-in rules */ }
   return req;
 }
 async function assess(id, t) {
@@ -248,6 +256,14 @@ async function assess(id, t) {
     for (const d of await rows("SELECT doc_type, status FROM freight_documents WHERE owner_type = 'booking' AND owner_id = :id AND deleted_at IS NULL", { id }, t)) docs.push({ doc_type: FD[d.doc_type] || d.doc_type, status: /^(approved|verified|accepted)$/i.test(d.status) ? 'Verified' : d.status });
   } const ex = js(cargo && cargo.extra) || {}; const req = kind === 'freight' ? await requiredDocs(b, cargo, tr, addr, t) : [];
   const missing = [];
+  try {   // System Settings > Booking Rules (0 = off)
+    const SS = require('./SystemSettings'); const minKg = Number(await SS.get('booking.min_weight_kg')) || 0; const wkg = cargo && num(cargo.weight) > 0 ? weightKg(cargo.weight, cargo.weight_unit) : num(b.weight_kg);
+    if (minKg > 0 && wkg > 0 && wkg < minKg) missing.push('Cargo weight is below the minimum of ' + minKg + ' kg.');
+    const adv = Number(await SS.get('booking.max_advance_days')) || 0; if (adv > 0 && b.pickup_date && new Date(b.pickup_date) > new Date(Date.now() + adv * 86400000)) missing.push('Pickup date is more than ' + adv + ' days ahead.');
+  } catch (e) { /* settings unavailable */ }
+  try {   // Master Data geography: the state/region must belong to the selected country
+    const G = require('./GeoMaster'); for (const k of ['Pickup', 'Delivery']) { const x = addr[k]; if (x && x.country && x.state && !Object.keys(C.GEO[x.country] || {}).includes(x.state)) { try { await G.validate({ country: x.country, state: x.state }); } catch (e) { if (e.status === 422 && /State/.test(e.message)) missing.push(k + ' state/region does not belong to ' + x.country + '.'); } } }
+  } catch (e) { /* geography unavailable */ }
   const cu = await one('SELECT status, kyc_status FROM customers WHERE id = :id', { id: b.customer_id }, t); if (!cu || cu.status !== 'Active') missing.push('Customer account is not active.');
   if (kind === 'warehousing') {
     const w = ex.warehouse || {}; const st = ex.storage || {};
@@ -403,7 +419,7 @@ S.get = async (id, c) => {
   if (lq) b.quotation_status_text = FSY.quoteLabel(lq.status);
   { const cs = FSY.customerStatus(b, lq); b.customer_status = cs.label; b.customer_status_key = cs.key; b.customer_status_text = cs.text; }
   const qo = QUOTE_ONLY_SERVICES.includes(b.service);   // project / hazardous / bulk: the kg and package count are server-derived, so staff do not see them
-  return {
+  const detail = {
     booking: qo ? { ...b, weight_kg: null, total_weight: null } : b, service_kind: qo ? 'quote_only' : kind, service_details: serviceDetails(kind, b, a, curPrice), addresses: addr, cargo: a.cargo ? { ...a.cargo, extra: js(a.cargo.extra), ...(qo ? { weight: null, weight_kg: null, quantity: null, total_packages: null } : {}) } : null, transport: trn, fleet,
     pricing: await (async () => { const pl = await rows('SELECT * FROM booking_pricing WHERE booking_id = :id ORDER BY version DESC', { id }); const q = pl.some((p) => p.quotation_id) ? await one('SELECT lines FROM quotations WHERE id = :q', { q: pl.find((p) => p.quotation_id).quotation_id }) : null; const li = q ? (js(q.lines) || {}).line_items || [] : []; return pl.map((p) => ({ ...p, line_items: p.quotation_id && p.is_current ? li : undefined })); })(), documents: docsAll,
     services: await rows('SELECT code, name, amount, currency, rule, note FROM booking_services WHERE booking_id = :id ORDER BY id', { id }).catch(() => []),
@@ -420,9 +436,15 @@ S.get = async (id, c) => {
       modify: w && ['Approved', 'Confirmed', 'Shipment Created'].includes(st), cancel: w && !['Cancelled', 'Closed', 'Rejected', 'Modification Requested', 'Modification Pending Approval', 'Cancellation Requested', 'Cancellation Pending Approval'].includes(st),
       remark: w, upload: w && !['Cancelled', 'Closed'].includes(st), verifyDocs: w && isApprover(user), close: w && ['Rejected', 'Shipment Created'].includes(st), decideChange: isApprover(user),
     },
-    trip_stage: await (async () => { const o = smartFlow ? await one('SELECT booking_status FROM booking_offers WHERE booking_id = :id', { id }) : null; const L = { VEHICLE_ASSIGNED: 'Vehicle assigned', DRIVER_ASSIGNED: 'Driver assigned', PICKED_UP: 'Picked up', IN_TRANSIT: 'In transit', DELIVERED: 'Delivered', COMPLETED: 'Completed' }; return o && L[o.booking_status] ? L[o.booking_status] : null; })(),   // separate from bookings.status, which stays Confirmed
+    delivery_record: await (async () => { const r = await one("SELECT r.data, r.created_at FROM driver_records r JOIN dispatches d ON d.id = r.dispatch_id JOIN shipments s ON s.id = d.shipment_id WHERE s.booking_id = :id AND r.kind = 'unloading' ORDER BY r.id DESC LIMIT 1", { id }).catch(() => null); if (!r) return null; let x = {}; try { x = typeof r.data === 'string' ? JSON.parse(r.data) : r.data || {}; } catch (e) { x = {}; } return { delivered_quantity: x.delivered_quantity != null ? Number(x.delivered_quantity) : null, condition: x.condition || null, recorded_at: r.created_at }; })(),   // what the driver recorded at unloading
+    trip_stage: await (async () => { const o = smartFlow ? await one('SELECT booking_status FROM booking_offers WHERE booking_id = :id', { id }) : null; const L = { VEHICLE_ASSIGNED: 'Vehicle assigned', DRIVER_ASSIGNED: 'Driver assigned', PICKED_UP: 'Picked up', IN_TRANSIT: 'In transit', DELIVERED: 'Delivered, POD pending validation', COMPLETED: 'Completed' }; if (o && o.booking_status === 'IN_TRANSIT') { const ds = await one("SELECT r.status FROM driver_records r JOIN dispatches d ON d.id = r.dispatch_id JOIN shipments s ON s.id = d.shipment_id WHERE s.booking_id = :id AND r.kind = 'state' ORDER BY r.id DESC LIMIT 1", { id }).catch(() => null); if (ds && ds.status === 'at_delivery') return 'At delivery'; }   // the driver reached the delivery point (the offer has no such step)
+    return o && L[o.booking_status] ? L[o.booking_status] : null; })(),   // separate from bookings.status, which stays Confirmed
     approval_level: level, level2_required: level >= 2, ...(await (async () => { const g = await require('./Wallets').gate(id); return { payment_required: g.required, balance_due: g.balance_due, on_credit: g.on_credit, payment_gate_reason: g.blocked ? g.reason : null, payment_gate_enforced: require('./Wallets').enforced() }; })()),
   };
+  // one wording for a delivered booking: the lifecycle status stays as is, the label shown to staff follows the trip
+  detail.display_status = ['Delivered, POD pending validation', 'Completed'].includes(detail.trip_stage) ? detail.trip_stage : (detail.booking && detail.booking.status) || null;
+  detail.lifecycle_status = detail.booking && detail.booking.status;
+  return detail;
 };
 
 // ───────────── customer resolution (no duplicates; new customers only by authorised roles)
@@ -608,7 +630,10 @@ S.sendForApproval = async (id, b, c) => {
   needWrite(c);
   return sq.transaction(async (t) => {
     const cur = await mustBook(id, t); const a = await assess(id, t); if (a.missing.length) throw err(422, 'The booking is incomplete and cannot be sent for approval.', { missing: a.missing });
-    const total = (await one('SELECT total FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true }, t)).total; const lv = level({ booking_type: cur.booking_type || 'Domestic Freight' }, total);
+    if (cur.status !== 'Under Review') throw err(409, `Only a booking that is Under Review can be sent for approval (this one is "${cur.status}").`);
+    const pr = await one('SELECT total FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true }, t);
+    if (!pr || !(Number(pr.total) > 0)) throw err(422, 'This booking has no price yet. Price the quotation first (Pricing > Quotation approval), then send the booking for approval.', { missing: ['price'] });
+    const total = pr.total; const lv = level({ booking_type: cur.booking_type || 'Domestic Freight' }, total);
     await move(t, cur, 'Pending Approval', c, { action: 'Sent for approval', remarks: lv >= 2 ? 'Level 2 (super admin) approval required' : (b && b.message), patch: { approval_status: 'Pending', approval_level: lv } }); return { id, status: 'Pending Approval', approval_level: lv };
   });
 };
@@ -666,6 +691,7 @@ S.generateReference = async (id, b, c) => {
 };
 S.confirm = async (id, b, c) => {
   const user = needWrite(c); if (!isApprover(user)) throw err(403, 'Only a super admin or operations manager can confirm bookings.');
+  await require('./Wallets').assertPaid(id);   // payment is required before a booking can be confirmed (unless on credit)
   const out = await sq.transaction(async (t) => {
     const cur = await mustBook(id, t); const a = await assess(id, t); if (a.missing.length) throw err(422, 'The booking no longer passes validation.', { missing: a.missing });
     const patch = {}; if (!cur.booking_reference) patch.booking_reference = await genRef(t, cur);
@@ -702,6 +728,7 @@ S.linkShipment = async (t, bookingId, shipmentNumber, c) => {
   let cur = await mustBook(bookingId, t);
   if (cur.status === 'Approved') { const patch = {}; if (!cur.booking_reference) patch.booking_reference = await genRef(t, cur); cur = await move(t, cur, 'Confirmed', c, { action: 'Booking confirmed (shipment created)', remarks: shipmentNumber, patch }); }
   if (cur.status === 'Confirmed') await move(t, cur, 'Shipment Created', c, { action: 'Shipment created', remarks: shipmentNumber });
+  setImmediate(() => { try { require('./CrossBorderFlow').afterShipmentCreated(bookingId, shipmentNumber).catch((e) => console.error('[xb] plan failed:', e.message)); } catch (e) { /* cross-border optional */ } });   // cross-border: legs, filings, consignment note
 };
 S.shipments = async (id) => { await mustBook(id); return rows('SELECT id, number, status, origin, destination, transporter_id, vehicle_id, driver_id, created_at FROM shipments WHERE booking_id = :id AND deleted_at IS NULL', { id }); };
 S.close = async (id, b, c) => { needWrite(c); return sq.transaction(async (t) => { const cur = await mustBook(id, t); await move(t, cur, 'Closed', c, { action: 'Booking closed', remarks: b && b.remarks }); return { id, status: 'Closed' }; }); };

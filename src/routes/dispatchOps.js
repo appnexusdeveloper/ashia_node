@@ -8,7 +8,7 @@ const Ship = require('../services/ShipmentOps');
 const r = express.Router();
 const ctx = (req) => ({ user: req.user, ip: req.ip });
 const body = (req) => req.body || {};
-const wrap = (fn, status = 200) => async (req, res) => { try { const data = await fn(req); if (!res.headersSent) res.status(status).json({ success: true, data }); } catch (e) { const s = e.status || 500; if (s >= 500) console.error('[dispatch]', e); res.status(s).json({ success: false, message: s >= 500 ? 'Unexpected server error.' : e.message, errors: e.errors || undefined }); } };
+const wrap = (fn, status = 200) => async (req, res) => { try { const data = await fn(req); if (!res.headersSent) res.status(status).json({ success: true, data }); } catch (e) { const s = e.status || 500; if (s >= 500) console.error('[dispatch]', e); res.status(s).json({ success: false, message: s >= 500 ? 'Unexpected server error.' : e.message, code: e.code && typeof e.code === 'string' && /^[a-z_]+$/.test(e.code) ? e.code : undefined, errors: e.errors || undefined }); } };
 const file = (req, res, next) => { req.file = (req.files || []).find((f) => f.fieldname === 'file') || null; next(); };
 const view = (req, res, next) => Access.can(req.user, 'dispatch') ? next() : res.status(403).json({ success: false, message: 'You do not have access to this module.' });
 r.use(auth, portalAccess, view);

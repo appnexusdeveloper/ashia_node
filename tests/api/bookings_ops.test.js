@@ -155,7 +155,7 @@ test('review → information request → approval → confirmation → one shipm
   assert.equal((await api('GET', `/${id}`)).d.booking.approval_status, 'Information Required');
   assert.equal((await api('PATCH', `/${id}`, { delivery: { phone: '+237699999999' } })).d.status, 'Under Review', 'edit returns to review and resolves the request');
   assert.equal((await api('GET', `/${id}`)).d.reviews.find((x) => x.kind === 'info_request').status, 'Resolved');
-  assert.equal((await api('POST', `/${id}/send-for-approval`, {})).d.status, 'Pending Approval');
+  { const sa = await api('POST', `/${id}/send-for-approval`, {}); assert.equal(sa.d && sa.d.status, 'Pending Approval', JSON.stringify(sa.j)); }
   assert.equal((await api('GET', '/pending-approval')).d.rows.some((x) => x.id === id), true);
   assert.ok((await api('GET', '/approval-dashboard')).d.pending >= 1);
   // authorisation: dispatcher cannot approve, ops manager can (level 1)
@@ -220,7 +220,7 @@ test('international booking: required fields, country-driven documents, customs 
   await models.sequelize.query("INSERT INTO document_rules (jurisdiction, direction, doc_type, action, active, created_at, updated_at) VALUES ('France','import','Certificate of Origin','require',1,datetime('now'),datetime('now'))");
   assert.match((await api('POST', `/${id}/send-for-approval`, {})).j.errors.missing.join(' '), /Certificate of Origin/);
   for (const t of ['Commercial Invoice', 'Packing List', 'Bill of Lading', 'Certificate of Origin']) assert.equal((await up(id, t)).s, 201);
-  assert.equal((await api('POST', `/${id}/send-for-approval`, {})).d.status, 'Pending Approval'); assert.equal((await api('POST', `/${id}/approve`, {})).s, 200);
+  { const sa = await api('POST', `/${id}/send-for-approval`, {}); assert.equal(sa.d && sa.d.status, 'Pending Approval', JSON.stringify(sa.j)); } assert.equal((await api('POST', `/${id}/approve`, {})).s, 200);
   assert.equal((await api('GET', '/international')).d.rows.some((x) => x.id === id), true); assert.equal((await api('GET', '/domestic')).d.rows.some((x) => x.id === id), false);
 });
 

@@ -33,8 +33,8 @@ test('partner: company name kept, address fields stored, lanes, loads hidden unt
   const lanes = await api('PUT', '/partner/coverage/routes', { token, body: { preferred_lanes: [{ origin_city: 'Delhi', destination_city: 'Mumbai', both_ways: true }] } });
   assert.equal(lanes.status, 200, JSON.stringify(lanes.body)); assert.equal(lanes.body.data.preferred_lanes[0].destination_city, 'Mumbai');
   assert.equal((await api('PUT', '/partner/coverage/routes', { token, body: { preferred_lanes: [{ origin_city: 'Delhi' }] } })).status, 422);
-  const opp = await api('GET', '/partner/opportunities', { token }); assert.equal(opp.status, 200, JSON.stringify(opp.body));
-  const items = opp.body.data.items || opp.body.data; assert.equal(items.length, 0, 'pending partner sees no loads');
+  const opp = await api('GET', '/partner/opportunities', { token });   // a partner that is not yet approved sees no loads: the server answers 403 PARTNER_NOT_ACTIVE
+  assert.equal(opp.status, 403, JSON.stringify(opp.body)); assert.equal(opp.body.error.code, 'PARTNER_NOT_ACTIVE');
   const bt = await api('GET', '/master/business-types?country=IN'); assert.ok(bt.body.data.some((x) => x.name === 'LLP') && !bt.body.data.some((x) => x.name.includes('SARL')));
   assert.ok((await api('GET', '/master/business-types?country=CM')).body.data.some((x) => x.name.includes('SARL')));
 });
@@ -44,14 +44,14 @@ test('partner: India company fields, services fields, documents per country, wiz
   assert.equal(r.status, 201, JSON.stringify(r.body)); const token = r.body.data.access_token;
   await models.sequelize.query('UPDATE app_accounts SET phone_verified_at=:t WHERE id=:i', { replacements: { t: new Date(), i: r.body.data.user.id } });
   let st = await api('GET', '/partner/review-status', { token }); assert.equal(st.body.data.next_step, 'type'); assert.equal(st.body.data.last_completed_step, null);
-  assert.equal((await api('PUT', '/partner/onboarding/type', { token, body: { type: 'transport_company' } })).status < 300, true);
+  assert.equal((await api('PUT', '/partner/onboarding/type', { token, body: { partner_type: 'transport_company' } })).status < 300, true);
   const co = { name: 'Delhi Road Line', business_type: 'partnership', registration_number: 'LLPIN-1', gst_number: '09AADFD7718M1Z3', pan_number: 'AADFD7718M', alternate_phone: `+919877665540`, years_of_experience: 12, website: 'https://delhiroadline.in', tax_id: 'AADFD7718M' };
   assert.equal((await api('PUT', '/partner/onboarding/company', { token, body: { ...co, gst_number: '123' } })).status, 422);
   assert.equal((await api('PUT', '/partner/onboarding/company', { token, body: { ...co, pan_number: 'bad' } })).status, 422);
   const c = await api('PUT', '/partner/onboarding/company', { token, body: co }); assert.equal(c.status, 200, JSON.stringify(c.body)); assert.equal(c.body.data.gst_number, '09AADFD7718M1Z3'); assert.equal(c.body.data.years_of_experience, 12);
   await api('PUT', '/partner/onboarding/address', { token, body: { address_line: 'Plot B-102', building: 'Sector 64', landmark: 'Near Metro', postal_code: '201309', city: 'Noida', state: 'Uttar Pradesh', country: 'India', phone: `+917${stamp}00`, lat: 28.62, lng: 77.38 } });
   assert.equal((await api('PUT', '/partner/onboarding/services', { token, body: { services: ['road_freight'], vehicle_types: ['nope'] } })).status, 422);
-  const sv = await api('PUT', '/partner/onboarding/services', { token, body: { services: ['road_freight'], service_areas: ['Delhi NCR', 'Maharashtra'], operating_locations: ['New Delhi', 'Mumbai'], vehicle_types: ['pickup', 'van'], capacity_tonnes: 120, fleet_size: 6, preferred_lanes: [{ origin_city: 'Delhi', destination_city: 'Mumbai', both_ways: true }] } });
+  const sv = await api('PUT', '/partner/onboarding/services', { token, body: { services: ['general_cargo'], service_areas: ['Delhi NCR', 'Maharashtra'], operating_locations: ['New Delhi', 'Mumbai'], vehicle_types: ['pickup', 'van'], capacity_tonnes: 120, fleet_size: 6, preferred_lanes: [{ origin_city: 'Delhi', destination_city: 'Mumbai', both_ways: true }] } });
   assert.equal(sv.status, 200, JSON.stringify(sv.body)); assert.deepEqual(sv.body.data.vehicle_types, ['pickup', 'van']); assert.equal(sv.body.data.capacity_tonnes, 120);
   st = await api('GET', '/partner/review-status', { token }); assert.equal(st.body.data.last_completed_step, 'services'); assert.equal(st.body.data.next_step, 'documents'); assert.equal(st.body.data.step_number, 5);
   const pr = await api('GET', '/partner/onboarding', { token }); assert.equal(pr.body.data.next_step, 'documents');

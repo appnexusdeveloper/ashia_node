@@ -339,15 +339,59 @@ module.exports = {
     const cnt = async (t, extra = '') => Number((await one(`SELECT COUNT(*) n FROM ${t} WHERE ${where} ${extra}`, r)).n);
     const out = (await one('SELECT COALESCE(SUM(amount-paid),0) o FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount>paid', { c: c.id })).o;
     const lim = 'ORDER BY id DESC LIMIT 5';
+    // pending payments = only money that can actually be paid now, per currency: (a) unpaid invoice balances, (b) unpaid bookings with an ACCEPTED quote and no invoice yet (Waiting For Payment).
+    // Submitted / Under Review / Pending Approval / Additional Information Required bookings and zero amounts are excluded.
+    const unpaidByCur = {};
+    for (const x of await q("SELECT UPPER(COALESCE(NULLIF(currency,''),'XAF')) cur, SUM(amount-paid) s FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount>paid GROUP BY 1", { c: c.id })) if (Number(x.s) > 0) unpaidByCur[x.cur] = Number(x.s);
+    for (const x of await q(`SELECT UPPER(COALESCE(NULLIF(t.currency,''),NULLIF(b.currency,''),'XAF')) cur, SUM(t.amount) s FROM quotations t JOIN bookings b ON b.id=t.booking_id WHERE b.customer_id=:c AND b.deleted_at IS NULL AND t.deleted_at IS NULL AND t.status='Accepted' AND t.amount>0 AND COALESCE(b.payment_status,'Unpaid')='Unpaid' AND b.status NOT IN ('Cancelled','Rejected','Draft') AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.booking_id=b.id AND i.deleted_at IS NULL) GROUP BY 1`, { c: c.id }).catch(() => [])) if (Number(x.s) > 0) unpaidByCur[x.cur] = (unpaidByCur[x.cur] || 0) + Number(x.s);
+    const PENDING_B = ['Submitted', 'Pending', 'Under Review', 'Pending Approval', 'Additional Information Required', 'Info Requested'];
+    const CONFIRMED_B = ['Approved', 'Confirmed', 'Shipment Created'];
+    const CANCELLED_B = ['Cancelled', 'Rejected'];
     ok(res, {
       cards: {
-        total_bookings: await cnt('bookings'), pending_bookings: await cnt('bookings', "AND status IN ('Pending','Info Requested')"), confirmed_bookings: await cnt('bookings', "AND status IN ('Approved','Confirmed')"),
-        active_shipments: await cnt('shipments', "AND status NOT IN ('Delivered','Cancelled')"), in_transit: await cnt('shipments', "AND status='In Transit'"), delivered: await cnt('shipments', "AND status='Delivered'"),
-        cancelled: (await cnt('shipments', "AND status='Cancelled'")) + (await cnt('bookings', "AND status='Cancelled'")), pending_payments: Number(out),
+        total_bookings: await cnt('bookings'),
+        // pending = awaiting an admin decision; confirmed = accepted/in fulfilment; cancelled = Cancelled/Rejected; other = anything else (Draft, Completed...) so the cards always add up
+        pending_bookings: await cnt('bookings', `AND status IN (${PENDING_B.map((s) => `'${s}'`).join(',')})`),
+        confirmed_bookings: await cnt('bookings', `AND status IN (${CONFIRMED_B.map((s) => `'${s}'`).join(',')})`),
+        cancelled_bookings: await cnt('bookings', `AND status IN (${CANCELLED_B.map((s) => `'${s}'`).join(',')})`),
+        other_bookings: await cnt('bookings', `AND status NOT IN (${[...PENDING_B, ...CONFIRMED_B, ...CANCELLED_B].map((s) => `'${s}'`).join(',')})`),
+        pending_payments_by_currency: unpaidByCur,
+        active_shipments: await cnt('shipments', "AND status NOT IN ('Delivered','Cancelled')"), in_transit: await cnt('shipments', `AND status IN (${require('../../support/ShipmentStages').sqlList(require('../../support/ShipmentStages').IN_TRANSIT)})`), delivered: await cnt('shipments', "AND status='Delivered'"),
+        cancelled: (await cnt('shipments', "AND status='Cancelled'")) + (await cnt('bookings', "AND status='Cancelled'")), pending_payments: Number(out), // legacy single figure (unpaid invoices); use pending_payments_by_currency
       },
       recent_bookings: await q(`SELECT id, number, service, origin, destination, status, created_at FROM bookings WHERE ${where} ${lim}`, r),
-      recent_shipments: await q(`SELECT id, number, origin, destination, status, current_location, eta FROM shipments WHERE ${where} ${lim}`, r),
-      upcoming_pickups: await q("SELECT number, origin, pickup_date FROM bookings WHERE customer_id=:c AND deleted_at IS NULL AND pickup_date >= :d AND status NOT IN ('Cancelled','Rejected') ORDER BY pickup_date LIMIT 5", { c: c.id, d: today() }),
+      recent_shipments: (await q(`SELECT id, number, origin, destination, status, current_location, eta FROM shipments WHERE ${where} ${lim}`, r)).map((x) => {
+        const m = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/.exec(String(x.current_location || ''));   // raw "lat, lng" -> separate fields, never shown as the place name
+        return { ...x, status_key: require('../../support/ShipmentStages').key(x.status), current_location: m ? null : x.current_location, last_known_lat: m ? Number(m[1]) : null, last_known_lng: m ? Number(m[2]) : null };
+      }),
+      // upcoming = confirmed booking whose shipment has NOT been picked up yet (no shipment yet, or still Created / Confirmed / Pending / Pending Pickup).
+      // pickup_type: "scheduled" once a pickup date is set on the shipment or a driver/transporter is dispatched; otherwise the date is only the customer's "preferred" one.
+      ...(String(req.query.debug || '') === '1' ? { upcoming_pickups_debug: await (async () => {
+        // every Approved / Confirmed / Shipment Created booking with "included" or the exact reason it is left out of upcoming_pickups
+        const PRE = ['Draft', 'Created', 'Confirmed', 'Pending', 'Pending Pickup']; const td = String(today()).slice(0, 10);
+        const bs = await q(`SELECT id, number, status, pickup_date FROM bookings WHERE customer_id=:c AND deleted_at IS NULL AND status IN (${CONFIRMED_B.map((x) => `'${x}'`).join(',')}) ORDER BY id`, { c: c.id });
+        const out = [];
+        for (const b of bs) {
+          const sh = await q('SELECT s.id, s.number, s.status, s.pickup_date, (SELECT COUNT(*) FROM dispatches d WHERE d.shipment_id = s.id) dispatches FROM shipments s WHERE s.booking_id=:b AND s.deleted_at IS NULL', { b: b.id });
+          const moved = sh.find((x) => !PRE.concat('Cancelled').includes(x.status)); const first = sh[0];
+          const date = String((first && first.pickup_date) || b.pickup_date || '').slice(0, 10);
+          let reason = 'included';
+          if (moved) reason = `excluded: shipment ${moved.number} already ${moved.status} (picked up or beyond)`;
+          else if (sh.length && !sh.some((x) => PRE.includes(x.status))) reason = 'excluded: only cancelled shipments';
+          else if (!date) reason = 'excluded: no pickup date';
+          else if (date < td) reason = `excluded: pickup date ${date} is in the past`;
+          out.push({ booking: b.number, booking_status: b.status, booking_pickup_date: b.pickup_date, shipments: sh.map((x) => ({ number: x.number, status: x.status, pickup_date: x.pickup_date, dispatches: Number(x.dispatches) })), result: reason });
+        }
+        return out;
+      })() } : {}),
+      upcoming_pickups: (await q(`SELECT b.number, b.origin, b.status, COALESCE(s.pickup_date, b.pickup_date) pickup_date,
+          CASE WHEN s.pickup_date IS NOT NULL OR EXISTS (SELECT 1 FROM dispatches d WHERE d.shipment_id = s.id) THEN 'scheduled' ELSE 'preferred' END pickup_type
+        FROM bookings b LEFT JOIN shipments s ON s.booking_id = b.id AND s.deleted_at IS NULL
+        WHERE b.customer_id=:c AND b.deleted_at IS NULL AND b.status IN (${CONFIRMED_B.map((x) => `'${x}'`).join(',')})
+          AND COALESCE(s.pickup_date, b.pickup_date) >= :d
+          AND (s.id IS NULL OR s.status IN ('Draft','Created','Confirmed','Pending','Pending Pickup'))
+          AND NOT EXISTS (SELECT 1 FROM shipments s2 WHERE s2.booking_id = b.id AND s2.deleted_at IS NULL AND s2.status NOT IN ('Draft','Created','Confirmed','Pending','Pending Pickup','Cancelled'))
+        ORDER BY COALESCE(s.pickup_date, b.pickup_date), b.number LIMIT 5`, { c: c.id, d: today() })).map((x) => ({ number: x.number, origin: x.origin, pickup_date: x.pickup_date, booking_status: x.status, pickup_type: x.pickup_type })),
       notifications: await q('SELECT id, title, body, created_at, read_at FROM notifications WHERE customer_id=:c ORDER BY id DESC LIMIT 5', { c: c.id }),
       payments: await q('SELECT id, number, amount, paid FROM invoices WHERE customer_id=:c AND deleted_at IS NULL ORDER BY id DESC LIMIT 5', { c: c.id }),
     });

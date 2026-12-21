@@ -409,7 +409,10 @@ class ExecutiveDashboard {
     const risk = await this.ships().whereIn('status', LIVE).whereNotNull('eta').where('eta >= ?', fmtDate(today())).where('eta <= ?', fmtDate(today().add(1, 'day'))).count();
     const late = await this.ships().whereIn('status', LIVE).whereNotNull('eta').where('eta < ?', fmtDate(today())).count();
     const sum = (l) => l.reduce((a, k) => a + n(by[k]), 0);   // lifecycle statuses fold into the dashboard's four buckets
-    return { 'In Transit': sum(['In Transit','Dispatched','Arrived at Hub','Out for Delivery','Delivery Attempted']), Delivered: n(by.Delivered), Delayed: n(by.Delayed) + late, 'At Risk': risk, Pending: sum(['Pending','Draft','Created','Confirmed','Pending Pickup','Picked Up','On Hold']) };
+    const IT = ['In Transit','Dispatched','Arrived at Hub','Out for Delivery','Delivery Attempted']; const PE = ['Pending','Draft','Created','Confirmed','Pending Pickup','Picked Up','On Hold'];
+    const known = new Set([...IT, ...PE, 'Delivered', 'Delayed']);
+    const other = Object.keys(by).filter((k) => !known.has(k)).reduce((a, k) => a + n(by[k]), 0);   // Cancelled, Returned, Failed...
+    return { 'In Transit': sum(IT), Delivered: n(by.Delivered), Delayed: n(by.Delayed) + late, 'At Risk': risk, Pending: sum(PE), Other: other };
   }
 
   /** @return list of [label, share %, colour, count] */
@@ -599,13 +602,18 @@ class ExecutiveDashboard {
     const rows = await this.ships().join('LEFT JOIN customers ON customers.id = shipments.customer_id')
       .rows(`shipments.id, shipments.number, shipments.origin, shipments.destination, shipments.service, shipments.status, ${dialect() === 'sqlite' ? 'shipments.eta' : 'CAST(shipments.eta AS TEXT)'} AS eta, customers.name AS customer_name`,
         { order: 'shipments.created_at DESC, shipments.id DESC', limit: 5 });
-    return rows.map((s) => [s.number, s.customer_name || '—', s.origin + ' → ' + s.destination, s.service, s.status, s.eta ? toDay(s.eta).format('MMM DD, YYYY') : '—']);
+    return rows.map((s) => { const row = [s.number, s.customer_name || '—', s.origin + ' → ' + s.destination, s.service, s.status, s.eta ? toDay(s.eta).format('MMM DD, YYYY') : '—']; row.push(s.id); return row; });   // 7th element = shipment id (not a column)   // id rides on the row (not a cell) so the number can link to the shipment page
   }
 
   async metrics(activeVehicles) {
     const ot = await this.ships().where('status = ?', 'Delivered').whereNotNull('delivered_at').whereNotNull('eta')
       .first(`COUNT(*) AS n, COALESCE(SUM(CASE WHEN ${dateOnly('delivered_at')} <= eta THEN 1 ELSE 0 END), 0) AS ok`);
-    const onTrip = await this.fleet('Vehicle').where('status = ?', 'On Trip').count();
+    let onTrip = await this.fleet('Vehicle').where('status = ?', 'On Trip').count();
+    try {   // vehicles on a live trip = distinct vehicles of dispatches whose shipment is still moving
+      const live = await new Q('dispatches').join('INNER JOIN shipments ON shipments.id = dispatches.shipment_id').whereNotNull('dispatches.vehicle_id')
+        .whereIn('shipments.status', ['Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery', 'Delivery Attempted', 'Delayed']).first('COUNT(DISTINCT dispatches.vehicle_id) AS c');
+      onTrip = Math.max(onTrip, live ? n(live.c) : 0);
+    } catch (e) { /* keep fleet status count */ }
     const r = await this.ships().whereNotNull('customer_rating').first('COUNT(*) AS n, AVG(customer_rating) AS a');
     const csat = r && n(r.n) > 0 ? number_format(n(r.a), 1) + ' / 5' : '—';   // average of ratings captured at delivery
     let profit = null;

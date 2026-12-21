@@ -1,0 +1,69 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %><div data-own>
+<% const base = '/admin/master/geography'; const g = geo; const pages = g.total ? Math.ceil(g.total / g.per) : 1;
+   const qs = (o) => '?' + new URLSearchParams(Object.assign({ tab: g.tab, search: g.q.search || '', country: g.q.country || '', status: g.q.status || '' }, o)).toString(); %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= typeof t === 'function' ? t('nav.screen.master.' + slug, screen.title) : screen.title %></h1><p>Country &rarr; State/Region &rarr; City. Built-in countries are read-only; add or disable states and cities here. Changes appear immediately in every country/state/city dropdown.</p></div></div>
+<div style="display:flex;gap:8px;margin:12px 0;flex-wrap:wrap">
+  <% for (const t of ['countries','states','cities']) { %><a class="btn <%= g.tab === t ? 'primary' : '' %>" href="?tab=<%= t %>"><%= t[0].toUpperCase() + t.slice(1) %></a><% } %>
+  <form method="get" style="margin-left:auto;display:flex;gap:6px"><input type="hidden" name="tab" value="<%= g.tab %>">
+    <input name="search" value="<%= g.q.search || '' %>" placeholder="Search name" style="width:150px">
+    <% if (g.tab !== 'countries') { %><select name="country"><option value="">All countries</option><% for (const c of g.countries) { %><option value="<%= c.code %>" <%= g.q.country === c.code ? 'selected' : '' %>><%= c.name %></option><% } %></select>
+    <select name="status"><option value="">Any status</option><option <%= g.q.status === 'Active' ? 'selected' : '' %>>Active</option><option <%= g.q.status === 'Disabled' ? 'selected' : '' %>>Disabled</option></select><% } %>
+    <button class="btn" type="submit">Filter</button></form>
+</div>
+<div class="card" style="overflow:auto;margin-bottom:14px"><table class="tbl" style="width:100%">
+<% if (g.tab === 'countries') { %>
+  <thead><tr><th>Code</th><th>Name</th><th>Dial code</th><th>Currency</th><th>Status</th><th></th></tr></thead><tbody>
+  <% for (const c of g.rows) { %><tr><td><code><%= c.code %></code></td><td><%= c.flag %> <%= c.name %></td><td>+<%= String(c.phone_code).replace('+','') %></td><td><%= c.currency %></td><td><span class="pill <%= c.status === 'Active' ? 'green' : 'red' %>"><%= c.status %></span></td><td><button class="btn" data-ctoggle="<%= c.code %>"><%= c.status === 'Active' ? 'Disable' : 'Enable' %></button></td></tr><% } %>
+  <% if (!g.rows.length) { %><tr><td colspan="6" style="text-align:center;padding:16px;color:#6b7a90">No countries match.</td></tr><% } %>
+<% } else { %>
+  <thead><tr><th><a href="<%= qs({ sort: 'name', dir: g.q.dir === 'asc' ? 'desc' : 'asc' }) %>">Name</a></th><% if (g.tab === 'states') { %><th>Code</th><% } else { %><th>State</th><th>Postal</th><% } %><th><a href="<%= qs({ sort: 'country_code' }) %>">Country</a></th><th>Status</th><th></th></tr></thead><tbody>
+  <% for (const r of g.rows) { %><tr><td><b><%= r.name %></b></td>
+    <% if (g.tab === 'states') { %><td><code><%= r.code %></code></td><% } else { %><td><%= r.state_code || '—' %></td><td><%= r.postal_code || '—' %></td><% } %>
+    <td><%= r.country_code %></td><td><%= r.status %></td>
+    <td style="white-space:nowrap"><button class="btn" type="button" data-edit='<%= JSON.stringify({ id: r.id, country: r.country_code, name: r.name, code: r.code, state: r.state_code, postal_code: r.postal_code, status: r.status }) %>'>Edit</button>
+    <button class="btn" type="button" data-toggle="<%= r.id %>"><%= r.status === 'Active' ? 'Disable' : 'Enable' %></button></td></tr><% } %>
+  <% if (!g.rows.length) { %><tr><td colspan="6" style="text-align:center;padding:16px;color:#6b7a90">No custom <%= g.tab %> yet. Use the form below to add one.</td></tr><% } %>
+<% } %>
+</tbody></table>
+<% if (g.tab !== 'countries') { %><div style="padding:8px 12px;display:flex;gap:8px;align-items:center"><span style="color:#6b7a90;font-size:13px"><%= g.total %> record(s) · page <%= g.page %> / <%= pages %></span>
+  <% if (g.page > 1) { %><a class="btn" href="<%= qs({ page: g.page - 1 }) %>">Prev</a><% } %><% if (g.page < pages) { %><a class="btn" href="<%= qs({ page: g.page + 1 }) %>">Next</a><% } %></div><% } %>
+</div>
+<% if (g.tab !== 'countries') { %>
+<div class="card" style="padding:16px"><h3 style="margin:0 0 6px">Add / update <%= g.tab === 'states' ? 'state / region' : 'city' %></h3>
+  <form id="geo-form" action="<%= base %>/<%= g.tab %>/save" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px;align-items:end"><%- csrf_field() %>
+    <input type="hidden" name="id">
+    <label>Country<select name="country" required><option value="">Select…</option><% for (const c of g.countries) { %><option value="<%= c.code %>"><%= c.name %></option><% } %></select></label>
+    <% if (g.tab === 'cities') { %><label>State / Region<select name="state"><option value="">—</option></select></label><% } %>
+    <label>Name<input name="name" required maxlength="120"></label>
+    <% if (g.tab === 'states') { %><label>Code<input name="code" required maxlength="12"></label><% } else { %><label>Postal code<input name="postal_code" maxlength="20"></label><% } %>
+    <label>Status<select name="status"><option>Active</option><option>Disabled</option></select></label>
+    <span><button class="btn primary" type="submit">Save</button> <button class="btn" type="reset" id="geo-cancel">Cancel</button></span>
+  </form><div data-out style="margin-top:8px;font-size:13px"></div></div>
+<script>
+(function () {
+  var f = document.getElementById('geo-form'); var out = document.querySelector('[data-out]'); var tok = new FormData(f).get('_token');
+  function post(url, body) { return fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(body).toString() }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); }); }
+  function loadStates(cc, sel) { var s = f.elements.state; if (!s) return; s.innerHTML = '<option value="">—</option>'; if (!cc) return; fetch('/api/locations/states?country_code=' + encodeURIComponent(cc)).then(function (r) { return r.json(); }).then(function (j) { (j.data || []).forEach(function (x) { var o = document.createElement('option'); o.value = x.code; o.textContent = x.name; s.appendChild(o); }); if (sel) s.value = sel; }); }
+  f.elements.country.addEventListener('change', function () { loadStates(this.value); });
+  f.addEventListener('submit', function (e) { e.preventDefault(); post(f.action, new FormData(f)).then(function (x) { if (!x.ok) { out.style.color = '#c0392b'; out.textContent = x.j.message || 'Failed'; return; } location.reload(); }); });
+  document.querySelectorAll('[data-edit]').forEach(function (b) { b.addEventListener('click', function () { var d = JSON.parse(b.getAttribute('data-edit')); ['id','country','name','code','postal_code','status'].forEach(function (k) { if (f.elements[k] && d[k] != null) f.elements[k].value = d[k]; }); loadStates(d.country, d.state); f.scrollIntoView({ behavior: 'smooth' }); }); });
+  document.getElementById('geo-cancel').addEventListener('click', function () { f.elements.id.value = ''; });
+  document.querySelectorAll('[data-toggle]').forEach(function (b) { b.addEventListener('click', function () { if (!confirm('Change the status of this record?')) return; post('<%= base %>/<%= g.tab %>/' + b.getAttribute('data-toggle') + '/toggle', { _token: tok }).then(function () { location.reload(); }); }); });
+})();
+</script>
+<% } %>
+<div class="card" style="padding:12px;margin-top:14px;display:flex;gap:8px;flex-wrap:wrap;align-items:center"><a class="btn" href="<%= base %>/<%= g.tab %>/export">Export CSV</a><% if (g.tab !== 'countries') { %><form id="geo-import" style="display:flex;gap:6px;align-items:center"><%- csrf_field() %><input type="file" accept=".csv,text/csv" required><button class="btn primary">Import CSV</button></form><% } %><span data-imp style="font-size:13px"></span></div>
+<script>
+(function () {
+  var base = '<%= base %>', tab = '<%= g.tab %>'; var tok = (document.querySelector('input[name=_token]') || {}).value || '';
+  function post(url, body) { return fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(body).toString() }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); }); }
+  document.querySelectorAll('[data-ctoggle]').forEach(function (b) { b.addEventListener('click', function () { if (!confirm('Change availability of this country in every dropdown?')) return; post(base + '/countries/' + b.getAttribute('data-ctoggle') + '/toggle', { _token: tok }).then(function () { location.reload(); }); }); });
+  var imp = document.getElementById('geo-import'); var msg = document.querySelector('[data-imp]');
+  if (imp) imp.addEventListener('submit', function (e) { e.preventDefault(); var file = imp.querySelector('input[type=file]').files[0]; if (!file) return; var rd = new FileReader(); rd.onload = function () { post(base + '/' + tab + '/import', { _token: tok, csv: rd.result }).then(function (x) { if (!x.ok) { msg.style.color = '#c0392b'; msg.textContent = x.j.message || 'Import failed'; return; } msg.textContent = x.j.imported + ' imported, ' + x.j.failed.length + ' skipped' + (x.j.failed.length ? ' — ' + x.j.failed.slice(0, 5).map(function (z) { return 'line ' + z.line + ': ' + z.message; }).join('; ') : ''); if (x.j.imported) setTimeout(function () { location.reload(); }, 2500); }); }; rd.readAsText(file); });
+})();
+</script>
+</div>
+<% __output = end(__output) %>

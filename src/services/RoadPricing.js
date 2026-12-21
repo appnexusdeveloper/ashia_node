@@ -1,7 +1,7 @@
 'use strict';
 /**
  * Road-freight pricing engine (booking time). Server-side only; every number comes from the rp_* tables (Admin editable).
- * Order: chargeable weight > vehicle class > freight > fuel > toll > levies > facilities > surcharges > insurance > discount > GST > rounding.
+ * Order: chargeable weight > vehicle class > freight > fuel > toll > levies > facilities > surcharges > insurance > discount > tax > rounding.
  * Never throws for a missing rate: it returns { price_on_request: true, reason } so the booking can go to manual / quotation pricing.
  * Money is returned as decimal strings with a currency. Calculation uses BigInt decimals (no floating point on money).
  */
@@ -187,13 +187,13 @@ async function estimate(raw, opt = {}) {
   }
   const taxable = taxableGross - discount;
 
-  // ── 12. GST (CGST + SGST inside ASHIA's registered state, IGST between states)
+  // ── 12. Tax (CGST + SGST inside ASHIA's registered state, IGST between states)
   const rate = sNum(S, 'gst_rate', 0); const taxes = []; const supplyState = S.gst_place_of_supply === 'pickup' ? o.pickup.state : o.delivery.state; const intra = !!supplyState && eq(supplyState, S.ashia_state);
   let taxTotal = 0n;
   if (rate > 0 && !(sNum(S, 'gst_reverse_charge', 0))) {
     if (intra) { const half = rd(pct(taxable, rate / 2)); taxes.push({ code: 'cgst', label: `CGST (${rate / 2}%)`, rate: rate / 2, amount: half }, { code: 'sgst', label: `SGST (${rate / 2}%)`, rate: rate / 2, amount: half }); taxTotal = half * 2n; }
     else { taxTotal = rd(pct(taxable, rate)); taxes.push({ code: 'igst', label: `IGST (${rate}%)`, rate, amount: taxTotal }); }
-  } else if (rate > 0) notes.push('GST is payable by the recipient under reverse charge.');
+  } else if (rate > 0) notes.push('Tax is payable by the recipient under reverse charge.');
 
   // ── 13. total + rounding
   let total = taxable + taxTotal; let rounding = 0n; const step = sNum(S, 'rounding', 1);
@@ -204,6 +204,7 @@ async function estimate(raw, opt = {}) {
     lines: lines.map((l) => ({ code: l.code, label: l.label, amount: out(l.amount), rule: l.rule, ...(l.note ? { note: l.note } : {}) })),
     subtotal: out(taxableGross), discount: out(discount), discount_label: discountLabel, taxable_amount: out(taxable), taxable_value: out(taxable), grand_total_before_rounding: out(taxable + taxTotal),
     taxes: taxes.map((t) => ({ code: t.code, label: t.label, rate: t.rate, amount: out(t.amount) })), tax_total: out(taxTotal), rounding: out(rounding), total: out(total), grand_total: out(total), valid_until: validUntil, distance_km: km, vehicle_class: vc.name, unavailable_services: unavailable, pickup_slot_used: o.pickup_slot || (o.time_known ? 'time of pickup_at' : null),
+    tax: { sac: S.gst_sac || null, place_of_supply: supplyState || null, registered_state: S.ashia_state || null, type: rate > 0 ? (intra ? 'CGST+SGST' : 'IGST') : 'none' },
     gst: { sac: S.gst_sac || null, place_of_supply: supplyState || null, registered_state: S.ashia_state || null, type: rate > 0 ? (intra ? 'CGST+SGST' : 'IGST') : 'none' }, notes,
   };
   return finish(o, result, opt, used);

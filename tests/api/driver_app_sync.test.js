@@ -64,6 +64,6 @@ test('profile address shape and placeholder email', async () => {
   assert.equal((await api('PUT', '/profile/address', { body: { address: '5 Avenue Y', city: 'Yaoundé', country: 'Cameroon', nationality: 'Cameroonian' } })).status, 200);
   const p = (await api('GET', '/profile')).body.data;
   assert.equal(p.address.address, '5 Avenue Y'); assert.equal(p.address.city, 'Yaoundé'); assert.equal(p.address.nationality, 'Cameroonian');
-  await models.User.update({ email: '23566004003@phone.ashia.local' }, { where: { phone } });
+  await models.AppUser.update({ email: '23566004003@phone.ashia.local' }, { where: { phone } });
   assert.equal((await api('GET', '/profile')).body.data.email, null);
 });

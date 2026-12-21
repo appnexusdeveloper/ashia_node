@@ -243,4 +243,5 @@ async function fillInvoice(invoiceId, t) {
   return { currency: cur };
 }
 
-module.exports = { fillInvoice, infoRequestFields, syncDetails, ensureRecords, applyQuotePrice, raiseInvoiceIfReady, raiseInvoiceForPriced, customerStatus, stageFields, customerTimeline, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };
+module.exports = {
+  STEPS, fillInvoice, infoRequestFields, syncDetails, ensureRecords, applyQuotePrice, raiseInvoiceIfReady, raiseInvoiceForPriced, customerStatus, stageFields, customerTimeline, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };

@@ -31,7 +31,9 @@ async function notify(customerId, type, title, body, data) {
     const wantMail = String(process.env.NOTIFY_EMAIL || 'on').toLowerCase() !== 'off'; const wantSms = String(process.env.NOTIFY_SMS || 'on').toLowerCase() !== 'off' && !!process.env.SMS_GATEWAY_URL;
     if (!wantMail && !wantSms) return;
     const [c] = await q('SELECT c.phone, u.email FROM customers c LEFT JOIN app_accounts u ON u.id=c.user_id WHERE c.id=:i', { i: customerId }); if (!c) return;
-    if (wantMail && c.email) await require('../utils/mailer').send({ to: c.email, subject: `ASHIA Logistics: ${title}`, text: `${title}\n\n${body}\n\n- ASHIA Logistics` }).catch(() => {});
+    let handled = false;
+    try { const ev = require('./NotificationEvents').eventFor(type, title); if (ev && c.email) { const r = await require('./NotificationEvents').trigger(ev, { to: c.email, vars: { name: (data && data.name) || '', amount: data && data.amount, booking_number: data && (data.booking_number || data.number), shipment_number: data && data.shipment_number, invoice_number: data && data.invoice_number }, dedupeKey: data && data.id ? `${ev}:${data.id}:${data.status || ''}` : undefined }); handled = !!r.handled; } } catch (e) { /* fall back to the generic mail */ }
+    if (wantMail && c.email && !handled) await require('../utils/mailer').send({ to: c.email, subject: `ASHIA Logistics: ${title}`, text: `${title}\n\n${body}\n\n- ASHIA Logistics` }).catch(() => {});
     if (wantSms && c.phone) await require('./Sms').send(c.phone, `ASHIA Logistics: ${title} - ${body}`.slice(0, 300)).catch(() => {});
   } catch (e) { /* external channels are best effort */ }
 }

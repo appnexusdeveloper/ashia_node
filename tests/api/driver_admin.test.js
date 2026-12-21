@@ -16,6 +16,7 @@ const plus = (n) => new Date(Date.now() + n * 864e5).toISOString().slice(0, 10);
 const now = () => new Date().toISOString().slice(0, 19).replace('T', ' ');
 const q = (sql, r = {}) => sq.query(sql, { replacements: r, type: 'SELECT' });
 const ins = async (table, row) => { row = { created_at: now(), updated_at: now(), ...row }; const k = Object.keys(row); await sq.query(`INSERT INTO ${table} (${k.join(',')}) VALUES (${k.map((x) => ':' + x).join(',')})`, { replacements: row }); return Number((await q(`SELECT MAX(id) n FROM ${table}`))[0].n); };
+const onDuty = (id) => ins('driver_records', { driver_id: id, kind: 'availability', status: 'Online', data: JSON.stringify({ online: true }) });   // drivers must be on duty to be assigned (same rule as the app)
 
 function client() {
   const jar = {}; let csrf;
@@ -192,7 +193,7 @@ test('availability: status rules, shifts, leave conflicts, calendar', async () =
 });
 
 test('dispatch assignment: eligibility, conflicts, category, notification, accept, reassign', async () => {
-  const j1 = await makeJob('A'); jobId = j1.id; const j2 = await makeJob('B'); jobId2 = j2.id;
+  await onDuty(drvId); const j1 = await makeJob('A'); jobId = j1.id; const j2 = await makeJob('B'); jobId2 = j2.id;
   let r = await A.api('GET', '/dispatch-requests'); assert.ok(r.d.some((x) => x.id === jobId));
   r = await D.api('POST', '/assignments', { job_id: jobId, driver_id: drvId }); assert.equal(r.s, 422, 'transporter must be allocated first'); assert.ok(r.j.errors.transporter_id);
   r = await D.api('POST', '/assignments', { job_id: jobId, driver_id: 999999, transporter_id: trId }); assert.ok([404, 422].includes(r.s));
@@ -205,6 +206,7 @@ test('dispatch assignment: eligibility, conflicts, category, notification, accep
   r = await A.api('GET', `/eligible-drivers?job_id=${jobId2}`); const c = r.d.rows.find((x) => x.id === drvId); assert.equal(c.eligible, false);
   // category mismatch: a B-class licence cannot drive the heavy flatbed
   const light = await ins('drivers', { code: `DRL${stamp}`, name: 'Light Licence', phone: `+2378${stamp}`, licence: `LGT-${stamp}`, licence_type: 'B', licence_expiry: plus(800), status: 'Available', verification_status: 'Verified', transporter_id: trId });
+  await onDuty(light);
   const veh2 = await ins('vehicles', { plate: `LT-${stamp}-D2`, type: 'Flatbed 40T', transporter_id: trId, status: 'Available', capacity: '40 T', insurance_expiry: plus(300), fitness_expiry: plus(300), permit_details: 'PERMIT-2', verification_status: 'Verified' });
   r = await A.api('POST', '/assignments', { job_id: jobId2, driver_id: light, transporter_id: trId, vehicle_id: veh2 }); assert.equal(r.s, 422); assert.match(r.j.message, /category|cannot drive/i, r.j.message);
   // expired licence (legacy columns) → rejected
@@ -215,6 +217,7 @@ test('dispatch assignment: eligibility, conflicts, category, notification, accep
   r = await A.api('POST', `/assignments/${aid}/confirm`, { response: 'reject', reason: 'x' }); assert.equal(r.s, 409);
   // reassign to the second driver
   const d2 = await ins('drivers', { code: `DRB${stamp}`, name: 'Backup Driver', phone: `+2375${stamp}`, licence: `BAK-${stamp}`, licence_type: 'CE', licence_expiry: plus(800), status: 'Available', verification_status: 'Verified', transporter_id: trId });
+  await onDuty(d2);
   r = await D.api('POST', `/assignments/${aid}/reassign`, { driver_id: d2 }); assert.equal(r.s, 422, 'reason required');
   r = await D.api('POST', `/assignments/${aid}/reassign`, { driver_id: d2, reason: 'Driver unavailable' }); assert.equal(r.s, 200, JSON.stringify(r.j)); assert.equal(r.d.driver_id, d2);
   assert.equal((await q('SELECT status FROM drivers WHERE id = :d', { d: drvId }))[0].status, 'Available', 'released driver is available again');

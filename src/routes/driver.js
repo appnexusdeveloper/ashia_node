@@ -191,18 +191,18 @@ module.exports = (authApi, limit) => {
   pub('get', '/master/incident-categories', async (q, s) => ok(s, { categories: M.incidentCategories, severities: M.incidentSeverities }));
   // 15 Delivery & POD
   sec('get', '/assignments/:id/delivery', H.delivery);
-  sec('post', '/assignments/:id/delivery/arrival', cr({ kind: 'delivery_arrival', scope: 'a', status: 'confirmed', geo: true, from: ['in_transit'], to: 'at_delivery', check: async (b, q, a) => { await H.deliveryProximity(b, a); } }));
+  sec('post', '/assignments/:id/delivery/arrival', cr({ kind: 'delivery_arrival', scope: 'a', status: 'confirmed', geo: true, from: ['in_transit'], to: 'at_delivery', idempotent: true, repeatMsg: 'Already arrived.', check: async (b, q, a) => { await H.deliveryProximity(b, a); }, after: H.arrivedAtDelivery }));
   const atDel = async (q, a) => { if ((await H.stateOf(a)) !== 'at_delivery') throw new ApiError(409, 'Confirm delivery arrival first.', {}, 'INVALID_TRIP_STATE'); return {}; };
   sec('post', '/assignments/:id/delivery/arrival-photos', cr({ kind: 'delivery_arrival_photo', scope: 'a', files: true, status: 'uploaded', fn: atDel }));
   sec('post', '/assignments/:id/delivery/receiver', cr({ kind: 'receiver', scope: 'a', need: ['name'], status: 'recorded', fn: atDel }));
   sec('post', '/assignments/:id/delivery/otp/send', H.otpSend); sec('post', '/assignments/:id/delivery/otp/verify', H.otpVerify);
-  sec('post', '/assignments/:id/delivery/unloading', cr({ kind: 'unloading', scope: 'a', need: ['delivered_quantity'], num: ['delivered_quantity'], status: 'submitted', fn: atDel, check: (b) => { if (Number(b.delivered_quantity) < 0) throw E('delivered_quantity', 'The quantity cannot be negative.'); } }));
+  sec('post', '/assignments/:id/delivery/unloading', cr({ kind: 'unloading', scope: 'a', need: ['delivered_quantity'], num: ['delivered_quantity'], status: 'submitted', fn: atDel, after: H.unloadingRecorded, check: (b) => { if (Number(b.delivered_quantity) < 0) throw E('delivered_quantity', 'The quantity cannot be negative.'); } }));
   sec('post', '/assignments/:id/delivery/returnables', cr({ kind: 'returnables', scope: 'a', need: ['items'], status: 'recorded', fn: atDel, check: (b) => { if (!Array.isArray(b.items)) throw E('items', 'The items must be an array.'); } }));
   sec('post', '/assignments/:id/delivery/signature', cr({ kind: 'signature', scope: 'a', files: true, status: 'captured', fn: atDel }));
   sec('post', '/assignments/:id/delivery/photos', cr({ kind: 'delivery_photo', scope: 'a', files: true, status: 'uploaded', fn: atDel }));
   const OUT = ['full', 'partial', 'refused', 'damaged', 'failed'];
   sec('post', '/assignments/:id/delivery/outcome', cr({ kind: 'delivery_outcome', scope: 'a', need: ['outcome'], status: 'submitted', fn: atDel, check: (b) => { if (!OUT.includes(b.outcome)) throw E('outcome', `The outcome must be one of: ${OUT.join(', ')}.`); if (b.outcome !== 'full' && !b.reason) throw E('reason', 'A reason is required for a non-full delivery.'); } }));
-  sec('post', '/assignments/:id/pod', H.pod); sec('get', '/assignments/:id/pod', H.podGet); sec('get', '/assignments/:id/pod/pdf', H.podPdf);
+  sec('post', '/assignments/:id/pod', async (q, s2, next) => { const gate = await require('./crossBorderApp').podGate(H, q); if (gate) throw gate; next(); }); sec('post', '/assignments/:id/pod', H.pod); sec('get', '/assignments/:id/pod', H.podGet); sec('get', '/assignments/:id/pod/pdf', H.podPdf);
   sec('post', '/assignments/:id/pod/additional-evidence', cr({ kind: 'pod_evidence', scope: 'a', files: true, status: 'uploaded', fn: async (q, a) => { if (!(await R.findOne({ where: { dispatch_id: a.id, kind: 'pod' } }))) throw new ApiError(409, 'No proof of delivery has been submitted yet.'); return {}; } }));
   // 16 Completion
   sec('post', '/assignments/:id/post-trip-inspection', cr({ kind: 'post_trip_inspection', scope: 'a', need: ['odometer'], num: ['odometer'], status: 'submitted', once: true, idempotent: true, files: 'optional' }));
@@ -212,6 +212,24 @@ module.exports = (authApi, limit) => {
   sec('get', '/assignments/:id/delivered-cargo', H.deliveredCargo); sec('get', '/assignments/:id/rating', H.rating);
   sec('get', '/performance', H.performance); sec('get', '/performance/details', async (q, s) => { await H.driverOf(q); ok(s, { metrics: [{ key: 'on_time', label: 'On-time delivery' }, { key: 'incidents', label: 'Incidents reported' }, { key: 'rating', label: 'Customer rating' }] }); });
   sec('get', '/trips/history', H.history);
+  // Cross-border (SRS 6.2): driver border events, offline-safe (idempotency key per event; batch sync keeps the original device time). The server decides order/gates; prices are never exposed.
+  const xbShipment = async (q) => { const a = await H.asg(q); if (!a.shipment_id) throw new ApiError(422, 'This trip has no shipment.'); return a.shipment_id; };
+  const xbRecord = async (shipmentId, b, d) => { try { return { ...(await require('../services/CrossBorderOps').recordEvent(shipmentId, { ...b, admin_override: false }, 'driver')), ok: true }; } catch (e) { if (e.status && e.status < 500) return { ok: false, key: b.idempotency_key, message: e.message }; throw e; } };
+  { const E = () => require('../services/CrossBorderExtra');
+    sec('get', '/trips/:id/checklist', async (q, s) => ok(s, await E().checklist(await xbShipment(q))));
+    sec('post', '/trips/:id/checklist', async (q, s) => ok(s, await E().saveChecklist(await xbShipment(q), (q.body || {}).items), 'Checklist saved.'));
+    sec('get', '/trips/:id/signing-key', async (q, s) => ok(s, { key: E().tripKey(await xbShipment(q)), algorithm: 'HMAC-SHA256', message: 'idempotency_key|TYPE|event_time' }));
+    sec('post', '/trips/:id/positions', async (q, s) => ok(s, await E().recordPosition(await xbShipment(q), q.body || {})));
+    sec('post', '/trips/:id/incidents', async (q, s) => ok(s, await E().incident(await xbShipment(q), q.body || {}), 'Incident reported.', 201)); }
+  sec('get', '/trips/:id/handover', async (q, s) => { const h = await require('../services/CrossBorderOps').handoverOf(await xbShipment(q)); ok(s, h ? { ...h, handover_code: undefined } : null); });  // the code is only returned to the giving driver by POST /handover/giver
+  sec('post', '/trips/:id/handover/giver', async (q, s) => ok(s, await require('../services/CrossBorderOps').confirmHandover(await xbShipment(q), 'giver', q.body || {}), 'Handover recorded; waiting for the receiving driver.'));
+  sec('post', '/trips/:id/handover/receiver', async (q, s) => ok(s, await require('../services/CrossBorderOps').confirmHandover(await xbShipment(q), 'receiver', q.body || {}), 'Handover confirmed.'));
+  sec('post', '/trips/:id/extra-charges', async (q, s) => ok(s, await require('../services/CrossBorderCharges').request(await xbShipment(q), q.body || {}, 'driver'), 'Extra charge submitted for Admin approval.', 201));
+  sec('get', '/trips/:id/extra-charges', async (q, s) => ok(s, (await require('../services/CrossBorderCharges').list(await xbShipment(q))).map(({ id, type, amount, currency, status, reason }) => ({ id, type, amount, currency, status, reason }))));
+  sec('post', '/trips/:id/delivery-lines', async (q, s) => ok(s, await require('../services/CrossBorderExceptions').recordDelivery(await xbShipment(q), (q.body || {}).lines, null), 'Delivery recorded.', 201));
+  sec('get', '/trips/:id/border-languages', async (q, s) => { const sid = await xbShipment(q); const [c] = await require('../models').sequelize.query('SELECT co.languages FROM shipments sh JOIN bookings b ON b.id = sh.booking_id JOIN xb_corridors c ON c.id = b.corridor_id JOIN xb_countries co ON co.code = c.destination_country WHERE sh.id = :s', { replacements: { s: sid }, type: 'SELECT' }); ok(s, { languages: c ? String(c.languages).split(',') : [] }); });
+  require('./crossBorderApp').driver(sec, H);
+  sec('post', '/trips/:id/border-events/sync', async (q, s) => { const a = await H.asg(q); if (!a.shipment_id) throw new ApiError(422, 'This trip has no shipment.'); const XA = require('../services/CrossBorderApp'); const list = Array.isArray((q.body || {}).events) ? q.body.events.slice(0, 100) : []; const out = []; for (const b of list) { try { const r = await XA.recordBorderEvent(a.shipment_id, b, await H.stateOf(a)); out.push({ idempotency_key: b.idempotency_key, status: r.duplicate ? 'duplicate' : 'accepted', event: r.event }); } catch (e) { if (e.status && e.status < 500) out.push({ idempotency_key: b.idempotency_key, status: 'rejected', message: e.message }); else throw e; } } ok(s, { results: out }); });
   // 17 Earnings
   sec('get', '/earnings/summary', H.earningsSummary); sec('get', '/earnings/trips', H.earningsTrips); sec('get', '/earnings/trips/:id', H.earningsTrip); sec('get', '/allowances', H.allowances);
   sec('get', '/payments/pending', H.paymentsPending); sec('get', '/payments/history', H.paymentsHistory); sec('get', '/payments/:id', H.paymentShow);
@@ -222,10 +240,10 @@ module.exports = (authApi, limit) => {
   sec('get', '/conversations', H.conversations); sec('get', '/conversations/:id/messages', H.messages); sec('post', '/conversations/:id/messages', H.send); sec('post', '/conversations/:id/attachments', H.attach); sec('post', '/conversations/:id/read', H.convRead);
   sec('get', '/announcements', H.announcements); sec('get', '/announcements/:id', H.announcement);
   // 19 Support
-  sec('get', '/support/contacts', async (q, s) => { await H.driverOf(q); ok(s, { contacts: M.supportContacts, phone: process.env.SUPPORT_PHONE || null, emergency: M.emergencyContacts }); });
+  sec('get', '/support/contacts', async (q, s) => { await H.driverOf(q); const c = await require('../services/CrossBorderApp').supportContact(); ok(s, { ...c, contacts: M.supportContacts, emergency: M.emergencyContacts }); });
   sec('get', '/support/tickets', H.tickets); sec('post', '/support/tickets', H.ticketCreate); sec('get', '/support/tickets/:id', H.ticketShow); sec('post', '/support/tickets/:id/replies', H.ticketReply); sec('post', '/support/tickets/:id/attachments', H.ticketAttach); sec('get', '/support/files/:id', H.ticketFile);
   pub('get', '/master/ticket-categories', H.master('ticketCategories'));
-  sec('get', '/help/articles', H.helpArticles); sec('get', '/help/faqs', async (q, s) => { await H.driverOf(q); ok(s, M.faqs); }); sec('get', '/help/videos', async (q, s) => { await H.driverOf(q); ok(s, M.videos); }); sec('get', '/help/about', async (q, s) => { await H.driverOf(q); ok(s, M.about); });
+  sec('get', '/help/articles', H.helpArticles); sec('get', '/help/faqs', async (q, s) => { await H.driverOf(q); ok(s, require('../services/CrossBorderApp').faqShape(M.faqs)); }); sec('get', '/help/videos', async (q, s) => { await H.driverOf(q); ok(s, M.videos); }); sec('get', '/help/about', async (q, s) => { await H.driverOf(q); ok(s, M.about); });
   // 20 Settings & security
   sec('get', '/settings', H.settings.get); sec('put', '/settings', H.settings.put); sec('get', '/settings/permissions', H.permissionsGet); sec('post', '/settings/permissions', H.permissionsPost); sec('get', '/settings/privacy', H.privacy);
   sec('put', '/security/password', H.changePassword); sec('put', '/security/pin', H.changePin); sec('put', '/security/biometric', H.securityToggle); sec('put', '/security/2fa', H.securityToggle);

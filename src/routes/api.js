@@ -108,7 +108,6 @@ v1.get('/customer/portal-dashboard', authApi, wrap(FR.portalDashboard));
 v1.get('/customer/freight/bookings', authApi, wrap(FR.listBookings));
 v1.post('/customer/freight/bookings', authApi, wrap(FR.createBooking));
 v1.get('/customer/freight/bookings/:id', authApi, wrap(FR.getBooking));
-v1.patch('/customer/freight/bookings/:id', authApi, wrap(FR.updateBooking));
 v1.put('/customer/freight/bookings/:id', authApi, wrap(FR.updateBooking));
 v1.post('/customer/freight/bookings/:id/documents', authApi, wrap(FR.uploadBookingDoc));
 v1.get('/customer/freight/files/:id', authApi, wrap(FR.downloadDoc));
@@ -156,6 +155,33 @@ for (const [p, key] of Object.entries(GAP.LOOKUPS)) v1.get(p, wrap(GAP.lookup(ke
 v1.get('/cargo/options', wrap(GAP.cargoOptions));
 v1.get('/schedule/available-dates', wrap(GAP.availableDates));
 v1.get('/international/required-documents', wrap(GAP.intlDocuments));
+// Cross-border master data (read-only, public like the other lookups)
+{ const XB = require('../services/CrossBorder'); const pub = (fn) => wrap(async (req, res) => ok(res, await fn(req)));
+  const xbOwn = async (req, id) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); const [b] = await models.sequelize.query('SELECT id FROM bookings WHERE id = :i AND customer_id = :c', { replacements: { i: id, c: c.id }, type: 'SELECT' }); if (!b) throw new ApiError(404, 'Booking not found.'); };
+  v1.get('/customer/bookings/:id/extra-charges', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); ok(res, await require('../services/CrossBorderCharges').customerList(req.params.id)); }));
+  v1.post('/customer/bookings/:id/extra-charges/:cid/decision', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); const c = await require('../services/CrossBorderCharges').customerDecide(req.params.cid, req.params.id, { ...(req.body || {}), idempotency_key: (req.body || {}).idempotency_key || req.get('Idempotency-Key') }); ok(res, { id: c.id, status: c.status, customer_status: c.customer_status }, 'Decision recorded.'); }));
+  v1.get('/customer/bookings/:id/cross-border-documents', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); ok(res, await require('../services/CrossBorderDocs').checklist(req.params.id, { customer: true, cargo: req.query.cargo })); }));
+  v1.post('/customer/bookings/:id/cross-border-documents', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); ok(res, await require('../services/CrossBorderDocs').upload(req.params.id, req.body || {}, 'customer'), 'Document uploaded; it is now under review.', 201); }));
+  v1.get('/customer/bookings/:id/cross-border-tracking', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); const [sh] = await models.sequelize.query('SELECT id FROM shipments WHERE booking_id = :b LIMIT 1', { replacements: { b: req.params.id }, type: 'SELECT' }); if (!sh) return ok(res, { milestones: [], eta: null, border: null });
+    const Ops = require('../services/CrossBorderOps'); const ev = await Ops.events(sh.id); const shown = new Set(['PICKED_UP', 'BORDER_ARRIVED_EXPORT', 'EXPORT_CLEARED', 'BORDER_ARRIVED_IMPORT', 'IMPORT_CLEARED', 'RELAY_HANDOVER_DONE', 'ARRIVED_DELIVERY', 'DELIVERED']);
+    const at = (await Ops.borderBoard()).find((r) => String(r.shipment_id) === String(sh.id)); const cust = (e) => ({ type: e.type, at: e.event_time });
+    ok(res, { milestones: ev.filter((e) => shown.has(e.type) || e.type === 'CUSTOMS_HOLD').map(cust), eta: await require('../services/CrossBorderExceptions').eta(sh.id), border: at ? { border_post: at.border_post, arrived_at: at.arrival_at, step: at.current_step === 'CUSTOMS_HOLD' ? 'Customs inspection' : 'At border' } : null }); }));
+  v1.get('/cross-border/countries', wrap(async (req, res) => ok(res, (await require('../services/CrossBorder').countries()).map((c) => ({ code: c.code, name: c.name, currency: c.currency, languages: String(c.languages).split(',') })))));
+  v1.get('/customer/bookings/:id/cross-border-documents/:doc/url', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); const [d] = await models.sequelize.query('SELECT id FROM xb_booking_documents WHERE id = :d AND booking_id = :b AND customer_visible = :t', { replacements: { d: req.params.doc, b: req.params.id, t: true }, type: 'SELECT' }); if (!d) throw new ApiError(404, 'Document not found.'); ok(res, { url: require('../services/CrossBorderFlow').signUrl(d.id), expires_in: 300 }); }));
+  v1.get('/customer/bookings/:id/consignment-note', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); const [sh] = await models.sequelize.query('SELECT id FROM shipments WHERE booking_id = :b LIMIT 1', { replacements: { b: req.params.id }, type: 'SELECT' }); if (!sh) throw new ApiError(404, 'No shipment yet.'); const n = await require('../services/CrossBorderFlow').consignmentNote(sh.id); ok(res, { number: n.number, html: n.html }); }));
+  v1.get('/xb-files/:id', (req, res, next) => Promise.resolve(require('../services/CrossBorderFlow').serveSigned(req.params.id, req.query.exp, req.query.sig, res)).catch(next));
+  v1.get('/hs-codes', wrap(async (req, res) => ok(res, await models.sequelize.query('SELECT code, description FROM xb_hs_codes WHERE code LIKE :q OR LOWER(description) LIKE :d ORDER BY code LIMIT 20', { replacements: { q: String(req.query.q || '') + '%', d: '%' + String(req.query.q || '').toLowerCase() + '%' }, type: 'SELECT' }))));
+  v1.get('/customer/bookings/:id/cross-border-quote', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); ok(res, await require('../services/CrossBorderQuotes').customerView(req.params.id)); }));
+  v1.get('/customer/bookings/:id/cross-border-downloads', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); ok(res, await require('../services/CrossBorderExtra').customerDownloads(req.params.id)); }));
+  v1.get('/customer/cross-border-statement', authApi, wrap(async (req, res) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); ok(res, await require('../services/CrossBorderExtra').customerStatement(c.id, req.query.currency)); }));
+  v1.post('/customer/bookings/:id/cross-border-quote/reject', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); ok(res, await require('../services/CrossBorderQuotes').reject(req.params.id, (req.body || {}).reason), 'Quote rejected.'); }));
+  v1.get('/customer/bookings/:id/cross-border-quote/questions', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); ok(res, await require('../services/CrossBorderQuotes').questions(req.params.id)); }));
+  v1.post('/customer/bookings/:id/cross-border-quote/questions', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); ok(res, await require('../services/CrossBorderQuotes').ask(req.params.id, (req.body || {}).body), 'Question sent.', 201); }));
+  v1.post('/customer/bookings/:id/cross-border-quote/accept', authApi, wrap(async (req, res) => { await xbOwn(req, req.params.id); ok(res, await require('../services/CrossBorderQuotes').accept(req.params.id, (req.body || {}).idempotency_key || req.get('Idempotency-Key')), 'Quote accepted.'); }));
+  require('./crossBorderApp').lookups(v1, wrap);
+  v1.get('/border-posts', pub((req) => XB.borderPosts(req.query)));
+  v1.get('/incoterms', pub(() => XB.incoterms()));
+  require('./crossBorderApp').customer(v1, authApi, wrap, FR); }
 v1.get('/services/more', wrap(GAP.servicesMore));
 v1.get('/services/international', wrap(GAP.withParams(SC.show, { id: 'international_freight' })));
 v1.get('/services/:id/notices', wrap(GAP.serviceNotices));
@@ -250,6 +276,9 @@ v1.get('/customer/booking-meta/:key', wrap(BF.meta));   // same lookups under th
 // quote-only service catalogues ({code, name, label, description}); the same lists validate heavy.cargo_type, specialized.nature and bulk.bulk_type
 for (const [path, key] of [['bulk-types', 'bulk-cargo-types'], ['heavy-cargo-types', 'heavy-cargo-types'], ['specialized-natures', 'cargo-options'], ['cargo-options', 'cargo-options'], ['handling-options', 'handling-options'], ['compliance-documents', 'compliance-documents']]) v1.get(`/booking/${path}`, wrap((req, res) => { req.params.key = key; return BF.meta(req, res); }));
 v1.get('/service-availability', wrap(BF.availability));
+v1.get('/partner-options', wrap(BF.partnerOptions));
+v1.get('/customer/partner-options', authApi, wrap(BF.partnerOptions));
+v1.put('/customer/bookings/drafts/:id/partner', authApi, wrap(BF.savePartner));
 v1.post('/routes/calculate', wrap(BF.routeCalc));
 v1.post('/parcel/quote', wrap(BF.parcelQuote));
 v1.get('/routes/popular', wrap(BF.popularRoutes));

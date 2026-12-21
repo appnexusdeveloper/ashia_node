@@ -152,9 +152,15 @@ document.addEventListener('DOMContentLoaded', () => {
     };
     document.addEventListener('click', (e) => {
         const row = e.target.closest('.tbl a.lk');
-        if (row) { e.preventDefault(); row.closest('tr')?.querySelector('[data-edit]')?.click(); return; }
+        if (row) {
+            const edit = row.closest('tr')?.querySelector('[data-edit]');
+            const href = row.getAttribute('href');
+            if (edit) { e.preventDefault(); edit.click(); return; }       // editable table rows open their editor
+            if (href && href !== '#') return;                              // a real link (e.g. dashboard Recent Shipments) just navigates
+            e.preventDefault(); return;
+        }
         const el = e.target.closest('.content .btn, .content a.link[href="#"], .content .state button');
-        if (!el || el.closest('#hr-actions, #hr-body, #hr-modal') || el.closest('.modal') || el.type === 'submit' || el.closest('form') || el.hasAttribute('data-add') || el.hasAttribute('data-edit') || el.hasAttribute('data-open-modal') || el.hasAttribute('data-mclose') || el.hasAttribute('data-ops') || el.closest('#da-root') || el.closest('#pr-root, #pr-actions, #pr-body, #pr-modal, #qp-card, #cr-actions, #cr-body, #cr-modal')) return;
+        if (!el || el.closest('#hr-actions, #hr-body, #hr-modal, #iam-actions, #iam-body, #iam-modal') || el.closest('.modal') || el.type === 'submit' || el.closest('form') || el.hasAttribute('data-add') || el.closest('[data-own]') || el.hasAttribute('data-edit') || el.hasAttribute('data-open-modal') || el.hasAttribute('data-mclose') || el.hasAttribute('data-ops') || el.closest('#da-root') || el.closest('#pr-root, #pr-actions, #pr-body, #pr-modal, #qp-card, #cr-actions, #cr-body, #cr-modal')) return;
         if (el.tagName === 'A' && el.getAttribute('href') !== '#') return;
         e.preventDefault();
         const label = el.textContent.replace(/\s+/g, ' ').trim();

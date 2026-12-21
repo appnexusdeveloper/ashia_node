@@ -39,6 +39,7 @@ app.use(require('./utils/runtimeStats').middleware);
 app.use(compression());
 
 app.use(viewEngine.middleware);
+app.use(require('./middleware/uiLanguage'));   // admin UI language + RTL direction from Master Data > Languages
 app.use(express.static(config.paths.public, { index: false, dotfiles: 'ignore', maxAge: config.app.env === 'production' ? '7d' : 0, setHeaders: (res, file) => { if (/wms-app[\\/]sw\.js$/.test(file)) res.set('Service-Worker-Allowed', '/'); } }));
 
 // Health check: withRouting(health: '/up')
@@ -49,6 +50,7 @@ app.get('/up', (req, res) => {
 // Mobile/API routes (routes/api.php equivalent): no cookies, session or CSRF.
 app.use('/api', require('./middleware/apiTiming'));
 app.use('/api/locations', require('./routes/locations'));   // public Country > State > City reference data
+app.get('/api/translations/:lang', require('./controllers/MasterConfigController').publicDictionary);   // public language dictionary (fallback applied)
 app.use('/api/gps', require('./routes/gpsIngest'));   // GPS tracker feed (shared-key auth, no session/CSRF)
 app.use('/api/maps', require('./routes/maps'));   // Google Maps proxy (geocode, places, directions)
 app.use('/api', require('./routes/api'));

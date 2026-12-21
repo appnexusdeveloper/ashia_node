@@ -1,0 +1,27 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %><div data-own>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= typeof t === 'function' ? t('nav.screen.master.' + slug, screen.title) : screen.title %></h1><p>Structured settings with defaults and validation. Credentials and API keys are managed in the server environment, not here. Settings marked <b>enforced</b> are applied by the booking workflow today; others are stored for modules that read them.<% if (!d.canEdit) { %> You can view but not change these (super admin only).<% } %></p></div></div>
+<%- csrf_field() %>
+<form id="sf"><% for (const [cat, items] of Object.entries(d.cats)) { %><div class="card" style="padding:14px;margin:12px 0"><h3 style="margin:0 0 8px"><%= cat %></h3><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px">
+ <% for (const s of items) { %><label><%= s.label %><%= s.enforced ? ' · enforced' : '' %>
+ <% if (s.type === 'bool') { %><br><input type="hidden" name="<%= s.key %>" value="false"><input type="checkbox" name="<%= s.key %>" value="true" <%= s.value ? 'checked' : '' %> <%= d.canEdit ? '' : 'disabled' %>>
+ <% } else if (s.type === 'select') { %><select name="<%= s.key %>" <%= d.canEdit ? '' : 'disabled' %>><% for (const o of s.options) { %><option <%= s.value === o ? 'selected' : '' %>><%= o %></option><% } %></select>
+ <% } else { %><input name="<%= s.key %>" value="<%= s.value %>" <%= s.type === 'number' ? 'type=number step=any' : '' %> <%= d.canEdit ? '' : 'readonly' %>><% } %>
+ <% if (d.canEdit) { %><small><a href="#" data-reset="<%= s.key %>">reset to default (<%= s.def === '' ? 'blank' : s.def %>)</a></small><% } %></label><% } %></div></div><% } %>
+<% if (d.canEdit) { %><button class="btn primary" id="ssave">Save changes</button> <span data-out style="font-size:13px"></span><% } %></form>
+<h3>Change history</h3><div class="card" style="overflow:auto"><table class="tbl" style="width:100%"><thead><tr><th>When</th><th>Setting</th><th>From</th><th>To</th><th>User</th></tr></thead><tbody>
+<% for (const h of d.history) { %><tr><td><%= new Date(h.created_at).toISOString().replace('T', ' ').slice(0, 16) %></td><td><code><%= h.key %></code></td><td><%= h.old_value %></td><td><%= h.new_value %></td><td>#<%= h.user_id || '—' %></td></tr><% } %>
+<% if (!d.history.length) { %><tr><td colspan="5" style="text-align:center;padding:16px;color:#6b7a90">No changes yet.</td></tr><% } %></tbody></table></div>
+<script>
+function mcPost(url, body) { var p = new URLSearchParams(); Object.keys(body).forEach(function (k) { p.append(k, body[k]); }); return fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: p.toString() }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); }); }
+var MC_TOKEN = document.querySelector('input[name=_token]').value;
+</script>
+<script>
+var f = document.getElementById('sf'), out = f.querySelector('[data-out]');
+f.onsubmit = function (e) { e.preventDefault(); var b = { _token: MC_TOKEN }; new FormData(f).forEach(function (v, k) { b[k] = v; }); mcPost('/admin/master/settings/save', b).then(function (x) { out.style.color = x.ok ? '#1e8e3e' : '#c0392b'; out.textContent = x.ok ? 'Saved (' + x.j.changed + ' changed).' : x.j.message; if (x.ok) setTimeout(function () { location.reload(); }, 600); }); };
+document.querySelectorAll('[data-reset]').forEach(function (a) { a.onclick = function (e) { e.preventDefault(); if (!confirm('Reset this setting to its default?')) return; mcPost('/admin/master/settings/' + a.getAttribute('data-reset') + '/reset', { _token: MC_TOKEN }).then(function (x) { if (x.ok) location.reload(); else alert(x.j.message); }); }; });
+</script>
+</div>
+<% __output = end(__output) %>

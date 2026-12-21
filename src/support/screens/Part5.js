@@ -72,6 +72,7 @@ class Part5 {
                 B.chart('XAF / USD (30 days)', 'line', 4, {'series' : ['XAF per USD'], 'base' : 606, 'var' : 5, 'h' : 200}),
             ], 'Multi-currency settings and daily rates', ['Update Rates|refresh-cw|primary']),
             'partner-options' : P.s('Partner Options by Country', [], 'Business types and KYC document types per country'),
+            'country-partners' : P.s('Country Partner Availability', [], 'Which partners are available in each country, for which services and modes'),
             'tax-vat' : P.lst('Tax & VAT Configuration', 'taxes', [
                 'Tax Rules|6|0|percent|blue', 'Default VAT|19.25%|—|receipt|yellow', 'Exempt Services|2|0|badge-check|green', 'Jurisdictions|4|0|globe|purple',
             ], {'actions' : ['Add Tax Rule|plus|primary']}),

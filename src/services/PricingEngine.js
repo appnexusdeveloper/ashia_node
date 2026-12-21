@@ -278,8 +278,10 @@ async function calculate(raw, opt = {}) {
       if (amt > 0n) { discountDec = amt; discounts.push({ code: 'contract_discount', label: `${type || 'Contract discount'}${useFixed ? '' : ` (${pct}%)`} - ${c.contract_no}`, amount: -toNum(amt, dp) }); }
     }
   }
-  const net = subtotal - discountDec; const taxRate = Number(tariff.tax_pct || 0); const taxDec = rd(pctOf(net, taxRate));
-  const taxes = taxRate > 0 ? [{ code: 'tax', label: `VAT (${taxRate}%)`, rate: taxRate, amount: toNum(taxDec, dp) }] : [];
+  const net = subtotal - discountDec; let taxRate = Number(tariff.tax_pct || 0); let masterFixed = 0;
+  if (!(taxRate > 0)) { try { const mt = await require('./MasterItems').taxFor({ country: tariff.origin_country || 'CM', service: tariff.service_type, mode: tariff.mode, date: (typeof date === 'string' && date) || undefined }); if (mt) { taxRate = mt.rate; masterFixed = mt.fixed || 0; } } catch (e) { /* keep tariff tax */ } }   // Master Data tax rule when the tariff carries no tax of its own
+  const taxDec = masterFixed > 0 ? rd(fromNum(masterFixed, dp)) : rd(pctOf(net, taxRate));
+  const taxes = masterFixed > 0 ? [{ code: 'tax', label: 'Tax (fixed)', rate: 0, amount: toNum(taxDec, dp) }] : taxRate > 0 ? [{ code: 'tax', label: `VAT (${taxRate}%)`, rate: taxRate, amount: toNum(taxDec, dp) }] : [];
   const total = net + taxDec;
   const created = new Date(); const ref = `PC-${created.toISOString().slice(2, 10).replace(/-/g, '')}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
   const until = [day(tariff.effective_until), cr && cr.contract ? day(cr.contract.end_date) : null].filter(Boolean).sort()[0] || null;

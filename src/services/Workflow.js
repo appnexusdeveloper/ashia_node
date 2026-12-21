@@ -20,6 +20,12 @@ const morphClass = (m) => MORPH + (typeof m === 'string' ? m : m.constructor.nam
  * Every method that writes accepts an optional trailing `tx` (open Sequelize transaction) so it can join the
  * caller's transaction (Eloquent reused the connection's current transaction implicitly).
  */
+/** Only staff (users table) can be stored as the actor: customer / app-account ids are different records and would break the user_id foreign key. */
+async function staffId(user, tx) {
+  if (!user || !user.id) return null;
+  const [r] = await models.sequelize.query('SELECT id FROM users WHERE id = :id', { replacements: { id: user.id }, type: 'SELECT', transaction: tx });
+  return r ? user.id : null;
+}
 class Workflow {
   // ───────────── history / audit
 
@@ -27,9 +33,9 @@ class Workflow {
     const user = u || k.authUser();
     await models.StatusHistory.create({
       subject_type: morphClass(subject), subject_id: subject.id,
-      from_status: from, to_status: to, note, user_id: user ? user.id : null,
+      from_status: from, to_status: to, note, user_id: await staffId(user, tx),
     }, { transaction: tx });
-    if (subject.constructor.name === 'Shipment') await require('./ShipmentOps').mirrorLegacy(subject.id, from, to, note, user, tx);   // keep the Shipments timeline/audit complete for changes made through older screens
+    if (subject.constructor.name === 'Shipment') await require('./ShipmentOps').mirrorLegacy(subject.id, from, to, note, (await staffId(user, tx)) ? user : null, tx);   // keep the Shipments timeline/audit complete for changes made through older screens
   }
 
   static async audit(event, page, id, tx = null) {
@@ -37,7 +43,7 @@ class Workflow {
     const req = require('../support/requestContext').request();
     const now = new Date();
     await models.sequelize.getQueryInterface().bulkInsert('action_log', [{
-      user_id: user ? user.id : null, event, label: php.ucfirst(event) + ` #${id}`,
+      user_id: await staffId(user, tx), event, label: php.ucfirst(event) + ` #${id}`,
       page, context: req && req.ip ? req.ip : null, created_at: now, updated_at: now,
     }], { transaction: tx });
   }

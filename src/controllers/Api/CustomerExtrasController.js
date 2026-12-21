@@ -51,7 +51,9 @@ module.exports = {
     const { key, since } = range(req); const rows = await inRange(c, since);
     const by = {}; rows.forEach((r) => { by[r.status] = (by[r.status] || 0) + 1; });
     const done = rows.filter((r) => r.status === 'Delivered' && r.delivered_at && r.eta); const onTime = done.filter((r) => day(r.delivered_at) <= day(r.eta)).length;
-    ok(res, { range: key, total: rows.length, by_status: by, total_value: rows.reduce((s, r) => s + num(r.value), 0), delivered: done.length, on_time_rate: done.length ? Math.round((onTime / done.length) * 100) : null });
+    // active / in-transit: same definitions and scope as /customer/portal-dashboard (all of the customer's shipments)
+    const [live] = await q("SELECT SUM(CASE WHEN status NOT IN ('Delivered','Cancelled') THEN 1 ELSE 0 END) a, SUM(CASE WHEN status IN (" + require('../../support/ShipmentStages').sqlList(require('../../support/ShipmentStages').IN_TRANSIT) + ") THEN 1 ELSE 0 END) t FROM shipments WHERE customer_id=:c AND deleted_at IS NULL", { c: c.id });
+    ok(res, { range: key, active: num(live && live.a), active_shipments: num(live && live.a), in_transit: num(live && live.t), total: rows.length, by_status: by, total_value: rows.reduce((s, r) => s + num(r.value), 0), delivered: done.length, on_time_rate: done.length ? Math.round((onTime / done.length) * 100) : null });
   }),
   trend: wrap(async (req, res, c) => {
     const { key, since } = range(req); const rows = await inRange(c, since); const monthly = RANGES[key] > 90; const buckets = {};

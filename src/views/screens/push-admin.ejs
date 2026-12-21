@@ -1,9 +1,9 @@
 <% layout('layouts/admin') %>
 <% section('title', screen.title) %>
-<% begin('content', __output) %>
+<% begin('content', __output) %><div data-own>
 <% const st = push.status; %>
 <div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
-<div class="page-head"><div><h1><%= screen.title %></h1><p>Firebase Cloud Messaging for the customer, partner and driver apps. Devices register themselves after login.</p></div></div>
+<div class="page-head"><div><h1><%= typeof t === 'function' ? t('nav.screen.master.' + slug, screen.title) : screen.title %></h1><p>Firebase Cloud Messaging for the customer, partner and driver apps. Devices register themselves after login.</p></div></div>
 <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin:14px 0">
   <div class="card" style="padding:14px"><small>FCM status</small><div style="font-size:20px;font-weight:800;color:<%= st.configured ? '#1a7f37' : '#c0392b' %>"><%= st.configured ? 'Connected' : 'Not configured' %></div><small><%= st.source || 'no key set' %></small></div>
   <div class="card" style="padding:14px"><small>Firebase project</small><div style="font-size:18px;font-weight:800"><%= st.project_id || '—' %></div><small><%= st.client_email || '' %></small></div>
@@ -83,4 +83,5 @@ document.querySelectorAll('form[data-push-form]').forEach(function (f) {
   });
 });
 </script>
+</div>
 <% __output = end(__output) %>

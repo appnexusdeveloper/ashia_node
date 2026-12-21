@@ -199,6 +199,16 @@ class ScreenController {
     if (module === 'master' && screen === 'currencies') {
       return res.render('screens/currencies', { module, mod: m, slug: screen, screen: s, dash, cur: await require('./CurrencyAdminController').page() });
     }
+    if (module === 'master' && ['service-categories', 'cargo-types', 'vehicle-types', 'tax-vat', 'document-rules', 'country-partners'].includes(screen)) {
+      return res.render('screens/master-items', { module, mod: m, slug: screen, screen: s, dash, mi: await require('./MasterItemsController').page(screen, req.query) });
+    }
+    if (module === 'master' && ['notification-config', 'language-translation', 'system-settings'].includes(screen)) {
+      const MC = require('./MasterConfigController'); const d = screen === 'notification-config' ? await MC.notificationPage() : screen === 'language-translation' ? await MC.languagePage(req.query) : await MC.settingsPage(req);
+      return res.render('screens/master-' + screen, { module, mod: m, slug: screen, screen: s, dash, d, q: req.query });
+    }
+    if (module === 'master' && screen === 'geography') {
+      return res.render('screens/geography', { module, mod: m, slug: screen, screen: s, dash, geo: await require('./GeoAdminController').page(req.query) });
+    }
     if (module === 'master' && screen === 'partner-options') {
       return res.render('screens/partner-options', { module, mod: m, slug: screen, screen: s, dash, opt: await require('./PartnerOptionsAdminController').page(req.query) });
     }
@@ -224,6 +234,10 @@ class ScreenController {
         const mp = await (await require('../services/ExecutiveDashboard').make(req, req.user)).map();
         s = { ...s, blocks: (s.blocks || []).map((b) => (b.t === 'map' && !b.live ? { ...b, pins: mp.pins, routes: mp.routes } : b)) };
       } catch (e) { console.error('[global-ops map]', e); }
+    }
+    {   // Country selects in generic forms come from the central Country master (no hardcoded lists)
+      const names = require('../services/Locations').countries().map((c) => c.name);
+      s = { ...s, blocks: (s.blocks || []).map((b) => (b.t === 'form' ? { ...b, fields: (b.fields || []).map((f) => (f.type === 'select' && /^country\b/i.test(String(f.label)) ? { ...f, opts: names } : f)) } : b)) };
     }
     return res.render('screens/page', { module, mod: m, slug: screen, screen: s, dash, payment_mode: module === 'payments' ? require('../support/PaymentMode').mode() : null });
   }

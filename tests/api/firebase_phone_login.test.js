@@ -59,7 +59,7 @@ test('driver added by a transporter is activated by the first Firebase login, no
   const dp = `+2376${stamp}13`; const d = await models.Driver.create({ code: `FDR${stamp}`, name: 'Fire Driver', phone: dp, status: 'Pending' });
   const r = await post('/driver/auth/firebase/login', { id_token: mint(dp), device_id: 'd', platform: 'android' });
   assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.data.must_set_password, false); assert.equal(r.body.data.driver.code, d.code); assert.ok(r.body.data.access_token);
-  await d.reload(); assert.ok(d.user_id); const u = await models.User.findByPk(d.user_id); assert.ok(u.phone_verified_at && u.firebase_verified_at);
+  await d.reload(); assert.ok(d.user_id); const u = await models.AppUser.findByPk(d.user_id); assert.ok(u.phone_verified_at && u.firebase_verified_at);
   const again = await post('/driver/auth/firebase/login', { id_token: mint(dp) }); assert.equal(again.status, 200); assert.equal(again.body.data.driver.id, d.id);
 });
 

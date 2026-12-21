@@ -50,6 +50,9 @@ Access.ROLES = {
   dispatch_staff: { label: 'Dispatch Staff', modules: ['smart-wms'] },
   security_personnel: { label: 'Security Personnel', modules: ['smart-wms'] },
   finance_billing: { label: 'Finance/Billing Staff', modules: ['smart-wms', 'finance', 'payments'] },
+  customs_documentation_officer: { label: 'Customs & Documentation Officer', modules: ['international', 'trade', 'shipments', 'bookings', 'reports'] },
+  border_operations_coordinator: { label: 'Border Operations Coordinator', modules: ['international', 'global-ops', 'shipments', 'dispatch', 'reports'] },
+  pricing_procurement: { label: 'Pricing & Procurement', modules: ['international', 'pricing', 'bookings', 'marketplace', 'reports'] },
   shipper: { label: 'Shipper (Customer)', modules: ['marketplace'] },
   transporter: { label: 'Transporter Partner', modules: ['marketplace'] },
 };

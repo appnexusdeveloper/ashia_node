@@ -30,6 +30,24 @@ module.exports = (authApi, limit) => {
     } catch (e) { next(e); }
   };
   const sec = (m, p, h) => { const mw = []; if (p.startsWith('/partner/') && !OPEN.test(p)) mw.push(wrap(active)); if (m !== 'get' && GATED.test(p)) mw.push(verified); return r[m](p, authApi, ...mw, wrap(h)); };
+  // Cross-border (SRS 5): corridor/permit onboarding, opportunities, quotation, per-leg assignment, payouts. Scoped to the signed-in transporter.
+  { const P = require('../services/CrossBorderProvider'); const T = async (q) => (await H.partnerOf(q)).id; const body = (q) => q.body || {};
+    sec('post', '/partner/cross-border/legs/:id/closure', async (q, s) => ok(s, await require('../services/CrossBorderExtra').submitLegClosure(q.params.id, body(q).note, await T(q)), 'Closure submitted for review.'));
+    sec('get', '/partner/cross-border/compliance', async (q, s) => ok(s, await P.myCompliance(await T(q))));
+    sec('get', '/partner/cross-border/permit-types', async (q, s) => ok(s, await require('../services/CrossBorder').permitTypes()));
+    sec('post', '/partner/cross-border/corridors', async (q, s) => ok(s, await P.declareCorridor(await T(q), body(q).corridor_id), 'Corridor submitted for Admin approval.', 201));
+    sec('post', '/partner/cross-border/permits', async (q, s) => ok(s, await P.addProviderPermit(await T(q), body(q)), 'Permit saved.', 201));
+    sec('post', '/partner/cross-border/vehicles/:id/permits', async (q, s) => ok(s, await P.addVehiclePermit(await T(q), q.params.id, body(q)), 'Vehicle permit saved.', 201));
+    sec('post', '/partner/cross-border/drivers/:id/travel-documents', async (q, s) => ok(s, await P.addDriverDoc(await T(q), q.params.id, body(q)), 'Travel document saved.', 201));
+    sec('post', '/partner/cross-border/partners', async (q, s) => ok(s, await P.addPartner(await T(q), body(q)), 'Partner saved.', 201));
+    sec('get', '/partner/cross-border/opportunities', async (q, s) => ok(s, await P.opportunities(await T(q), q.query.corridor)));
+    sec('post', '/partner/cross-border/opportunities/:id/quotation', async (q, s) => ok(s, await P.submitQuote(await T(q), q.params.id, body(q)), 'Quotation submitted.', 201));
+    sec('get', '/partner/cross-border/legs', async (q, s) => ok(s, await P.myLegs(await T(q))));
+    sec('post', '/partner/cross-border/legs/:id/respond', async (q, s) => ok(s, await P.respondLeg(await T(q), q.params.id, body(q).decision, body(q).reason), 'Response recorded.'));
+    sec('post', '/partner/cross-border/legs/:id/resources', async (q, s) => ok(s, await P.assignResources(await T(q), q.params.id, body(q)), 'Resources assigned.'));
+    sec('get', '/partner/cross-border/payouts', async (q, s) => ok(s, await P.myPayouts(await T(q)))); }
+  // Cross-border app endpoints (field names as the apps send them): corridors, permits, travel documents, legs, handover, extra charges, quote extras.
+  require('./crossBorderApp').partner(sec, r, authApi, wrap, H);
   const lim = (m, p, ...h) => r[m](p, limit, ...h.map(wrap));
 
   // Smart alerts: operating location, radius alerts, quotations (partner must be Active; /partner/smart/* is not in OPEN)
@@ -47,6 +65,9 @@ module.exports = (authApi, limit) => {
   sec('post', '/partner/smart/bookings/:id/quotation', sm((q, t) => SA.submitQuotation(t, q.params.id, q.body || {}))); sec('delete', '/partner/smart/bookings/:id/quotation', sm((q, t) => SA.withdrawQuotation(t, q.params.id)));
   sec('get', '/partner/geofence/settings', sm((q, t) => require('../services/TripGeo').settingsOf(t)));
   sec('put', '/partner/geofence/settings', sm((q, t) => require('../services/TripGeo').saveSettings(t, q.body || {}).catch((e) => { if (e.status === 422) throw new ApiError(422, 'The given data was invalid.', Object.fromEntries(Object.entries(e.errors || {}).map(([k, v]) => [k, [v]]))); throw e; })));
+  sec('post', '/partner/smart/bookings/:id/accept', sm((q, t) => SA.acceptBooking(t, q.params.id, q.body || {})));
+  // only the accepted transporter may touch a booking beyond its alert/quotation: 404 for everyone else (inspection, route-plan, assignment, trip, POD, documents, live location)
+  r.use(/^\/partner\/smart\/bookings\/(\d+)\/(inspection|route-plan|assignment|trip|pod|documents|live-location)(\/|$)/, authApi, wrap(async (req, res, next) => { await SA.requireAccepted(await tid(req), req.params[0]); next(); }));
   sec('get', '/partner/smart/bookings/:id/live-location', sm(async (q, t) => { const o = (await require('../models').sequelize.query('SELECT transporter_id FROM booking_offers WHERE booking_id = :b', { replacements: { b: q.params.id }, type: 'SELECT' }))[0]; if (!o || String(o.transporter_id) !== String(t)) throw new ApiError(404, 'Booking not found.'); return require('../services/FleetGeo').liveForBooking(q.params.id); }));
   sec('get', '/partner/smart/bookings/:id/inspection', sm((q, t) => require('../services/TripInspection').forPartner(t, q.params.id)));
   sec('post', '/partner/smart/bookings/:id/inspection', async (req, res) => { const r = await require('../services/TripInspection').submit(await tid(req), req.params.id, req); ok(res, r, r.already ? 'Inspection already submitted.' : 'Inspection submitted.', r.already ? 200 : 201); });
@@ -188,7 +209,7 @@ module.exports = (authApi, limit) => {
   sec('get', '/partner/reports/summary', H.reportSummary); sec('get', '/partner/reports/trips', H.report('rTrips')); sec('get', '/partner/reports/vehicle-utilisation', H.report('rUtil')); sec('get', '/partner/reports/driver-performance', H.report('rDrivers')); sec('get', '/partner/reports/earnings', H.report('rEarn')); sec('get', '/partner/reports/download', H.reportDownload);
   sec('get', '/partner/performance/jobs', H.perfJobs);
   sec('get', '/partner/support-tickets', H.tickets); sec('post', '/partner/support-tickets', H.ticketCreate); sec('get', '/partner/support-tickets/:id', H.ticketShow); sec('post', '/partner/support-tickets/:id/replies', H.ticketReply); sec('post', '/partner/support-tickets/:id/attachments', H.ticketAttach); sec('get', '/partner/support/files/:id', H.ticketFile);
-  pub('get', '/master/ticket-categories', H.master('ticketCategories')); sec('get', '/partner/support/contact', async (q, s) => { await H.partnerOf(q); ok(s, M.supportContact); });
+  pub('get', '/master/ticket-categories', H.master('ticketCategories')); sec('get', '/partner/support/contact', async (q, s) => { await H.partnerOf(q); ok(s, await require('../services/CrossBorderApp').supportContact()); });
   sec('get', '/partner/conversations', H.conversations); sec('get', '/partner/conversations/:id/messages', H.messages); sec('post', '/partner/conversations/:id/messages', H.send);
   sec('get', '/partner/announcements', async (q, s) => { await H.partnerOf(q); ok(s, M.announcements); }); sec('get', '/partner/knowledge-base', async (q, s) => { await H.partnerOf(q); const t = String(q.query.q || '').toLowerCase(); ok(s, M.knowledgeBase.filter((k) => !t || `${k.title} ${k.body}`.toLowerCase().includes(t))); });
   sec('get', '/partner/document-centre', H.docCentre);

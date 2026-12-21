@@ -56,6 +56,7 @@ class Part3 extends Presets {
     static international()
     {
         return Part3.mod('International Freight', 'plane', {
+            'cross-border-road' : Part3.s('Cross-Border Road Freight', [], 'Corridors, border board, customs desk, extra charges and alerts', []),
             'intl-overview' : Part3.s('International Freight Overview', [
                 B.kpis('Intl. Shipments|1,642|+18%|globe|blue', 'In Customs|126|+14|stamp|yellow', 'Active Corridors|42|+3|route|purple', 'Avg. Transit|7.4 days|−0.6|timer|green', 'Revenue (30d)|$308k|+24%|coins|pink'),
                 B.map('Corridor Map', 8),

@@ -17,7 +17,7 @@ const TABLES = {
   facilities: { table: 'rp_facilities', title: 'Facilities', order: 'country, code, id' },
   surcharges: { table: 'rp_surcharges', title: 'Surcharges & detention', order: 'country, code, id' },
   lanes: { table: 'rp_lanes', title: 'Lanes', order: 'country, from_city, to_city, id' },
-  settings: { table: 'rp_settings', title: 'Settings (GST, rounding, density, validity)', order: 'country, key, id' },
+  settings: { table: 'rp_settings', title: 'Settings (Tax, rounding, density, validity)', order: 'country, key, id' },
 };
 const SKIP = new Set(['id', 'created_at', 'updated_at', 'version']);
 const err = (status, message, errors) => Object.assign(new Error(message), { status, errors });

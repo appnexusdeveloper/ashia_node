@@ -422,7 +422,7 @@ class DataController {
           csv(out, []);
           csv(out, ['Recent Shipments']);
           csv(out, ['Shipment No.', 'Customer', 'Route', 'Service', 'Status', 'ETA']);
-          for (const r of d.recent) csv(out, r);
+          for (const r of d.recent) csv(out, r.slice(0, 6));
           csv(out, []);
           csv(out, ['Branch Performance']);
           csv(out, ['Branch', 'Country', 'Shipments', 'Bookings', 'Revenue (USD)', 'Growth']);

@@ -11,6 +11,17 @@ const { Op } = require('sequelize');
 const models = require('../../models');
 const config = require('../../config');
 const { sequelize, Driver, Dispatch, Shipment, Vehicle, DriverRecord: R, DriverPayout } = models;
+/** The customer's own notes for a shipment's booking (pickup/delivery instructions, loading/unloading equipment, fragile/hazardous): shown to the driver ahead of the generic safety rules. Best effort. */
+async function customerNotes(shipmentId) {
+  const notes = [];
+  try {
+    const sh = await Shipment.findByPk(shipmentId); const bid = sh && sh.booking_id; if (!bid) return notes; const q = (sql) => sequelize.query(sql, { replacements: { b: bid }, type: 'SELECT' }).catch(() => []);
+    for (const x of await q("SELECT type, instructions FROM booking_addresses WHERE booking_id = :b AND instructions IS NOT NULL AND instructions <> ''")) notes.push({ title: `${x.type === 'Pickup' ? 'Pickup' : 'Delivery'} instructions: ${x.instructions}`, source: 'customer' });
+    for (const x of await q('SELECT loading_equipment, unloading_equipment FROM booking_transport_requirements WHERE booking_id = :b')) { if (x.loading_equipment) notes.push({ title: `Loading equipment: ${x.loading_equipment}`, source: 'customer' }); if (x.unloading_equipment) notes.push({ title: `Unloading equipment: ${x.unloading_equipment}`, source: 'customer' }); }
+    for (const x of await q('SELECT fragile, hazardous FROM booking_cargo_details WHERE booking_id = :b')) { if (x.fragile) notes.push({ title: 'Fragile cargo: handle with care', source: 'customer' }); if (x.hazardous) notes.push({ title: 'Hazardous cargo: follow safety rules', source: 'customer' }); }
+  } catch (e) { /* notes are best effort */ }
+  return notes;
+}
 const { ApiError, ok } = require('../../utils/apiResponse');
 const C = require('./MobileAuthController');
 const AC = require('./CustomerAccountController');
@@ -113,6 +124,7 @@ async function notify(req, title, body, type = 'trips', a) { await add(req, 'not
 async function asg(req) {
   await driverOf(req);
   const a = await Dispatch.findOne({ where: { id: parseInt(req.params.id, 10) || 0, driver_id: req.driver.id } });
+  if (a && a.shipment_id && req.method !== 'GET') { try { const [u] = await sequelize.query("SELECT id FROM dispatch_jobs WHERE shipment_id = :s AND driver_id = :d AND acceptance_status IS NOT NULL AND acceptance_status <> 'accepted' LIMIT 1", { replacements: { s: a.shipment_id, d: req.driver.id }, type: 'SELECT' }); if (u) throw new ApiError(409, 'This job has not been accepted by the transporter yet.', {}, 'job_not_accepted'); } catch (e) { if (e instanceof ApiError) throw e; } }
   if (!a || !(await jobBacked(a, req.driver.id))) throw new ApiError(404, 'Assignment not found.');
   return a;
 }
@@ -162,8 +174,8 @@ function create(o) {
   return async (req, res) => {
     await driverOf(req); const a = o.scope === 'a' ? await asg(req) : null; const b = req.body || {};
     need(b, o.need || []); (o.num || []).forEach((f) => num(b, f)); if (o.geo) geo(b);
+    if (o.idempotent) { const prev = await R.findOne({ where: { dispatch_id: a.id, kind: o.kind } }); if (prev) { if (o.onRepeat) await o.onRepeat(req, a); return ok(res, out(prev), o.repeatMsg || 'Already acknowledged.'); } }   // a repeat is answered from the saved record before any other check
     if (o.check) await o.check(b, req, a);
-    if (o.idempotent) { const prev = await R.findOne({ where: { dispatch_id: a.id, kind: o.kind } }); if (prev) { if (o.onRepeat) await o.onRepeat(req, a); return ok(res, out(prev), 'Already acknowledged.'); } }
     if (o.once && await R.findOne({ where: { dispatch_id: a.id, kind: o.kind } }) && !o.repeat) throw new ApiError(409, 'This has already been submitted for the trip.');
     const fl = o.files ? files(req, { optional: o.files === 'optional' }) : [];
     const key = req.get('Idempotency-Key');
@@ -171,6 +183,7 @@ function create(o) {
     const data = { ...b, ...(fl.length ? { files: fl } : {}), ...(o.fn ? await o.fn(req, a, b) : {}) };
     if (o.from) { if (o.to) { await step(req, a, o.from, o.to, b.note); if (o.to === 'at_pickup' && ['Assigned', 'Available'].includes(req.driver.status)) await req.driver.update({ status: 'On Trip' }); } else { const cur = await stateOf(a); if (!o.from.includes(cur)) throw new ApiError(409, `This action is not allowed while the trip is "${cur}".`, {}, 'INVALID_TRIP_STATE'); } }
     const r = await add(req, o.kind, data, { a, status: o.status || 'submitted', ref: key });
+    if (o.after) { try { await o.after(req, a, b); } catch (e) { console.error('[driver] after-hook', o.kind, e.message); } }   // runs only once the action was accepted
     if (o.notify) await notify(req, o.notify, o.kind.replace(/_/g, ' '), o.type || 'trips', a);
     return ok(res, { ...out(r), ...(o.to ? { trip_state: o.to } : {}) }, o.msg || 'Saved.', 201);
   };
@@ -235,6 +248,10 @@ async function bookingInfo(s) {
 }
 /** R41: when the transporter's team inspects the booking (booking_inspections), the check is done only once Admin approved it; otherwise the driver's own inspection counts. */
 async function inspectionDone(a, driverDone) {
+  if (driverDone) return true;
+  // the transporter's pre-trip checklist for the dispatch job (saved under the DJ job as partner_records.ref_id = -<dispatch job id>) counts as the inspection
+  try { if (a.shipment_id) { const dj = (await sequelize.query('SELECT id FROM dispatch_jobs WHERE shipment_id = :s ORDER BY id DESC LIMIT 1', { replacements: { s: a.shipment_id }, type: 'SELECT' }))[0];
+    if (dj && (await sequelize.query("SELECT id FROM partner_records WHERE kind = 'pre_trip_checklist' AND scope = 'job' AND ref_id = :r AND status IN ('submitted','approved') LIMIT 1", { replacements: { r: -Number(dj.id) }, type: 'SELECT' })).length) return true; } } catch (e) { /* fall through */ }
   try { const s = a.shipment_id ? await Shipment.findByPk(a.shipment_id) : null; if (!s || !s.booking_id) return driverDone; const TI = require('../../services/TripInspection'); if (await TI.existsFor(s.booking_id)) return TI.isApproved(s.booking_id); } catch (e) { /* fall back */ }
   return driverDone;
 }
@@ -270,9 +287,10 @@ async function tripView(req, a) {
   const bi = await bookingInfo(s);
   // a driver must never see the customer's price: shipment.value is the booking amount, so send the declared goods value (or nothing) as cargo_value instead
   let declared = null; try { if (s && s.booking_id) { const cg = await sequelize.query('SELECT declared_value FROM booking_cargo_details WHERE booking_id = :b', { replacements: { b: s.booking_id }, type: 'SELECT' }); if (cg[0] && Number(cg[0].declared_value) > 0) declared = Number(cg[0].declared_value); } } catch (e) { /* none */ }
+  const xbCorridor = await require('../../services/CrossBorderApp').corridorOfShipment(a.shipment_id).catch(() => null);
   return {
-    id: a.id, assignment_id: adm.assignment_id, job_id: adm.job_id, job_number: adm.job_number, reference: s ? s.number : `TRIP-${a.id}`, status: state, progress: PCT[state] || 0, progress_percent: PCT[state] || 0, cross_border: bi.cross_border === true, dispatch_status: a.status, dispatched_at: a.dispatched_at, completed_at: a.completed_at, accepted_at: ack ? ack.created_at : null,
-    service: s && s.service, origin: s && s.origin, destination: s && s.destination, eta: s && s.eta, containers: (s && s.containers) || bi.container_qty || 0, cargo_value: declared, cargo_weight_kg: bi.weight_kg, requested_vehicle_type: bi.vehicle_type, pickup_date: bi.pickup_date || (s && s.pickup_date) || null, pickup_time: bi.pickup && bi.pickup.time, pickup_contact: bi.pickup ? { name: bi.pickup.name, phone: bi.pickup.phone } : null, pickup_instructions: bi.pickup && bi.pickup.instructions, shipment_status: s && s.status,
+    id: a.id, assignment_id: adm.assignment_id, job_id: adm.job_id, job_number: adm.job_number, reference: s ? s.number : `TRIP-${a.id}`, trip_reference: s ? s.number : `TRIP-${a.id}`, status: state, progress: PCT[state] || 0, progress_percent: PCT[state] || 0, cross_border: bi.cross_border === true || !!xbCorridor, is_cross_border: bi.cross_border === true || !!xbCorridor, corridor: xbCorridor, dispatch_status: a.status, dispatched_at: a.dispatched_at, completed_at: a.completed_at, accepted_at: ack ? ack.created_at : null,
+    service: s && s.service, origin: s && s.origin, destination: s && s.destination, eta: s && s.eta, containers: (s && s.containers) || bi.container_qty || null, cargo_value: declared, cargo_weight_kg: bi.weight_kg, requested_vehicle_type: bi.vehicle_type, pickup_date: bi.pickup_date || (s && s.pickup_date) || null, pickup_time: bi.pickup && bi.pickup.time, pickup_contact: bi.pickup ? { name: bi.pickup.name, phone: bi.pickup.phone } : null, pickup_instructions: bi.pickup && bi.pickup.instructions, shipment_status: s && s.status,
     vehicle: v ? { id: v.id, plate: v.plate, type: v.type, capacity: v.capacity, ...capInfo(v.capacity) } : null, receiver: (s && (s.receiver_name || s.receiver_phone)) || bi.delivery ? { name: (s && s.receiver_name) || (bi.delivery && bi.delivery.name) || null, phone: (s && s.receiver_phone) || (bi.delivery && bi.delivery.phone) || null } : null,
   };
 }
@@ -282,7 +300,7 @@ const TAB = { upcoming: ['assigned', 'accepted', 'inspected'], active: ['at_pick
 async function jobBacked(a, driverId) {
   if (!a) return false;
   try {
-    if (a.shipment_id) { const r = await sequelize.query('SELECT id FROM dispatch_jobs WHERE shipment_id = :s AND driver_id = :d LIMIT 1', { replacements: { s: a.shipment_id, d: driverId }, type: 'SELECT' }); if (r[0]) return true; }
+    if (a.shipment_id) { const r = await sequelize.query('SELECT id FROM dispatch_jobs WHERE shipment_id = :s AND driver_id = :d AND (acceptance_status IS NULL OR acceptance_status = \'accepted\') LIMIT 1', { replacements: { s: a.shipment_id, d: driverId }, type: 'SELECT' }); if (r[0]) return true; }
     const t = await sequelize.query('SELECT id FROM transport_trips WHERE dispatch_id = :i LIMIT 1', { replacements: { i: a.id }, type: 'SELECT' }); return !!t[0];   // business-transport trips stay visible
   } catch (e) { return false; }
 }
@@ -292,7 +310,13 @@ async function allTrips(req) {
 }
 async function tripsByStatus(req) {
   const rows = await allTrips(req); const views = await Promise.all(rows.map((a) => tripView(req, a)));
-  const t = req.query.status || req.query.tab; return t && t !== 'all' ? views.filter((v) => (TAB[t] || [t]).includes(v.status)) : views;
+  const t = req.query.status || req.query.tab; if (!t || t === 'all') return views;
+  if (t === 'upcoming' || t === 'active') {   // a released dispatch (Ready for Dispatch or later) is Active even before the driver's first step
+    const rel = new Set(); try { const ids = rows.map((a) => a.shipment_id).filter(Boolean); if (ids.length) for (const r of await sequelize.query("SELECT shipment_id FROM dispatch_jobs WHERE shipment_id IN (:ids) AND status IN ('Ready for Dispatch','Dispatched','In Transit','Delayed')", { replacements: { ids }, type: 'SELECT' })) rel.add(String(r.shipment_id)); } catch (e) { /* no dispatch jobs table */ }
+    const sid = new Map(rows.map((a) => [String(a.id), String(a.shipment_id)])); const early = TAB.upcoming;
+    return views.filter((v) => { const r = rel.has(sid.get(String(v.id))); const inUp = early.includes(v.status); return t === 'upcoming' ? inUp && !r : (TAB.active.includes(v.status) || (inUp && r)); });
+  }
+  return views.filter((v) => (TAB[t] || [t]).includes(v.status));
 }
 const pager = (req, list) => { const { n, offset } = page(req); return paged(req, list.slice(offset, offset + n), list.length); };
 
@@ -532,14 +556,18 @@ const H = {
   async assignments(req, res) { return ok(res, pager(req, await tripsByStatus(req))); },
   async assignmentNew(req, res) { const t = (await tripsByStatus(req)).find((x) => x.status === 'assigned'); return ok(res, t || null); },
   async assignment(req, res) { const a = await asg(req); const v = await tripView(req, a); const s = a.shipment_id && await Shipment.findByPk(a.shipment_id); return ok(res, { ...v, shipment: s ? { number: s.number, status: s.status, service: s.service } : null }); },
-  async cargo(req, res) { const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); return ok(res, { shipment: s && s.number, service: s && s.service, containers: s && s.containers, value: await declaredOf(s), photos: (await R.findAll({ where: { dispatch_id: a.id, kind: { [Op.in]: ['loading_photo', 'cargo_photo'] } } })).map((r) => withLink(req, r)) }); },
+  async cargo(req, res) { const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); const cg = (s && s.booking_id ? (await sequelize.query('SELECT description, category, weight, packages, volume, fragile, hazardous FROM booking_cargo_details WHERE booking_id = :b', { replacements: { b: s.booking_id }, type: 'SELECT' }).catch(() => []))[0] : null) || {};
+    const bw = s && s.booking_id ? (await sequelize.query('SELECT weight_kg FROM bookings WHERE id = :b', { replacements: { b: s.booking_id }, type: 'SELECT' }).catch(() => []))[0] : null;
+    const handling = [cg.fragile ? 'fragile' : null, cg.hazardous ? 'hazardous' : null].filter(Boolean);
+    return ok(res, { shipment: s && s.number, trip_reference: s && s.number, service: s && s.service, containers: (s && Number(s.containers) > 0) ? Number(s.containers) : null, value: await declaredOf(s),
+      description: cg.description || null, category: cg.category || null, total_packages: cg.packages == null ? null : Number(cg.packages), total_weight_kg: Number(cg.weight) > 0 ? Number(cg.weight) : (bw && bw.weight_kg != null ? Number(bw.weight_kg) : null), volume_m3: cg.volume == null ? null : Number(cg.volume), handling, photos: (await R.findAll({ where: { dispatch_id: a.id, kind: { [Op.in]: ['loading_photo', 'cargo_photo'] } } })).map((r) => withLink(req, r)) }); },
   async locations(req, res) { const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); const bi = await bookingInfo(s); const rc = { name: (s && s.receiver_name) || (bi.delivery && bi.delivery.name) || null, phone: (s && s.receiver_phone) || (bi.delivery && bi.delivery.phone) || null }; return ok(res, { pickup: { address: (bi.pickup && bi.pickup.address) || (s && s.origin), contact: bi.pickup ? { name: bi.pickup.name, phone: bi.pickup.phone } : null, date: bi.pickup_date, time: bi.pickup && bi.pickup.time, instructions: bi.pickup && bi.pickup.instructions }, delivery: { address: (bi.delivery && bi.delivery.address) || (s && s.destination), contact: rc.name || rc.phone ? rc : null } }); },
   async route(req, res) {
     const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); const cps = await R.findAll({ where: { dispatch_id: a.id, kind: 'checkpoint_plan' }, order: [['id', 'ASC']] }); const pl = await places(a, s);
     const stops = [{ order: 1, seq: 1, type: 'pickup', ...pl.pickup }, ...cps.map((c, i) => { const d = J(c.data); return { order: i + 2, seq: i + 2, type: 'checkpoint', ...d, name: d.name || null, address: d.address || d.name || null, lat: d.lat != null ? Number(d.lat) : null, lng: d.lng != null ? Number(d.lng) : null }; }), { order: cps.length + 2, seq: cps.length + 2, type: 'delivery', ...pl.delivery }];
     return ok(res, { stops, polyline: await routePolyline(a, stops), eta: s && s.eta });
   },
-  async instructions(req, res) { const a = await asg(req); const ins = await R.findAll({ where: { dispatch_id: a.id, kind: 'instruction' } }); return ok(res, { instructions: ins.length ? ins.map(out) : M.defaultInstructions, acknowledged: !!(await R.findOne({ where: { dispatch_id: a.id, kind: 'instructions_ack' } })) }); },
+  async instructions(req, res) { const a = await asg(req); const ins = await R.findAll({ where: { dispatch_id: a.id, kind: 'instruction' } }); return ok(res, { instructions: [...(await customerNotes(a.shipment_id)), ...(ins.length ? ins.map(out) : M.defaultInstructions)], acknowledged: !!(await R.findOne({ where: { dispatch_id: a.id, kind: 'instructions_ack' } })) }); },
   async jobDocs(req, res) { const a = await asg(req); const rows = await R.findAll({ where: { dispatch_id: a.id, kind: { [Op.in]: ['job_document', 'loading_document'] } }, order: [['id', 'DESC']] }); return ok(res, rows.map((r) => withLink(req, r))); },
   async jobDocDownload(req, res) { const a = await asg(req); const r = await R.findOne({ where: { id: parseInt(req.params.docId, 10) || 0, dispatch_id: a.id, kind: { [Op.in]: ['job_document', 'loading_document'] } } }); const f = r && (J(r.data).files || [])[0]; if (!f) throw new ApiError(404, 'Document not found.'); return ok(res, link(req, f.path)); },
   async accept(req, res) { const a = await asg(req); { const cur = await stateOf(a); if (cur !== 'assigned' && TAB.upcoming.concat(TAB.active, TAB.completed).includes(cur)) return ok(res, { trip_state: cur }, 'Trip already accepted.'); } await step(req, a, ['assigned'], 'accepted'); await require('../../services/driver/ops').driverResponded(req.driver.id, a.shipment_id, 'accept').catch(() => {}); if (['Available', 'Off Duty', 'Active', 'Unavailable'].includes(req.driver.status)) await req.driver.update({ status: 'Assigned' }); await notify(req, 'Trip accepted', `Trip ${a.id} accepted.`, 'trips', a); return ok(res, { trip_state: 'accepted' }, 'Trip accepted.'); },
@@ -595,7 +623,7 @@ const H = {
   async incidentDraftSync(req, res) { await driverOf(req); const b = req.body || {}; need(b, ['client_id', 'category']); const dup = await R.findOne({ where: { driver_id: req.driver.id, kind: 'incident', ref: String(b.client_id).slice(0, 80) } }); if (dup) return ok(res, out(dup), 'Already synced.'); const a = b.assignment_id ? await Dispatch.findOne({ where: { id: b.assignment_id, driver_id: req.driver.id } }) : null; const r = await add(req, 'incident', b, { a, status: 'reported', ref: String(b.client_id).slice(0, 80) }); return ok(res, out(r), 'Synced.', 201); },
   async sos(req, res) { await driverOf(req); geo(req.body || {}); const trips = await tripsByStatus(req); const act = trips.find((t) => TAB.active.includes(t.status)); const r = await add(req, 'incident', { category: 'emergency', severity: 'critical', sos: true, ...(req.body || {}) }, { a: act ? { id: act.id } : null, status: 'sos' }); await notify(req, 'SOS sent', 'Operations and safety have been alerted.', 'system'); return ok(res, { ...out(r), notified: ['operations', 'safety'], emergency_numbers: M.emergencyContacts }, 'SOS sent.', 201); },
   // ── delivery / POD ──
-  async delivery(req, res) { const a = await asg(req); const s = await Shipment.findByPk(a.shipment_id); const pl = await places(a, s); const bi = await bookingInfo(s); return ok(res, { destination: s && s.destination, delivery_location: pl.delivery, receiver: recv(s, bi), cargo_type: (bi.cargo && (bi.cargo.type || bi.cargo.description)) || (s && s.cargo_type) || null, cargo_description: (bi.cargo && bi.cargo.description) || null, total_packages: (bi.cargo && bi.cargo.packages) || (s && s.total_packages) || null, weight_kg: bi.weight_kg, trip_state: await stateOf(a) }); },
+  async delivery(req, res) { const a = await asg(req); await H.syncDeliveryStage(a); const s = await Shipment.findByPk(a.shipment_id); const pl = await places(a, s); const bi = await bookingInfo(s); return ok(res, { destination: s && s.destination, delivery_location: pl.delivery, receiver: recv(s, bi), cargo_type: (bi.cargo && (bi.cargo.type || bi.cargo.description)) || (s && s.cargo_type) || null, cargo_description: (bi.cargo && bi.cargo.description) || null, total_packages: (bi.cargo && bi.cargo.packages) || (s && s.total_packages) || null, weight_kg: bi.weight_kg, trip_state: await stateOf(a) }); },
   async otpSend(req, res) { const a = await asg(req); if (await stateOf(a) !== 'at_delivery') throw new ApiError(409, 'Confirm delivery arrival first.', {}, 'INVALID_TRIP_STATE'); const rc = await latest(req, 'receiver', { dispatch_id: a.id }); const phone = (req.body || {}).phone || (rc && J(rc.data).phone) || recv(await Shipment.findByPk(a.shipment_id), await bookingInfo(await Shipment.findByPk(a.shipment_id))).phone; if (!phone || !validPhone(normPhone(phone))) throw E('phone', 'A valid receiver phone is required.'); const code = await createOtp(`${normPhone(phone)}#${a.id}`, 'delivery'); await add(req, 'delivery_otp', { phone: normPhone(phone) }, { a, status: 'sent' }); return ok(res, { sent: true, ...devOtp(code) }, 'Code sent to the receiver.'); },
   async otpVerify(req, res) { const a = await asg(req); need(req.body || {}, ['otp']); const s = await latest(req, 'delivery_otp', { dispatch_id: a.id, status: 'sent' }); if (!s) throw new ApiError(409, 'Send the delivery code first.'); await checkOtp(`${J(s.data).phone}#${a.id}`, 'delivery', req.body.otp); await s.update({ status: 'verified' }); return ok(res, { verified: true }, 'Code verified.'); },
   async pod(req, res) {
@@ -603,10 +631,15 @@ const H = {
     if (!(await has('receiver'))) throw new ApiError(422, 'The given data was invalid.', { receiver: ['Record the receiver first.'] }); if (!(await has('delivery_outcome'))) throw new ApiError(422, 'The given data was invalid.', { outcome: ['Submit the delivery outcome first.'] });
     if (!(await has('signature')) && !(await R.findOne({ where: { dispatch_id: a.id, kind: 'delivery_otp', status: 'verified' } }))) throw new ApiError(422, 'The given data was invalid.', { signature: ['A receiver signature or verified delivery code is required.'] });
     if (await has('pod')) throw new ApiError(409, 'The proof of delivery is immutable and has already been submitted.'); await step(req, a, ['at_delivery'], 'delivered');
-    const r = await add(req, 'pod', { notes: b.notes || null, submitted_at: new Date().toISOString() }, { a, status: 'submitted' }); const s = await Shipment.findByPk(a.shipment_id); if (s) await s.update({ delivered_at: new Date(), status: 'Delivered' });
-    return ok(res, { ...out(r), trip_state: 'delivered' }, 'Proof of delivery submitted.', 201);
+    const un0 = await R.findOne({ where: { dispatch_id: a.id, kind: 'unloading' }, order: [['id', 'DESC']] }); const ud = un0 ? J(un0.data) : {}; const sh0 = await Shipment.findByPk(a.shipment_id); const bi0 = await bookingInfo(sh0);
+    const r = await add(req, 'pod', { notes: b.notes || null, submitted_at: new Date().toISOString(), delivered_quantity: ud.delivered_quantity != null ? Number(ud.delivered_quantity) : null, condition: ud.condition || null, expected_quantity: bi0.cargo ? bi0.cargo.packages : null }, { a, status: 'submitted' }); const s = await Shipment.findByPk(a.shipment_id); if (s) { const rc0 = await latest(req, 'receiver', { dispatch_id: a.id }); const rd = rc0 ? J(rc0.data) : {}; await s.update({ delivered_at: new Date(), status: 'Delivered', ...(rd.name ? { receiver_name: String(rd.name).slice(0, 120) } : {}), ...(rd.phone ? { receiver_phone: String(rd.phone).slice(0, 40) } : {}) }); }
+    const warnings = [];
+    try { if (s && s.booking_id) { const rc1 = await latest(req, 'receiver', { dispatch_id: a.id }); const rname = rc1 ? J(rc1.data).name : null; await H.bookingNote(a, 'POD submitted', `Reference POD-${s.number} at ${new Date().toISOString().replace('T', ' ').slice(0, 16)} UTC${rname ? `, received by ${rname}` : ''}${ud.delivered_quantity != null ? `, delivered quantity ${ud.delivered_quantity}` : ''}. Pending validation by Operations.`); await require('../../services/SmartAlert').advanceTrip(s.booking_id, 'DELIVERED', null, { actor: 'driver' }).catch((e) => { if (e && e.code !== 'TRIP_ALREADY_DELIVERED') { console.error('[driver] offer not moved to DELIVERED for booking', s.booking_id, e.message); warnings.push({ code: 'OFFER_NOT_DELIVERED', message: `The booking offer was not moved to DELIVERED (${e.message}). Operations must check booking ${s.booking_id}.` }); } }); } } catch (e) { warnings.push({ code: 'POD_SYNC_FAILED', message: `The POD was saved but the booking was not fully updated (${e.message}).` }); }
+    return ok(res, { ...out(r), trip_state: 'delivered', ...(warnings.length ? { warnings } : {}) }, 'Proof of delivery submitted.', 201);
   },
-  async podGet(req, res) { const a = await asg(req); const p = await R.findOne({ where: { dispatch_id: a.id, kind: 'pod' } }); const g = async (k) => (await R.findAll({ where: { dispatch_id: a.id, kind: k } })).map(out); return ok(res, { submitted: !!p, validation: { receiver: (await g('receiver')).length > 0, outcome: (await g('delivery_outcome')).length > 0, signature: (await g('signature')).length > 0, photos: (await g('delivery_photo')).length }, pod: p ? out(p) : null, receiver: (await g('receiver'))[0] || null, outcome: (await g('delivery_outcome'))[0] || null }); },
+  async podGet(req, res) { const a = await asg(req); await H.syncDeliveryStage(a); const p = await R.findOne({ where: { dispatch_id: a.id, kind: 'pod' } }); const g = async (k) => (await R.findAll({ where: { dispatch_id: a.id, kind: k } })).map(out); const un = (await g('unloading')).slice(-1)[0]; /* newest saved unloading record (out() flattens the record data) */ const sh = await Shipment.findByPk(a.shipment_id); const bi = await bookingInfo(sh); const otpOk = !!(await R.findOne({ where: { dispatch_id: a.id, kind: 'delivery_otp', status: 'verified' } })); const val = { receiver: (await g('receiver')).length > 0, outcome: (await g('delivery_outcome')).length > 0, signature: (await g('signature')).length > 0, otp_verified: otpOk, photos: (await g('delivery_photo')).length };
+    const pd = p ? out(p) : null;
+    return ok(res, { submitted: !!p, reference: pd ? (sh ? `POD-${sh.number}` : `POD-${p.id}`) : null, submitted_at: pd ? (pd.submitted_at || pd.created_at) : null, validation_status: p ? 'complete' : (val.receiver && val.outcome && (val.signature || otpOk) ? 'ready' : 'incomplete'), trip_reference: sh ? sh.number : null, delivered_quantity: un && un.delivered_quantity != null ? Number(un.delivered_quantity) : null, condition: (un && un.condition) || null, expected_quantity: bi.cargo ? bi.cargo.packages : null, can_submit: val.receiver && val.outcome && (val.signature || otpOk), rules: { required: ['receiver', 'outcome', 'signature_or_verified_code'], min_photos: 0, note: 'Photos are evidence only and do not block submit. Any outcome (full, partial, rejected) can be submitted.' }, validation: val, pod: pd, receiver: (await g('receiver'))[0] || null, outcome: (await g('delivery_outcome'))[0] || null }); },
   async podPdf(req, res) { const a = await asg(req); const p = await R.findOne({ where: { dispatch_id: a.id, kind: 'pod' } }); if (!p) throw new ApiError(404, 'No proof of delivery has been submitted.'); const rc = await latest(req, 'receiver', { dispatch_id: a.id }); const Pdf = require('../../support/SimplePdf'); const s = await Shipment.findByPk(a.shipment_id); const buf = Pdf.render('Proof of Delivery', [`Shipment: ${s ? s.number : a.id}`, `Driver: ${req.driver.name}`, `Receiver: ${rc ? J(rc.data).name : '-'}`, `Submitted: ${p.created_at}`]); if (!buf) throw new ApiError(500, 'PDF generation is unavailable.'); const rel = path.join(String(req.driver.id), `pod-${a.id}.pdf`); fs.mkdirSync(path.dirname(path.join(ROOT(), rel)), { recursive: true }); fs.writeFileSync(path.join(ROOT(), rel), buf); return ok(res, link(req, rel.replace(/\\/g, '/'))); },
   // ── completion ──
   async completion(req, res) { const a = await asg(req); const ex = await R.findAll({ where: { dispatch_id: a.id, kind: 'expense' } }); const ev = await R.count({ where: { dispatch_id: a.id, kind: 'incident' } }); return ok(res, { trip: await tripView(req, a), expenses_total: ex.reduce((s, r) => s + Number(J(r.data).amount || 0), 0), incidents: ev, pod_submitted: !!(await R.findOne({ where: { dispatch_id: a.id, kind: 'pod' } })), post_trip_inspection: !!(await R.findOne({ where: { dispatch_id: a.id, kind: 'post_trip_inspection' } })), vehicle_returned: !!(await R.findOne({ where: { dispatch_id: a.id, kind: 'return_condition' } })) }); },
@@ -631,7 +664,7 @@ const H = {
     const exp = await R.findAll({ where: { driver_id: req.driver.id, kind: 'reimbursement' } });
     return { trips, pay, reimb: exp };
   },
-  async earningsSummary(req, res) { const { trips, pay, reimb } = await H.earningsRows(req); const sum = (f, rows) => rows.reduce((s, r) => s + Number(r[f] || 0), 0); const paid = pay.filter((p) => /paid|approved/i.test(p.status || '')); const pending = pay.filter((p) => !/paid|approved|rejected/i.test(p.status || '')); return ok(res, { currency: await driverCurrency(req), trips_completed: trips.length, allowances: sum('allowance', pay), bonus: sum('bonus', pay), paid: sum('allowance', paid) + sum('bonus', paid), pending: sum('allowance', pending) + sum('bonus', pending), reimbursements_requested: reimb.length }); },
+  async earningsSummary(req, res) { const { trips, pay, reimb } = await H.earningsRows(req); const sum = (f, rows) => rows.reduce((s, r) => s + Number(r[f] || 0), 0); const paid = pay.filter((p) => /paid|approved/i.test(p.status || '')); const pending = pay.filter((p) => !/paid|approved|rejected/i.test(p.status || '')); const awaiting = trips.filter((t) => !pay.some((p) => p.id === t.driver_payout_id || p.id === t.payout_id)).length; return ok(res, { currency: await driverCurrency(req), trips_completed: trips.length, allowances: sum('allowance', pay), bonus: sum('bonus', pay), paid: sum('allowance', paid) + sum('bonus', paid), pending: sum('allowance', pending) + sum('bonus', pending), trips_awaiting_payout: awaiting, earnings_note: awaiting ? `${awaiting} completed trip(s) have no payout yet: earnings stay at 0 until proof of delivery is validated and a payout is created, then they show as pending.` : null, reimbursements_requested: reimb.length }); },
   async earningsTrips(req, res) { const { trips, pay } = await H.earningsRows(req); return ok(res, pager(req, trips.map((a) => ({ assignment_id: a.id, completed_at: a.completed_at, payout: pay.filter((p) => p.id === a.driver_payout_id || p.id === a.payout_id).map((p) => ({ number: p.number, allowance: p.allowance, bonus: p.bonus, status: p.status }))[0] || null })))); },
   async earningsTrip(req, res) { const a = await asg(req); const p = a.driver_payout_id ? await DriverPayout.findByPk(a.driver_payout_id) : null; const ex = await R.findAll({ where: { dispatch_id: a.id, kind: 'expense' } }); return ok(res, { assignment_id: a.id, payout: p ? { number: p.number, allowance: p.allowance, bonus: p.bonus, method: p.method, status: p.status } : null, expenses: ex.map(out), expenses_total: ex.reduce((s, r) => s + Number(J(r.data).amount || 0), 0) }); },
   async allowances(req, res) { const { pay } = await H.earningsRows(req); return ok(res, pay.map((p) => ({ id: p.id, number: p.number, allowance: p.allowance, bonus: p.bonus, status: p.status }))); },
@@ -660,7 +693,7 @@ const H = {
   async tickets(req, res) { await driverOf(req); const st = req.query.status; const r = await SK.run(() => DS.appList('driver', req.driver, { per_page: 5000 })); const rows = r.items.map(tView).filter((t) => !st || (st === 'closed' ? t.status === 'closed' : t.status !== 'closed')); return ok(res, pager(req, rows)); },
   async ticketOwn(req) { await driverOf(req); return SK.run(() => DS.ownRow('driver', req.driver, req.params.id)); },
   async ticketShow(req, res) { await driverOf(req); const d = await SK.run(() => DS.appGet('driver', req.driver, req.params.id)); return ok(res, { ...tView(d.ticket), replies: d.messages.map((m) => ({ id: m.id, kind: 'ticket_reply', ticket_id: d.ticket.id, sender: m.sender === 'agent' ? 'support' : m.sender, body: m.body, status: 'sent', created_at: m.created_at })), attachments: d.attachments.map(SK.fileView('/api/v1/driver/support/files')), timeline: d.activities.map((x) => ({ action: x.action, status: x.to_status, detail: x.detail, at: x.created_at })) }); },
-  async ticketCreate(req, res) { await driverOf(req); const b = req.body || {}; need(b, ['category', 'subject', 'description']); if (!M.ticketCategories.some((c) => c.code === b.category)) throw E('category', 'Unknown ticket category.'); if (b.urgency && !['low', 'normal', 'high', 'urgent'].includes(b.urgency)) throw E('urgency', 'The urgency must be low, normal, high or urgent.'); if (b.assignment_id && !(await Dispatch.findOne({ where: { id: b.assignment_id, driver_id: req.driver.id } }))) throw E('assignment_id', 'The selected assignment is invalid.'); const d = await SK.run(() => DS.create('driver', { ...b, subcategory: b.category, priority: URG[b.urgency || 'normal'] }, { type: 'driver', id: req.driver.id, name: req.driver.name }, { partyRow: req.driver, app: true, channel: 'App', status: 'Open', files: req.files })); return ok(res, tView(d.ticket), 'Ticket created.', 201); },
+  async ticketCreate(req, res) { await driverOf(req); const b = req.body || {}; if (!b.subject && b.title) b.subject = b.title; need(b, ['category', 'subject', 'description']); if (!M.ticketCategories.some((c) => c.code === b.category)) throw E('category', 'Unknown ticket category.'); if (b.urgency && !['low', 'normal', 'high', 'urgent'].includes(b.urgency)) throw E('urgency', 'The urgency must be low, normal, high or urgent.'); if (b.assignment_id && !(await Dispatch.findOne({ where: { id: b.assignment_id, driver_id: req.driver.id } }))) throw E('assignment_id', 'The selected assignment is invalid.'); const d = await SK.run(() => DS.create('driver', { ...b, subcategory: b.category, priority: URG[b.urgency || 'normal'] }, { type: 'driver', id: req.driver.id, name: req.driver.name }, { partyRow: req.driver, app: true, channel: 'App', status: 'Open', files: req.files })); return ok(res, tView(d.ticket), 'Ticket created.', 201); },
   async ticketReply(req, res) { await driverOf(req); need(req.body || {}, ['body']); const r = await SK.run(() => DS.appReply('driver', req.driver, req.params.id, { body: req.body.body }, req.files)); return ok(res, { id: r.message_id, kind: 'ticket_reply', ticket_id: r.ticket_id, sender: 'driver', body: r.body, status: 'sent' }, 'Reply sent.', 201); },
   async ticketAttach(req, res) { await driverOf(req); const r = await SK.run(() => DS.appAttach('driver', req.driver, req.params.id, req.files)); return ok(res, { attachments: r }, 'Attached.', 201); },
   async ticketFile(req, res) { await driverOf(req); return SK.sendFile(res, await SK.ownFile('driver', req.driver, req.params.id)); },
@@ -705,11 +738,7 @@ H.isCrossBorder = async (a) => { const s = a && a.shipment_id ? await Shipment.f
 /** Delivery arrival must be at the delivery point: the app's position (or the latest ping) has to be within 500 m, unless the driver gives an override reason (stored on the record for Admin). */
 H.deliveryProximity = async (b, a) => {
   try {
-    if (b && String(b.override_reason || '').trim().length >= 3) {   // arrival confirmed away from the delivery point on the driver's say-so: leave a trace Operations can read on the booking
-      const s0 = a && a.shipment_id ? await Shipment.findByPk(a.shipment_id) : null;
-      if (s0 && s0.booking_id) await sequelize.query("INSERT INTO booking_status_history (booking_id, kind, from_status, to_status, action, remarks, user_name, user_role, created_at) VALUES (:b,'delivery_override',NULL,NULL,'Delivery arrival override',:r,'Driver app','driver',:n)", { replacements: { b: s0.booking_id, r: `Driver confirmed arrival without being at the delivery point. Reason: ${String(b.override_reason).trim().slice(0, 300)}`, n: new Date() } }).catch(() => {});
-      return;
-    }
+    if (b && String(b.override_reason || '').trim().length >= 3) return;   // the reason is recorded after the arrival is accepted (H.bookingNote in the route's `after`)
     const s = a && a.shipment_id ? await Shipment.findByPk(a.shipment_id) : null; const de = (await places(a, s)).delivery; if (!de || de.lat == null || de.lng == null) return;
     let pos = b && b.lat != null && b.lng != null ? { lat: Number(b.lat), lng: Number(b.lng) } : null;
     if (!pos) { const p = (await sequelize.query('SELECT lat, lng FROM trip_pings WHERE dispatch_id = :d AND is_mock = :f ORDER BY captured_at DESC LIMIT 1', { replacements: { d: a.id, f: false }, type: 'SELECT' }))[0]; if (p) pos = { lat: Number(p.lat), lng: Number(p.lng) }; }
@@ -719,5 +748,24 @@ H.deliveryProximity = async (b, a) => {
     if (m > 500) throw new ApiError(409, `You are about ${(m / 1000).toFixed(1)} km from the delivery point. Arrive at the delivery address first.`, { distance_m: Math.round(m) }, 'NOT_AT_DELIVERY');
   } catch (e) { if (e instanceof ApiError) throw e; }
 };
-H.expenseCurrency = expenseCurrency; H.places = places; H.create = create; H.lister = lister; H.single = single; H.master = master; H.pager = pager; H.driverOf = driverOf; H.asg = asg; H.stateOf = stateOf; H.M = M; H.files = files; H.kv = kv; H.licenceKv = licenceKv; H.inspectionDone = inspectionDone; H.submitRelease = submitRelease; H.releaseOf = releaseOf; H.add = add; H.out = out;
+/** A booking-history line for a driver-side step (shown to Operations on the booking page). */
+H.bookingNote = async (a, action, remarks) => {
+  const s = a && a.shipment_id ? await Shipment.findByPk(a.shipment_id) : null; if (!s || !s.booking_id) return;
+  await sequelize.query("INSERT INTO booking_status_history (booking_id, kind, from_status, to_status, action, remarks, user_name, user_role, created_at) VALUES (:b,'trip',NULL,NULL,:a,:r,'Driver app','driver',:n)", { replacements: { b: s.booking_id, a: action, r: remarks || null, n: new Date() } });
+};
+/** Keeps the shipment and the booking history in step with a trip that is at the delivery point (also heals trips that arrived before this sync existed). */
+H.syncDeliveryStage = async (a) => {
+  try {
+    const st = await stateOf(a); if (!['at_delivery', 'delivered'].includes(st)) return;
+    const s = a.shipment_id ? await Shipment.findByPk(a.shipment_id) : null; if (!s) return;
+    if (st === 'at_delivery' && ['In Transit', 'Dispatched', 'Arrived at Hub'].includes(s.status)) await s.update({ status: 'Out for Delivery' });
+    if (s.booking_id && !(await sequelize.query("SELECT id FROM booking_status_history WHERE booking_id = :b AND action = 'Arrived at delivery' LIMIT 1", { replacements: { b: s.booking_id }, type: 'SELECT' }))[0]) await H.bookingNote(a, 'Arrived at delivery', 'The driver confirmed arrival at the delivery point.');
+  } catch (e) { /* non-fatal */ }
+};
+H.arrivedAtDelivery = async (req, a, b) => {
+  await H.syncDeliveryStage(a);
+  if (b && String(b.override_reason || '').trim().length >= 3) await H.bookingNote(a, 'Delivery arrival override', `Driver confirmed arrival without being at the delivery point. Reason: ${String(b.override_reason).trim().slice(0, 300)}`);
+};
+H.unloadingRecorded = async (req, a, b) => { await H.syncDeliveryStage(a); await H.bookingNote(a, 'Unloading recorded', `Delivered quantity: ${b && b.delivered_quantity != null ? b.delivered_quantity : '-'}.`); };
+H.link = link; H.expenseCurrency = expenseCurrency; H.places = places; H.create = create; H.lister = lister; H.single = single; H.master = master; H.pager = pager; H.driverOf = driverOf; H.asg = asg; H.stateOf = stateOf; H.M = M; H.files = files; H.kv = kv; H.licenceKv = licenceKv; H.inspectionDone = inspectionDone; H.submitRelease = submitRelease; H.releaseOf = releaseOf; H.add = add; H.out = out;
 module.exports = H;

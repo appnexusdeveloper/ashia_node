@@ -60,4 +60,8 @@ async function setBase(u, code) {
 
 const history = (code) => q('SELECT * FROM currency_rate_history WHERE code = :c ORDER BY rate_date DESC, id DESC LIMIT 60', { c: String(code).toUpperCase() });
 
-module.exports = { list, get, baseCode, snapshot, convert, upsert, setBase, history };
+/** Historical rate effective on a date (latest history row on/before it); falls back to the current rate. */
+async function rateOn(code, date) { code = String(code || '').toUpperCase(); const d = String(date || '').slice(0, 10) || new Date().toISOString().slice(0, 10);
+  const [h] = await q('SELECT rate_to_usd, rate_date, source FROM currency_rate_history WHERE code = :c AND rate_date <= :d ORDER BY rate_date DESC, id DESC LIMIT 1', { c: code, d }); if (h) return { rate_to_usd: Number(h.rate_to_usd), rate_date: h.rate_date, source: h.source };
+  const c = await get(code); return c ? { rate_to_usd: c.rate_to_usd, rate_date: c.rate_date, source: c.source } : null; }
+module.exports = { rateOn, list, get, baseCode, snapshot, convert, upsert, setBase, history };

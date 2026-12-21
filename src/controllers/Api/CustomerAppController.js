@@ -45,16 +45,53 @@ async function checkpointEvents(s) {
   const seen = new Set(); const ev = [];
   for (const r of rows) {
     if (seen.has(r.event_type)) continue; seen.add(r.event_type);
-    const name = r.event_type === 'Picked Up' ? `Picked up in ${s.origin}` : r.event_type === 'In Transit' ? `Left ${s.origin}` : `Arrived ${s.destination}`;
-    ev.push({ from_status: null, to_status: name, note: null, created_at: r.occurred_at, type: 'checkpoint' });
+    const name = r.event_type === 'Picked Up' ? `Picked up in ${s.origin}` : r.event_type === 'In Transit' ? `Left ${s.origin}` : `Delivered in ${s.destination}`;
+    ev.push({ from_status: null, to_status: name, note: null, created_at: r.event_type === 'Delivered' && s.delivered_at ? s.delivered_at : r.occurred_at, type: 'checkpoint' });
   }
   const dsp = await one('SELECT id FROM dispatches WHERE shipment_id = :i ORDER BY id DESC LIMIT 1', { i: s.id }).catch(() => null);
+  if (dsp) {   // the driver's delivery steps, as generic customer milestones
+    const L = { delivery_arrival: 'Arrived at delivery', unloading: 'Unloading', pod: 'Delivered' };
+    for (const r of await q("SELECT kind, CASE WHEN kind = 'unloading' THEN MAX(created_at) ELSE MIN(created_at) END at FROM driver_records WHERE dispatch_id = :d AND kind IN ('delivery_arrival','unloading','pod') GROUP BY kind", { d: dsp.id }).catch(() => [])) {
+      if (r.kind === 'pod' && seen.has('Delivered')) continue; ev.push({ from_status: null, to_status: L[r.kind], note: null, created_at: r.kind === 'pod' && s.delivered_at ? s.delivered_at : r.at, type: 'checkpoint' });
+    }
+  }
   if (dsp) for (const r of await q("SELECT occurred_at FROM geofence_events e JOIN partner_depots d ON d.id = e.depot_id WHERE e.dispatch_id = :d AND e.event = 'enter' AND d.type IN ('border','hub') ORDER BY e.id", { d: dsp.id }).catch(() => [])) ev.push({ from_status: null, to_status: 'Passed a route checkpoint', note: null, created_at: r.occurred_at, type: 'checkpoint' });
   return ev;
+}
+/** Receiver of a shipment: what the shipment holds, else what the driver recorded, else the booking's delivery contact. */
+async function receiverOf(s) {
+  const o = { name: s.receiver_name || null, phone: s.receiver_phone || null, company: null };
+  try {
+    const rec = await one("SELECT r.data FROM driver_records r JOIN dispatches d ON d.id = r.dispatch_id WHERE d.shipment_id = :s AND r.kind = 'receiver' ORDER BY r.id DESC LIMIT 1", { s: s.id });
+    if (rec) { const d = typeof rec.data === 'string' ? JSON.parse(rec.data) : (rec.data || {}); o.name = o.name || d.name || null; o.phone = o.phone || d.phone || null; o.company = d.company || null; }
+    if ((!o.name || !o.phone) && s.booking_id) { const a = await one("SELECT name, company, phone FROM booking_addresses WHERE booking_id = :b AND type = 'Delivery' LIMIT 1", { b: s.booking_id }); if (a) { o.name = o.name || a.name || a.company || null; o.phone = o.phone || a.phone || null; o.company = o.company || a.company || null; } }
+  } catch (e) { /* keep what we have */ }
+  return o;
+}
+/** What the driver recorded at delivery, for the customer's proof of delivery: receiver, OTP check, signature and photos (signed links, valid 1 hour). */
+async function podProof(req, number) {
+  const out = { receiver_name: null, receiver_phone: null, receiver_company: null, otp_verified: false, signature_url: null, photos: [], delivered_at: null };
+  try {
+    const dsp = await one('SELECT d.id FROM dispatches d JOIN shipments s ON s.id = d.shipment_id WHERE s.number = :n ORDER BY d.id DESC LIMIT 1', { n: number }); if (!dsp) return out;
+    const recs = await q("SELECT kind, status, data, created_at FROM driver_records WHERE dispatch_id = :d AND kind IN ('receiver','delivery_otp','signature','delivery_photo','pod') ORDER BY id", { d: dsp.id });
+    const D = (r) => { try { return typeof r.data === 'string' ? JSON.parse(r.data) : (r.data || {}); } catch (e) { return {}; } };
+    const link = (f) => (f && f.path ? require('./DriverAppController').link(req, f.path, 3600).url : null);
+    for (const r of recs) {
+      const d = D(r);
+      if (r.kind === 'receiver') { out.receiver_name = d.name || out.receiver_name; out.receiver_phone = d.phone || out.receiver_phone; out.receiver_company = d.company || out.receiver_company; }
+      else if (r.kind === 'delivery_otp' && r.status === 'verified') out.otp_verified = true;
+      else if (r.kind === 'signature') out.signature_url = link((d.files || [])[0]) || out.signature_url;
+      else if (r.kind === 'delivery_photo') for (const f of d.files || []) { const u = link(f); if (u) out.photos.push(u); }
+      else if (r.kind === 'pod') out.delivered_at = d.submitted_at || r.created_at;
+    }
+  } catch (e) { /* proof is best effort */ }
+  return out;
 }
 async function timeline(s) {
   const out = await timelineBase(s);
   try { const cps = await checkpointEvents(s); if (cps.length) out.events = [...(out.events || []), ...cps].sort((a, b) => new Date(a.created_at) - new Date(b.created_at)); } catch (e) { /* checkpoints are optional */ }
+  try { const bt = await require('../../services/CrossBorderApp').borderTimeline(s.id); if (bt.length) out.events = [...(out.events || []), ...bt].sort((a, b) => new Date(a.created_at) - new Date(b.created_at)); } catch (e) { /* border milestones exist on cross-border shipments only */ }
+  if (Array.isArray(out.events)) { const SK = require('../../support/ShipmentStages'); out.events = out.events.map((e) => ({ ...e, status_key: e.status_key || SK.key(e.to_status) })); }   // the app matches status_key (and code for border milestones), never label text
   let last = null; const FRESH_SECONDS = await require('../../services/ShipmentOps').liveSeconds().catch(() => FRESH_DEFAULT);
   try {
     const dsp = await one('SELECT id, driver_id, status FROM dispatches WHERE shipment_id=:i ORDER BY id DESC LIMIT 1', { i: s.id });   // pings tagged to this dispatch, else (while it is active) the assigned driver's latest ping: the same fix the transporter fleet map shows
@@ -147,10 +184,11 @@ module.exports = {
 
   dashboard: wrap(async (req, res, c) => {
     const r = { c: c.id };
-    const [ship] = await q("SELECT COUNT(*) total, SUM(CASE WHEN status='In Transit' THEN 1 ELSE 0 END) in_transit, SUM(CASE WHEN status='Delivered' THEN 1 ELSE 0 END) delivered, SUM(CASE WHEN status='Delayed' THEN 1 ELSE 0 END) delayed FROM shipments WHERE customer_id=:c AND deleted_at IS NULL", r);
+    // active / in-transit use the same definitions as /customer/portal-dashboard (active = not Delivered/Cancelled)
+    const [ship] = await q("SELECT COUNT(*) total, SUM(CASE WHEN status NOT IN ('Delivered','Cancelled') THEN 1 ELSE 0 END) active_shipments, SUM(CASE WHEN status IN (" + require('../../support/ShipmentStages').sqlList(require('../../support/ShipmentStages').IN_TRANSIT) + ") THEN 1 ELSE 0 END) in_transit, SUM(CASE WHEN status='Delivered' THEN 1 ELSE 0 END) delivered, SUM(CASE WHEN status='Delayed' THEN 1 ELSE 0 END) delayed FROM shipments WHERE customer_id=:c AND deleted_at IS NULL", r);
     const [bk] = await q("SELECT COUNT(*) total, SUM(CASE WHEN status='Pending' THEN 1 ELSE 0 END) pending FROM bookings WHERE customer_id=:c AND deleted_at IS NULL", r);
     const [inv] = await q('SELECT COALESCE(SUM(amount-paid),0) outstanding FROM invoices WHERE customer_id=:c AND deleted_at IS NULL', r);
-    ok(res, { customer: { id: c.id, name: c.name }, shipments: { total: num(ship.total), in_transit: num(ship.in_transit), delivered: num(ship.delivered), delayed: num(ship.delayed) }, bookings: { total: num(bk.total), pending: num(bk.pending) }, outstanding_balance: num(inv.outstanding) });
+    ok(res, { customer: { id: c.id, name: c.name }, shipments: { total: num(ship.total), active: num(ship.active_shipments), active_shipments: num(ship.active_shipments), in_transit: num(ship.in_transit), delivered: num(ship.delivered), delayed: num(ship.delayed) }, bookings: { total: num(bk.total), pending: num(bk.pending) }, outstanding_balance: num(inv.outstanding) });
   }),
 
   bookings: wrap(async (req, res, c) => {
@@ -164,7 +202,10 @@ module.exports = {
     const items = rows.map((x) => {
       const s = CAT.find((y) => y.name === x.service); const id = s ? s.id : ''; const code = s ? s.id : null;
       const kind = id === 'warehousing' ? 'warehousing' : (id === 'parcel_express' || id === 'express_courier') ? 'parcel' : 'freight';
-      const { scope, mode, ...rest } = x; return { ...money(rest), ...FS.stageFields(x, lastQ[x.id] || null), ...SAx.customerFields(x, offerMap[x.id]), service_name: serviceName(s, x.service), service_code: code, booking_kind: kind, icon: iconFor(kind, id, x), show_route: kind !== 'warehousing', route_label: kind === 'warehousing' ? [x.destination, x.origin].filter(Boolean).join(', ') : `${x.origin} → ${x.destination}` };
+      const { scope, mode, ...rest } = x; const stage = FS.stageFields(x, lastQ[x.id] || null); const sa = SAx.customerFields(x, offerMap[x.id]);
+      // same rule as the booking detail: the freight stage wins over a stale smart-alert offer state
+      { const MAP = { awaiting_payment: 'WAITING_FOR_PAYMENT', approved: 'WAITING_FOR_PAYMENT', quoted: 'WAITING_FOR_CUSTOMER_ACCEPTANCE', confirmed: 'CONFIRMED' }; const STALE = ['PENDING_ADMIN_APPROVAL', 'UNDER_REVIEW', 'APPROVED', 'WAITING_FOR_QUOTATIONS', 'WAITING_FOR_ADMIN_PRICING']; if (MAP[stage.customer_status_key] && STALE.includes(sa.booking_status)) { sa.booking_status = MAP[stage.customer_status_key]; sa.customer_status_text = stage.customer_status_text; } }
+      return { ...money(rest), booking_date: x.created_at, preferred_pickup_date: x.pickup_date, ...stage, ...sa, service_name: serviceName(s, x.service), service_code: code, booking_kind: kind, icon: iconFor(kind, id, x), show_route: kind !== 'warehousing', route_label: kind === 'warehousing' ? [x.destination, x.origin].filter(Boolean).join(', ') : `${x.origin} → ${x.destination}` };
     });
     ok(res, { items, meta: meta(num(n), p) });
   }),
@@ -242,7 +283,8 @@ module.exports = {
     try { const rp = await require('../../services/RoadPricing').bookingPricing(row.id); if (rp) { pub.pricing = rp; pub.is_estimate = rp.is_estimate; pub.price_status = rp.is_estimate ? 'estimate' : 'firm'; } pub.services = (await q('SELECT code, name, amount, currency FROM booking_services WHERE booking_id=:i ORDER BY id', { i: row.id })).map((x) => ({ code: x.code, name: x.name, price: Number(x.amount).toFixed(2), currency: x.currency })); } catch (e) { /* no road price snapshot */ }
     if (pub.approval_status === 'Not Submitted' && ((req.apiUser && req.apiUser.account_type) === 'individual')) pub.approval_status = 'not_required';   // no corporate approval applies to individuals
     const qt = await one('SELECT id, number, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: row.id });
-    if (qt) qt.status = qt.status === 'Approved' ? 'Quoted' : qt.status === 'Pending' ? 'Under Review' : qt.status;   // the quote's own customer-facing status, same as GET /quotes/{id}
+    if (qt) qt.status = qt.status === 'Approved' ? 'Quoted' : qt.status === 'Pending' ? 'Under Review' : qt.status;
+    if (qt && ['Confirmed', 'Shipment Created', 'Dispatched', 'In Transit', 'Delivered', 'Completed'].includes(row.status)) qt.status = row.status === 'In Transit' ? 'Dispatched' : row.status === 'Completed' ? 'Delivered' : row.status;   // quote follows the admin lifecycle   // the quote's own customer-facing status, same as GET /quotes/{id}
     // payment_status is derived from the booking's invoices (so it is right even before the next recalc); refund states are kept
     const [tot] = await q('SELECT COALESCE(SUM(i.amount),0) a, COALESCE(SUM(i.paid),0) p, COUNT(i.id) n FROM invoices i LEFT JOIN shipments s ON s.id = i.shipment_id WHERE (i.booking_id=:b OR s.booking_id=:b) AND i.deleted_at IS NULL', { b: row.id });
     let ps = String(row.payment_status || 'Unpaid');
@@ -281,6 +323,12 @@ module.exports = {
     pub.quoted_amount = qblock && qblock.amount > 0 ? qblock.amount : null;
     Object.assign(pub, await FSY.infoRequestFields(row), FSY.stageFields({ ...row, payment_status: ps }, lastQuote)); if (pub.balance_due <= 0 && ps === 'paid') pub.payment_required = false;
     Object.assign(pub, require('../../services/SmartAlert').customerFields(row, (await require('../../services/SmartAlert').offersByBooking([row.id]))[row.id]));
+    {   // one consistent stage: the freight stage (Awaiting payment / Confirmed ...) wins over a stale smart-alert offer state such as WAITING_FOR_QUOTATIONS, and the quote follows the booking once it is confirmed
+      const key = pub.customer_status_key; const STALE = ['PENDING_ADMIN_APPROVAL', 'UNDER_REVIEW', 'APPROVED', 'WAITING_FOR_QUOTATIONS', 'WAITING_FOR_ADMIN_PRICING'];
+      const MAP = { awaiting_payment: 'WAITING_FOR_PAYMENT', approved: 'WAITING_FOR_PAYMENT', quoted: 'WAITING_FOR_CUSTOMER_ACCEPTANCE', confirmed: 'CONFIRMED' };
+      if (MAP[key] && STALE.includes(pub.booking_status)) { pub.booking_status = MAP[key]; pub.customer_status_text = FSY.STEPS ? FSY.STEPS[key][1] : pub.customer_status_text; }
+      if (key === 'confirmed' || ps === 'paid' || pub.payment_status === 'fully_paid') for (const o of [qt, qblock]) if (o && ['Quoted', 'Under Review', 'Pending', 'Approved'].includes(o.status)) o.status = 'Confirmed';
+    }
     ok(res, { ...pub, vehicle: QO ? null : kind === 'warehousing' ? null : (tr && tr.vehicle_type) || row.load_type || null, timeline, requires_quote: !!qt && qt.status !== 'Accepted', quote_id: qt ? qt.id : null, quote: qblock, shipment: shipment || null });
   }),
 
@@ -294,24 +342,28 @@ module.exports = {
 
   shipments: wrap(async (req, res, c) => {
     const p = page(req); const where = ['customer_id=:c', 'deleted_at IS NULL']; const r = { c: c.id };
-    if (req.query.status) { where.push('status=:s'); r.s = String(req.query.status); }
+    if (req.query.status) { const f = require('../../support/ShipmentStages').filter(req.query.status); where.push(f.sql); if (f.bind) r.s = f.bind; }
     const [{ n }] = await q(`SELECT COUNT(*) n FROM shipments WHERE ${where.join(' AND ')}`, r);
     const rows = await q(`SELECT id, number, service, origin, destination, eta, value, status, delivered_at, booking_id, (SELECT b.number FROM bookings b WHERE b.id = shipments.booking_id) booking_number FROM shipments WHERE ${where.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
-    ok(res, { items: rows.map(money), meta: meta(num(n), p) });
+    ok(res, { items: rows.map((x) => ({ ...money(x), status_key: require('../../support/ShipmentStages').key(x.status) })), meta: meta(num(n), p) });
   }),
 
   shipment: wrap(async (req, res, c) => {
     const row = await one('SELECT * FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
     if (!row) throw new ApiError(404, 'Shipment not found.');
     const bk = row.booking_id ? await one('SELECT number FROM bookings WHERE id=:i', { i: row.booking_id }) : null;
-    ok(res, { ...money(row), booking_number: bk ? bk.number : null });
+    const rc = await receiverOf(row);
+    ok(res, { ...money(row), status_key: require('../../support/ShipmentStages').key(row.status), booking_number: bk ? bk.number : null, receiver_name: rc.name, receiver_phone: rc.phone, receiver: rc });
   }),
 
   pod: wrap(async (req, res, c) => {
     const row = await one('SELECT number, status, delivered_at, receiver_name, receiver_phone, pod_path FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
     if (!row) throw new ApiError(404, 'Shipment not found.');
     if (row.status !== 'Delivered') throw new ApiError(409, 'Proof of delivery is available once the shipment is delivered.', {}, 'CONFLICT');
-    ok(res, row);
+    const un = await one("SELECT r.data FROM driver_records r JOIN dispatches d ON d.id = r.dispatch_id WHERE d.shipment_id = (SELECT id FROM shipments WHERE number = :n LIMIT 1) AND r.kind = 'unloading' ORDER BY r.id DESC LIMIT 1", { n: row.number }).catch(() => null);
+    let ud = {}; try { ud = un ? (typeof un.data === 'string' ? JSON.parse(un.data) : un.data) || {} : {}; } catch (e) { ud = {}; }
+    const proof = await podProof(req, row.number);
+    ok(res, { ...row, receiver_name: proof.receiver_name || row.receiver_name || null, receiver_phone: proof.receiver_phone || row.receiver_phone || null, receiver_company: proof.receiver_company || null, otp_verified: proof.otp_verified, signature_url: proof.signature_url, photos: proof.photos, delivered_at: proof.delivered_at || row.delivered_at || null, delivered_quantity: ud.delivered_quantity != null ? Number(ud.delivered_quantity) : null, delivery_condition: ud.condition || null });
   }),
 
   liveLocation: wrap(async (req, res, c) => { const s = await one('SELECT id, booking_id FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id }); if (!s) throw new ApiError(404, 'Shipment not found.'); return ok(res, await require('../../services/FleetGeo').liveForBooking(s.booking_id, { customer: true })); }),

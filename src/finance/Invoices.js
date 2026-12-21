@@ -24,7 +24,9 @@ async function setSetting(key, value, u) {
   await audit(u, 'finance_settings', null, 'updated', { key, value: n }); return { key, value: String(n) };
 }
 async function settings() { const out = { ...SETTING_DEFAULTS }; for (const r of await q('SELECT key, value FROM finance_settings')) out[r.key] = r.value; return out; }
-async function taxRateFor({ service_type, category }) {
+async function taxRateFor({ service_type, category, country, mode, date }) {
+  // Master Data tax rules (country + service + effective date) win; the finance settings below remain the fallback when no rule applies.
+  try { const t = await require('../services/MasterItems').taxFor({ country: country || 'CM', service: service_type || category, mode, date }); if (t) return t.rate; } catch (e) { /* fall back */ }
   const intl = /international|import|export|\bsea\b|\bair\b/i.test(`${service_type || ''} ${category || ''}`); const k = intl ? 'tax.international_rate' : 'tax.default_rate';
   return Number(await setting(k, SETTING_DEFAULTS[k]));
 }
@@ -46,7 +48,8 @@ async function recordRevenue(b, u, outer) {
     const category = b.category || 'Other'; if (!A.REVENUE_CATEGORIES[category]) fail(422, `Revenue category must be one of: ${Object.keys(A.REVENUE_CATEGORIES).join(', ')}.`);
     const base = toC(b.base_amount); const add = toC(b.additional_charges); const disc = toC(b.discount); const net = base + add - disc;
     if (base < 0 || add < 0 || disc < 0) fail(422, 'Amounts cannot be negative.'); if (net <= 0) fail(422, 'Net revenue must be greater than zero.');
-    const rate = b.tax_rate !== undefined && b.tax_rate !== '' ? Number(b.tax_rate) : await taxRateFor({ service_type: b.service_type, category }); const tax = pctC(net, rate);
+    const rate = b.tax_rate !== undefined && b.tax_rate !== '' ? Number(b.tax_rate) : await taxRateFor({ service_type: b.service_type, category }); let fixedTax = 0; if (b.tax_rate === undefined || b.tax_rate === '') { try { const mt = await require('../services/MasterItems').taxFor({ country: b.country || 'CM', service: b.service_type || category, date: b.revenue_date }); if (mt && mt.fixed > 0) fixedTax = mt.fixed; } catch (e) { /* percentage path */ } }
+    const tax = fixedTax > 0 ? toC(fixedTax) : pctC(net, rate);
     const date = b.revenue_date || today(); const currency = (b.currency || U.BASE()).toUpperCase(); await A.fxRate(currency, t);
     // an invoice already issued for this service recognised the revenue itself: link, never double count
     const inv = b.invoice_id ? await one('SELECT * FROM invoices WHERE id = :i', { i: b.invoice_id }, t) : (b.shipment_id ? await one("SELECT * FROM invoices WHERE shipment_id = :s AND workflow_status NOT IN ('Cancelled','Void') AND deleted_at IS NULL", { s: b.shipment_id }, t) : null);
@@ -298,6 +301,7 @@ async function recordPaymentTx(invoiceId, b, u, outer) {
     const pid = await ins('payments', { number, invoice_id: invoiceId, customer_id: inv.customer_id, method, amount: fromC(amount), fee: fromC(fee), paid_on: date, status: 'Success', branch_id: inv.branch_id, currency: inv.currency || 'XAF', reference: ref, idempotency_key: idem, bank_account_id: b.bank_account_id || null, received_by: u ? u.id : null, notes: b.notes || null }, t);
     const sum = (await one("SELECT COALESCE(SUM(amount),0) s FROM payments WHERE invoice_id = :i AND status = 'Success' AND deleted_at IS NULL", { i: invoiceId }, t)).s; await ex('UPDATE invoices SET paid = :p, updated_at = :n WHERE id = :i', { p: U.money(sum), n: new Date(), i: invoiceId }, t);
     await postReceipt({ id: pid, number, invoice: inv, amount, fee, date, cash, currency: inv.currency || U.BASE() }, u, t);
+    setImmediate(() => { try { require('../services/CrossBorderFlow').onPayment(pid).catch((e) => console.error('[xb] payment fx:', e.message)); } catch (e) { /* cross-border optional */ } });   // cross-border: record the FX difference vs the quote
     await syncBooking(invoiceId, t); await audit(u, 'payment', pid, 'recorded', { invoice: inv.number, amount: fromC(amount) }, t);
     const left = out - amount; await notify('payment_received', `Payment received ${number}`, `${fromC(amount)} ${inv.currency || ''} for ${inv.number}${left > 0 ? `; ${fromC(left)} outstanding` : '; fully paid'}`, { audience: 'customer', recipient_id: inv.customer_id, ref: number, customer_id: inv.customer_id }, t);
     return { ...(await one('SELECT * FROM payments WHERE id = :i', { i: pid }, t)), invoice_outstanding: fromC(left), duplicate: false };

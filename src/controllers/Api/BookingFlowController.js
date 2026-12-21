@@ -317,6 +317,7 @@ async function persistBooking(tx, customerId, x, p, svc) {
     bt: bookingType, bd: t.toISOString().slice(0, 10), tm: mode, cur: p.currency, pk: cargo.quantity, st: status, t } });
   const [b] = await sequelize.query('SELECT id FROM bookings WHERE number=:n', { transaction: tx, replacements: { n: number }, type: 'SELECT' });
   const id = b.id;
+  if (x.preferred_partner_id) { try { await sequelize.query('UPDATE bookings SET preferred_partner_id = :p WHERE id = :i', { transaction: tx, replacements: { p: Number(x.preferred_partner_id), i: id } }); } catch (e) { /* column not migrated yet */ } }
   const pointOf = async (side, a) => (route[`${side}_lat`] != null && route[`${side}_lng`] != null ? { lat: Number(route[`${side}_lat`]), lng: Number(route[`${side}_lng`]), source: route[`${side}_geo_source`] || 'device' } : await GP.geocode({ address: a.address, city: a.city, country: a.country }).catch(() => null));   // no pin from the app: city-centre estimate (flagged approximate)
   for (const a of [
     { type: 'Pickup', side: 'pickup', name: route.pickup_contact_name, phone: route.pickup_contact_phone, country: route.pickup_country, city: route.origin, address: route.pickup_address, date: schedule.pickup_date, time: null },
@@ -360,7 +361,7 @@ const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUs
 module.exports = { localize,
   price, META,
   async meta(req, res) {
-    if (req.params.key === 'additional-services') { try { return ok(res, await require('../../services/RoadPricing').servicesCatalogue({ ...req.query, ...(req.body || {}) }, ADDONS)); } catch (e) { /* fall back to the static list below */ } }
+    if (req.params.key === 'additional-services') { try { const cat = await require('../../services/RoadPricing').servicesCatalogue({ ...req.query, ...(req.body || {}) }, ADDONS); const sq = norm(req.query.search); return ok(res, sq ? cat.filter((r) => norm(r.name).includes(sq) || norm(r.id).includes(sq)) : cat); } catch (e) { /* fall back to the static list below */ } }
     let rows = META[req.params.key];
     if (!rows) throw new ApiError(404, 'Unknown lookup.');
     if (req.query.country) rows = rows.filter((r) => !r.country || String(r.country).toUpperCase() === String(req.query.country).toUpperCase());
@@ -466,6 +467,25 @@ module.exports = { localize,
     const qsec = QUOTE_ONLY[(d.data.route || {}).service];
     if (qsec && (b.request || b[qsec] || b[SEC_ALIAS[qsec]] || ['origin', 'destination', 'pickup_date', 'cargo_description', 'weight_kg', 'contact_name', 'contact_phone', 'notes'].some((k) => b[k] !== undefined))) return ok(res, await saveQuoteOnly(d, b, qsec), 'Draft updated.');
     ok(res, await saveDraft(d, { route: routeSection({ ...b, ...(await pointsOf(c, b)) }, d.data.route) }), 'Draft updated.');
+  }),
+
+  /** Partners the customer may choose for a country/service/mode (Master Data -> Partner Options by Country). GET /partner-options?country&service&mode */
+  async partnerOptions(req, res) {
+    const MI = require('../../services/MasterItems'); const src = { ...req.query };
+    if (!src.country) throw new ApiError(422, 'country is required.');
+    const rules = await MI.hasPartnerRules(src.country); const list = rules ? await MI.eligiblePartners({ country: src.country, service: src.service, mode: src.mode }) : [];
+    ok(res, { restricted: rules, partners: list.map((p) => ({ id: p.partner_id, name: p.name, priority: p.priority })) });
+  },
+
+  /** PUT .../drafts/:id/partner { partner_id|null } — optional preferred partner, validated against the master partner rules. */
+  savePartner: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c); const pid = req.body && req.body.partner_id; const MI = require('../../services/MasterItems');
+    if (pid === null || pid === undefined || pid === '') return ok(res, await saveDraft(d, { preferred_partner_id: null }), 'Partner choice cleared.');
+    const country = (d.data.pickup && d.data.pickup.country) || (d.data.route && d.data.route.pickup_country) || d.data.pickup_country;
+    if (!country) throw E('partner_id', 'Set the pickup country first.');
+    const list = await MI.eligiblePartners({ country, service: d.data.service, mode: d.data.mode });
+    if (!list.some((p) => String(p.partner_id) === String(pid))) throw E('partner_id', 'This partner is not available for the selected country/service.');
+    ok(res, await saveDraft(d, { preferred_partner_id: Number(pid) }), 'Partner saved.');
   }),
 
   /** Warehousing: PUT .../drafts/:id/warehouse { warehouse_id, storage_type } */
@@ -636,6 +656,12 @@ module.exports = { localize,
     const m = missing(d.data);
     const x = { ...d.data, id: d.id }; const fields = requiredErrors(x); { const pe = await pickupError(x); if (pe) fields.pickup_latitude = [pe]; }
     if (Object.keys(fields).length || m.length) throw new ApiError(422, 'The booking is incomplete.', { ...fields, sections: m });
+    // Cross-border (SRS v2): validate against the corridor on the server; the app never decides.
+    const xb = x.cross_border || (req.body || {}).cross_border || null;
+    if (xb && xb.corridor_id) {
+      const v = await require('../../services/CrossBorder').validateBooking({ ...xb, commodity: xb.commodity || (x.cargo && x.cargo.description) });
+      if (!v.ok) throw new ApiError(422, 'The cross-border request is not valid for this corridor.', { cross_border: v.errors.map((e) => e.message) });
+    }
     // Fixed server-calculated pricing -> normal flow. No usable tariff (manual pricing) -> the booking is created and a quote request is raised automatically.
     let p = null; let manual = false;
     try { if (QUOTE_ONLY[x.route.service]) throw new Error('quote only'); p = await localize(await draftPrice(x), x.route.currency); } catch (e) { p = null; manual = true; }   // no usable tariff for this route/class -> quote
@@ -648,6 +674,7 @@ module.exports = { localize,
     if (snap) await RPS.ensureSchema().catch((e) => console.error('[road-pricing] ensureSchema failed:', e.message));
     const submitted = await sequelize.transaction(async (tx) => {
       const created = await persistBooking(tx, c.id, x, p, svc);
+      if (xb && xb.corridor_id) await sequelize.query('UPDATE bookings SET corridor_id=:c, incoterm=:i, customs_responsibility=:r, hs_code=:h, declared_value=:v, declared_currency=:u, consignee_tax_id=NULL, consignee_tax_id_enc=:t, import_permit_ref=:p, xb_border_post_pref=:bp WHERE id=:id', { transaction: tx, replacements: { c: xb.corridor_id, i: xb.incoterm || null, r: xb.customs_responsibility || null, h: xb.hs_code || null, v: xb.declared_value || null, u: xb.declared_currency || null, t: require('../../services/CrossBorderExtra').encTax(xb.consignee_tax_id), p: xb.import_permit_ref || null, bp: xb.border_post_id || null, id: created.id } });
       if (snap && !snap.price_on_request && Number(snap.total) > 0) { await sequelize.query('UPDATE bookings SET amount=:a, currency=:cu, price_snapshot_id=:s WHERE id=:i', { transaction: tx, replacements: { a: Number(snap.total), cu: snap.currency, s: snap.reference, i: created.id } }); created.amount = Number(snap.total); created.currency = snap.currency; }
       else if (snap) await sequelize.query('UPDATE bookings SET price_snapshot_id=:s WHERE id=:i', { transaction: tx, replacements: { s: snap.reference, i: created.id } });
       if (snap && !snap.price_on_request && Number(snap.total) > 0) { await RPS.safely(tx, 'saveBookingPricing', (sp) => RPS.saveBookingPricing(sp, created.id, snap)); await RPS.safely(tx, 'saveBookingExtras', (sp) => RPS.saveBookingExtras(sp, created.id, snap)); }   // Admin's pricing step and history show the locked price

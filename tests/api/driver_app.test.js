@@ -45,6 +45,7 @@ test('activation, login, token rules', async () => {
   assert.equal((await api('POST', '/auth/activate/verify-details', { body: { driver_id: 'NOPE', phone }, token: null })).status, 404);
   const v = await api('POST', '/auth/activate/verify-details', { body: { driver_id: drv.code, phone }, token: null }); ok(v);
   const o = await api('POST', '/auth/otp/verify', { body: { login: phone, otp: v.body.data.debug_otp }, token: null }); ok(o); T = o.body.data.access_token;
+  await api('GET', '/profile', { token: T });   // the driver is linked to the account on the first signed-in call after the code is verified
   assert.equal((await api('POST', '/auth/activate/verify-details', { body: { driver_id: drv.code, phone }, token: null })).status, 409);
   assert.equal((await api('POST', '/auth/activate/set-credentials', { body: { password: 'short', pin: '12' } })).status, 422);
   ok(await api('POST', '/auth/activate/set-credentials', { body: { password: 'Drive#2026ok', pin: '4821' } }));
@@ -75,7 +76,7 @@ test('masters, profile, licence, documents, compliance', async () => {
   ok(await api('PUT', '/licence', { body: { number: 'CM-L-77', issue_date: '2024-01-01', expiry_date: '2031-01-01' } }));
   ok(await api('PUT', '/licence/categories', { body: { categories: ['C', 'CE'] } }));
   assert.equal((await api('PUT', '/licence/categories', { body: { categories: ['ZZ'] } })).status, 422);
-  const d = await up('/documents', { type: 'medical', expiry_date: '2026-12-20' }, PDF, 'm.pdf'); ok(d, 201);
+  const d = await up('/documents', { type: 'medical', expiry_date: new Date(Date.now() + 10 * 864e5).toISOString().slice(0, 10) }, PDF, 'm.pdf'); ok(d, 201);
   assert.ok(d.body.data.download.url);
   assert.equal((await up('/documents', { type: 'bogus' }, PDF, 'm.pdf')).status, 422);
   const dl = await fetch(d.body.data.download.url); assert.equal(dl.status, 200); assert.equal(dl.headers.get('content-type'), 'application/pdf');

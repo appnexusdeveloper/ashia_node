@@ -1,8 +1,8 @@
 <% layout('layouts/admin') %>
 <% section('title', screen.title) %>
-<% begin('content', __output) %>
+<% begin('content', __output) %><div data-own>
 <div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
-<div class="page-head"><div><h1><%= screen.title %></h1><p>What the transporter app offers at registration. Use <b>*</b> as the country for the default list; a country list (e.g. IN) replaces the default for that country.</p></div></div>
+<div class="page-head"><div><h1><%= typeof t === 'function' ? t('nav.screen.master.' + slug, screen.title) : screen.title %></h1><p>What the transporter app offers at registration. Use <b>*</b> as the country for the default list; a country list (e.g. IN) replaces the default for that country.</p></div></div>
 <div style="display:flex;gap:8px;margin:12px 0">
   <a class="btn <%= opt.kind === 'business_type' ? 'primary' : '' %>" href="?kind=business_type">Business types</a>
   <a class="btn <%= opt.kind === 'document_type' ? 'primary' : '' %>" href="?kind=document_type">KYC document types</a>
@@ -38,4 +38,5 @@
   document.querySelectorAll('[data-del]').forEach(function (b) { b.addEventListener('click', function () { if (!confirm('Disable this option?')) return; post('/admin/master/partner-options/' + b.getAttribute('data-del') + '/disable', { _token: new FormData(f).get('_token') }).then(function () { location.reload(); }); }); });
 })();
 </script>
+</div>
 <% __output = end(__output) %>

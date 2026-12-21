@@ -1,0 +1,61 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %><div data-own>
+<% const m = mi; const base = '/admin/master/items/' + m.slug; const pages = m.total ? Math.ceil(m.total / m.per) : 1;
+   const qs = (o) => '?' + new URLSearchParams(Object.assign({ search: m.q.search || '', status: m.q.status || '' }, o)).toString();
+   const lbl = (v) => v === true ? 'Yes' : v === false ? 'No' : Array.isArray(v) ? (v.join(', ') || '—') : (v === '' || v == null ? '—' : v); %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= typeof t === 'function' ? t('nav.screen.master.' + slug, screen.title) : screen.title %></h1><p>Active records feed the booking, pricing and shipment forms. Built-in items can be edited but not renamed, deactivated or deleted.</p></div>
+  <div style="display:flex;gap:12px;align-items:center;color:#6b7a90;font-size:13px"><span><b><%= m.kpi.total %></b> total</span><span><b><%= m.kpi.active %></b> active</span><button class="btn primary" type="button" id="mi-new">+ <%= t('master.add', 'Add') %> <%= m.title %></button></div></div>
+<form method="get" style="display:flex;gap:6px;margin:12px 0"><input name="search" value="<%= m.q.search || '' %>" placeholder="Search name or code" style="width:200px">
+  <select name="status"><option value="">Any status</option><option <%= m.q.status === 'Active' ? 'selected' : '' %>>Active</option><option <%= m.q.status === 'Disabled' ? 'selected' : '' %>>Disabled</option></select><button class="btn" type="submit">Filter</button></form>
+<div class="card" style="overflow:auto;margin-bottom:14px"><table class="tbl" style="width:100%">
+  <thead><tr><th><a href="<%= qs({ sort: 'code' }) %>">Code</a></th><th><a href="<%= qs({ sort: 'name' }) %>">Name</a></th><th>Details</th><th><a href="<%= qs({ sort: 'status' }) %>">Status</a></th><th><a href="<%= qs({ sort: 'updated_at', dir: 'desc' }) %>">Updated</a></th><th></th></tr></thead><tbody>
+  <% for (const r of m.rows) { %><tr><td><code><%= r.code %></code></td><td><b><%= r.name %></b><%= r.is_system ? ' ·built-in' : '' %></td>
+    <td style="font-size:12px;color:#6b7a90"><%= m.fields.filter((f) => f.type !== 'textarea' && r.attrs[f.key] !== '' && r.attrs[f.key] != null && r.attrs[f.key] !== false && !(Array.isArray(r.attrs[f.key]) && !r.attrs[f.key].length)).slice(0, 4).map((f) => f.label + ': ' + lbl(r.attrs[f.key])).join(' · ') %></td>
+    <td><%= r.status %></td><td><%= new Date(r.updated_at).toISOString().slice(0, 10) %></td>
+    <td style="white-space:nowrap"><a class="btn" href="<%= qs({ view: r.id }) %>">View</a> <button class="btn" type="button" data-edit="<%= r.id %>">Edit</button>
+      <% if (!r.is_system) { %><button class="btn" type="button" data-toggle="<%= r.id %>"><%= r.status === 'Active' ? 'Deactivate' : 'Activate' %></button><% } %></td></tr>
+    <script type="application/json" id="mi-row-<%= r.id %>"><%- JSON.stringify(r).replace(/</g, '\\u003c') %></script><% } %>
+  <% if (!m.rows.length) { %><tr><td colspan="6" style="text-align:center;padding:16px;color:#6b7a90">No records match.</td></tr><% } %>
+</tbody></table>
+<div style="padding:8px 12px;display:flex;gap:8px;align-items:center"><span style="color:#6b7a90;font-size:13px"><%= m.total %> record(s) · page <%= m.page %> / <%= pages %></span>
+  <% if (m.page > 1) { %><a class="btn" href="<%= qs({ page: m.page - 1 }) %>">Prev</a><% } %><% if (m.page < pages) { %><a class="btn" href="<%= qs({ page: m.page + 1 }) %>">Next</a><% } %></div></div>
+<% if (m.view) { %><div class="card" style="padding:16px;margin-bottom:14px"><div style="display:flex;justify-content:space-between"><h3 style="margin:0 0 8px"><%= m.view.name %> <small style="color:#6b7a90">(<%= m.view.code %> · <%= m.view.status %>)</small></h3><a class="btn" href="<%= qs({}) %>">Close</a></div>
+  <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:6px 16px;font-size:13px"><% for (const f of m.fields) { %><div><span style="color:#6b7a90"><%= f.label %></span><br><b><%= lbl(m.view.attrs[f.key]) %></b></div><% } %></div>
+  <h4 style="margin:12px 0 4px">History</h4><% if (!m.view.history.length) { %><div style="color:#6b7a90;font-size:13px">No changes recorded.</div><% } %><% for (const h of m.view.history) { %><div style="font-size:12px"><%= new Date(h.created_at).toISOString().replace('T', ' ').slice(0, 16) %> — <b><%= h.action %></b> (user #<%= h.user_id || '—' %>)</div><% } %></div><% } %>
+<div class="card" style="padding:16px;display:none" id="mi-card"><h3 style="margin:0 0 6px" id="mi-title">Add <%= m.title %></h3>
+  <form id="mi-form" action="<%= base %>/save" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;align-items:end"><%- csrf_field() %>
+    <input type="hidden" name="id">
+    <label>Name<%= m.auto ? " (auto)" : " *" %><input name="name" <%= m.auto ? "" : "required" %> maxlength="120"></label><datalist id="mi-partners"><% for (const p of m.partners) { %><option value="<%= p.id %>"><%= p.name %></option><% } %></datalist><label>Code<input name="code" maxlength="40" placeholder="auto"></label>
+    <label>Display order<input name="sort" type="number" value="0"></label><label>Status<select name="status"><option>Active</option><option>Disabled</option></select></label>
+    <% for (const f of m.fields) { %>
+      <% if (f.type === 'select') { %><label><%= f.label %><%= f.required ? ' *' : '' %><select name="<%= f.key %>"><option value="">Select…</option><% for (const o of f.options) { %><option><%= o %></option><% } %></select></label>
+      <% } else if (f.type === 'number') { %><label><%= f.label %><%= f.required ? ' *' : '' %><input name="<%= f.key %>" type="number" step="any" min="<%= f.min || 0 %>"></label>
+      <% } else if (f.type === 'date') { %><label><%= f.label %><%= f.required ? ' *' : '' %><input name="<%= f.key %>" type="date"></label>
+      <% } else if (f.type === 'partner') { %><label><%= f.label %> *<input name="<%= f.key %>" type="number" min="1" list="mi-partners"></label>
+      <% } else if (f.type === 'country') { %><label><%= f.label %><%= f.required ? ' *' : '' %><input name="<%= f.key %>" maxlength="2" style="text-transform:uppercase" placeholder="CM"></label>
+      <% } else if (f.type === 'bool') { %><label style="display:flex;gap:6px;align-items:center"><input type="checkbox" name="<%= f.key %>" value="true"> <%= f.label %></label>
+      <% } else if (f.type === 'multi') { %><fieldset style="border:1px solid #dde4ee;border-radius:6px"><legend style="font-size:12px"><%= f.label %></legend><% for (const o of f.options) { %><label style="margin-right:8px"><input type="checkbox" name="<%= f.key %>" value="<%= o %>"> <%= o %></label><% } %><% if (!f.options.length) { %><small>None defined yet</small><% } %></fieldset>
+      <% } else if (f.type === 'textarea') { %><label style="grid-column:1/-1"><%= f.label %><textarea name="<%= f.key %>" rows="2"></textarea></label>
+      <% } else { %><label><%= f.label %><input name="<%= f.key %>"></label><% } %>
+    <% } %>
+    <span><button class="btn primary" type="submit" id="mi-save"><%= t('common.save', 'Save') %></button> <button class="btn" type="button" id="mi-cancel"><%= t('common.cancel', 'Cancel') %></button></span>
+  </form><div data-out style="margin-top:8px;font-size:13px"></div></div>
+<script>
+(function () {
+  var f = document.getElementById('mi-form'), card = document.getElementById('mi-card'), out = document.querySelector('[data-out]'), tok = new FormData(f).get('_token');
+  function post(url, body) { var p = new URLSearchParams(); body.forEach ? body.forEach(function (v, k) { p.append(k, v); }) : Object.keys(body).forEach(function (k) { p.append(k, body[k]); }); return fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: p.toString() }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); }); }
+  function open(d) { f.reset(); out.textContent = ''; document.getElementById('mi-title').textContent = d ? 'Edit ' + d.name : 'Add <%= m.title %>'; card.style.display = 'block'; f.elements.id.value = d ? d.id : '';
+    if (d) { f.elements.name.value = d.name; f.elements.code.value = d.code; f.elements.code.readOnly = true; f.elements.name.readOnly = !!d.is_system; f.elements.sort.value = d.sort; f.elements.status.value = d.status;
+      Object.keys(d.attrs).forEach(function (k) { var els = f.querySelectorAll('[name="' + k + '"]'); els.forEach(function (el) { var v = d.attrs[k]; if (el.type === 'checkbox') el.checked = Array.isArray(v) ? v.indexOf(el.value) >= 0 : v === true; else el.value = v == null ? '' : v; }); }); }
+    else { f.elements.code.readOnly = false; f.elements.name.readOnly = false; } card.scrollIntoView({ behavior: 'smooth' }); }
+  document.getElementById('mi-new').onclick = function () { open(null); };
+  document.getElementById('mi-cancel').onclick = function () { card.style.display = 'none'; };
+  f.addEventListener('submit', function (e) { e.preventDefault(); var btn = document.getElementById('mi-save'); btn.disabled = true; btn.textContent = 'Saving…'; post(f.action, new FormData(f)).then(function (x) { btn.disabled = false; btn.textContent = 'Save'; if (!x.ok) { out.style.color = '#c0392b'; out.textContent = x.j.message || 'Failed'; return; } location.href = location.pathname; }); });
+  document.querySelectorAll('[data-edit]').forEach(function (b) { b.onclick = function () { open(JSON.parse(document.getElementById('mi-row-' + b.getAttribute('data-edit')).textContent)); }; });
+  document.querySelectorAll('[data-toggle]').forEach(function (b) { b.onclick = function () { if (!confirm('Change the status of this record? Active records appear in booking forms.')) return; post('<%= base %>/' + b.getAttribute('data-toggle') + '/toggle', { _token: tok }).then(function (x) { if (!x.ok) alert(x.j.message); else location.reload(); }); }; });
+})();
+</script>
+</div>
+<% __output = end(__output) %>

@@ -70,6 +70,7 @@ router.get('/t/:code', async (req, res, next) => {
   try { const to = await require('../services/Campaigns').click(req.params.code); return to ? res.redirect(to) : next(); } catch (e) { return next(e); }
 });
 
+require('../policies/MasterAbilities'); require('../services/MasterItems').sync().catch(() => {}); setInterval(() => require('../services/MasterItems').sync().catch(() => {}), 60000).unref();
 // ── Portal screens (data-driven; see src/support/screens)
 const A = [auth, portalAccess];                     // Route::prefix('admin')->middleware(['auth', PortalAccess::class])
 route('POST', '/admin/data/{ds}', 'data.store', ...A, ensureAbility('write'), bind(DataController, 'store'));
@@ -84,6 +85,7 @@ route('POST', '/admin/toggle', 'toggle', ...A, ensureAbility('admin'), bind(Data
 // International Agents JSON API: mounted before the generic /admin/api/{ds} dataset route (its root listing would otherwise be shadowed)
 router.use('/admin/api/international-agents', require('./intlAgents'));
 router.use('/admin/api/vendors', require('./vendors'));
+router.use('/admin/api/cross-border', require('./crossBorder'));
 route('GET', '/admin/api/{ds}/options', 'api.options', ...A, bind(DatasetController, 'options'));
 route('GET', '/admin/api/{ds}', 'api.index', ...A, bind(DatasetController, 'index'));
 // Route::prefix('workflow')->name('workflow.')
@@ -95,15 +97,39 @@ route('POST', '/admin/partner-reviews/{id}/decision', 'partner.reviews.decide', 
 route('POST', '/admin/driver-reviews/{id}/decision', 'driver.reviews.decide', ...A, ensureAbility('write'), bind(require('../controllers/DriverReviewController'), 'decide'));
 route('GET', '/admin/master/currencies/data', 'currency.data', ...A, bind(require('../controllers/CurrencyAdminController'), 'list'));
 route('GET', '/admin/master/currencies/{code}/history', 'currency.history', ...A, bind(require('../controllers/CurrencyAdminController'), 'history'));
-route('POST', '/admin/master/currencies/save', 'currency.save', ...A, ensureAbility('write'), bind(require('../controllers/CurrencyAdminController'), 'save'));
-route('POST', '/admin/master/currencies/base', 'currency.base', ...A, ensureAbility('write'), bind(require('../controllers/CurrencyAdminController'), 'base'));
+route('POST', '/admin/master/currencies/save', 'currency.save', ...A, ensureAbility('master_finance'), bind(require('../controllers/CurrencyAdminController'), 'save'));
+route('POST', '/admin/master/currencies/base', 'currency.base', ...A, ensureAbility('master_finance'), bind(require('../controllers/CurrencyAdminController'), 'base'));
+route('GET', '/admin/master/geography/{kind}/data', 'geo.data', ...A, bind(require('../controllers/GeoAdminController'), 'data'));
+route('POST', '/admin/master/geography/countries/{code}/toggle', 'geo.country.toggle', ...A, ensureAbility('write'), bind(require('../controllers/GeoAdminController'), 'toggleCountry'));
+route('GET', '/admin/master/geography/{kind}/export', 'geo.export', ...A, bind(require('../controllers/GeoAdminController'), 'exportCsv'));
+route('POST', '/admin/master/geography/{kind}/import', 'geo.import', ...A, ensureAbility('write'), bind(require('../controllers/GeoAdminController'), 'importCsv'));
+require('../services/MasterSync').sync().catch(() => {}); setInterval(() => require('../services/MasterSync').sync().catch(() => {}), 60000).unref();
+route('POST', '/admin/master/geography/states/save', 'geo.state.save', ...A, ensureAbility('write'), bind(require('../controllers/GeoAdminController'), 'saveState'));
+route('POST', '/admin/master/geography/cities/save', 'geo.city.save', ...A, ensureAbility('write'), bind(require('../controllers/GeoAdminController'), 'saveCity'));
+route('POST', '/admin/master/geography/{kind}/{id}/toggle', 'geo.toggle', ...A, ensureAbility('write'), bind(require('../controllers/GeoAdminController'), 'toggle'));
+route('GET', '/admin/master/lookup/{what}', 'mi.lookup', ...A, bind(require('../controllers/MasterItemsController'), 'lookup'));
+route('GET', '/admin/master/items/{slug}/data', 'mi.data', ...A, bind(require('../controllers/MasterItemsController'), 'data'));
+route('GET', '/admin/master/items/{slug}/{id}', 'mi.show', ...A, bind(require('../controllers/MasterItemsController'), 'show'));
+route('POST', '/admin/master/items/{slug}/save', 'mi.save', ...A, ensureAbility('write'), bind(require('../controllers/MasterItemsController'), 'save'));
+route('POST', '/admin/master/items/{slug}/{id}/toggle', 'mi.toggle', ...A, ensureAbility('write'), bind(require('../controllers/MasterItemsController'), 'toggle'));
+route('DELETE', '/admin/master/items/{slug}/{id}', 'mi.remove', ...A, ensureAbility('delete'), bind(require('../controllers/MasterItemsController'), 'remove'));
+route('POST', '/admin/master/notifications/{key}/save', 'mc.ev.save', ...A, ensureAbility('master_system'), bind(require('../controllers/MasterConfigController'), 'saveEvent'));
+route('POST', '/admin/master/notifications/{key}/preview', 'mc.ev.preview', ...A, bind(require('../controllers/MasterConfigController'), 'previewEvent'));
+route('POST', '/admin/master/notifications/{key}/test', 'mc.ev.test', ...A, ensureAbility('master_system'), bind(require('../controllers/MasterConfigController'), 'testEvent'));
+route('POST', '/admin/master/languages/save', 'mc.lang.save', ...A, ensureAbility('write'), bind(require('../controllers/MasterConfigController'), 'saveLanguage'));
+route('POST', '/admin/master/translations/save', 'mc.tr.save', ...A, ensureAbility('write'), bind(require('../controllers/MasterConfigController'), 'saveTranslation'));
+route('POST', '/admin/master/translations/import', 'mc.tr.import', ...A, ensureAbility('write'), bind(require('../controllers/MasterConfigController'), 'importTranslations'));
+route('DELETE', '/admin/master/translations/{lang}/{key}', 'mc.tr.del', ...A, ensureAbility('write'), bind(require('../controllers/MasterConfigController'), 'deleteTranslation'));
+route('GET', '/admin/master/translations/{lang}/export', 'mc.tr.export', ...A, bind(require('../controllers/MasterConfigController'), 'exportTranslations'));
+route('POST', '/admin/master/settings/save', 'mc.set.save', ...A, ensureAbility('master_system'), bind(require('../controllers/MasterConfigController'), 'saveSettings'));
+route('POST', '/admin/master/settings/{key}/reset', 'mc.set.reset', ...A, ensureAbility('master_system'), bind(require('../controllers/MasterConfigController'), 'resetSetting'));
 route('POST', '/admin/master/partner-options/save', 'partner.options.save', ...A, ensureAbility('write'), bind(require('../controllers/PartnerOptionsAdminController'), 'save'));
 route('POST', '/admin/master/partner-options/{id}/disable', 'partner.options.disable', ...A, ensureAbility('write'), bind(require('../controllers/PartnerOptionsAdminController'), 'remove'));
 route('GET', '/admin/push/devices', 'push.devices', ...A, bind(require('../controllers/PushAdminController'), 'devices'));
-route('POST', '/admin/push/settings', 'push.settings', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'saveSettings'));
-route('POST', '/admin/push/test-token', 'push.test.token', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'testToken'));
-route('POST', '/admin/push/test-device', 'push.test.device', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'testDevice'));
-route('POST', '/admin/push/test', 'push.test', ...A, ensureAbility('write'), bind(require('../controllers/PushAdminController'), 'test'));
+route('POST', '/admin/push/settings', 'push.settings', ...A, ensureAbility('master_system'), bind(require('../controllers/PushAdminController'), 'saveSettings'));
+route('POST', '/admin/push/test-token', 'push.test.token', ...A, ensureAbility('master_system'), bind(require('../controllers/PushAdminController'), 'testToken'));
+route('POST', '/admin/push/test-device', 'push.test.device', ...A, ensureAbility('master_system'), bind(require('../controllers/PushAdminController'), 'testDevice'));
+route('POST', '/admin/push/test', 'push.test', ...A, ensureAbility('master_system'), bind(require('../controllers/PushAdminController'), 'test'));
 route('POST', '/admin/workflow/bookings', 'workflow.booking.store', ...A, bind(WorkflowController, 'storeBooking'));
 route('POST', '/admin/workflow/bookings/{booking}/approve', 'workflow.booking.approve', ...A, bind(WorkflowController, 'approveBooking'));
 route('GET', '/admin/workflow/dispatch/ready', 'workflow.dispatch.ready', ...A, bind(WorkflowController, 'readyForDispatch'));
@@ -237,6 +263,11 @@ route('GET', '/admin/marketplace/load-awards/{id}', 'marketplace.award', ...A, M
 router.use('/admin/api/international-freight', require('./intlFreight'));
 const IP = (mode) => (req, res, next) => ScreenController.intlPage(req, res, next, mode);
 route('GET', '/admin/international/new-booking', 'intl.newbooking', ...A, (req, res, next) => ScreenController.intlNewBooking(req, res, next));
+route('GET', '/admin/international/cross-border-road', 'intl.crossborder', ...A, async (req, res, next) => {
+  try { const Portal = require('../support/Portal'); const m = await Portal.module('international'); const sc = await Portal.screen('international', 'cross-border-road');
+    if (!require('../support/Access').can(req.user, 'international')) return res.status(403).render('auth/denied', { code: 403 });
+    return res.render('screens/cross_border', { module: 'international', mod: m, slug: 'cross-border-road', screen: sc, dash: null, mode: 'list', sid: null, auth_user: req.user }); } catch (e) { return next(e); }
+});
 route('GET', '/admin/international/{slug}', 'intl.list', ...A, IP('list'));
 route('GET', '/admin/international/{slug}/new', 'intl.create', ...A, ensureAbility('write'), IP('create'));
 route('GET', '/admin/international/{slug}/{id}', 'intl.show', ...A, IP('detail'));

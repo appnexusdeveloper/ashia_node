@@ -53,7 +53,7 @@ async function sendFcm(token, title, body, data, opts) {
     const k = serviceAccount(); const project = process.env.FCM_PROJECT_ID || k.project_id || 'aashia-e279b';
     const base = process.env.FCM_API_BASE || 'https://fcm.googleapis.com';
     const res = await fetch(`${base}/v1/projects/${project}/messages:send`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${await accessToken()}` },
-      body: JSON.stringify({ message: { token, notification: { title: String(title).slice(0, 120), body: String(body || '').slice(0, 240) }, data: strData(data), android: { priority: 'HIGH', notification: { ...(opts.silent ? {} : { sound: opts.sound || 'default' }), ...(opts.channel_id ? { channel_id: opts.channel_id } : {}) } }, apns: { payload: { aps: { sound: 'default' } } } } }) });
+      body: JSON.stringify({ message: { token, ...(opts.dataOnly ? {} : { notification: { title: String(title).slice(0, 120), body: String(body || '').slice(0, 240) } }), data: strData(data), android: { priority: 'HIGH', ...(opts.dataOnly ? {} : { notification: { ...(opts.silent ? {} : { sound: opts.sound || 'default' }), ...(opts.channel_id ? { channel_id: opts.channel_id } : {}) } }) }, apns: opts.dataOnly ? { headers: { 'apns-push-type': 'background', 'apns-priority': '5' }, payload: { aps: { 'content-available': 1 } } } : { payload: { aps: { sound: 'default' } } } } }) });
     if (res.ok) return { ok: true };
     const j = await res.json().catch(() => ({})); const e = j.error || {}; const codes = (e.details || []).map((d) => d.errorCode).filter(Boolean);
     const invalid = codes.includes('UNREGISTERED') || e.status === 'NOT_FOUND' || (e.status === 'INVALID_ARGUMENT' && /registration token|not a valid FCM/i.test(e.message || ''));

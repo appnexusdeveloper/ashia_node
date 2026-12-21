@@ -19,7 +19,11 @@ async function api(method, path, { body, token, form } = {}) {
 const reg = async (n) => (await api('POST', '/auth/register', { body: { name: `DA Partner ${n} ${stamp}`, phone: `+23768${stamp}${n}`, email: `da${n}${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'transporter' } })).body.data.access_token;
 const appForm = (o = {}) => { const fd = new FormData(); Object.entries({ first_name: 'Mobi', last_name: 'Driver', dob: '1988-02-02', phone: `+23769${stamp}1`, country: 'Cameroon', address: 'Douala', licence_no: `MOB-${stamp}`, licence_category: 'CE', licence_expiry: plus(400), emergency_contact: 'Z · +237 6', medical_fit: 'true', transporter_id: '999999', ...o }).forEach(([k, v]) => fd.append(k, v)); fd.append('licence_document', new Blob(['%PDF-1.4\n%%EOF'], { type: 'application/pdf' }), 'l.pdf'); return fd; };
 
-test.before(async () => { server = app.listen(0); await new Promise((r) => server.once('listening', r)); base = `http://127.0.0.1:${server.address().port}`; T1 = await reg(1); T2 = await reg(2); });
+test.before(async () => { server = app.listen(0); await new Promise((r) => server.once('listening', r)); base = `http://127.0.0.1:${server.address().port}`; T1 = await reg(1); T2 = await reg(2);
+  // partners must be verified, KYC-approved and Active before the transporter app lets them act (server-side lock); this is the throwaway test DB
+  for (const t of [T1, T2]) await api('GET', '/partner/profile', { token: t });   // creates the partner record
+  await sq.query("UPDATE app_accounts SET phone_verified_at = :t", { replacements: { t: new Date() } });
+  await sq.query("UPDATE transporters SET status = 'Active', kyc_status = 'Approved', onboarding_status = 'Approved'"); });
 test.after(() => server.close());
 
 test('transporter app: driver application intake is scoped to the caller and de-duplicated', async () => {

@@ -68,7 +68,8 @@ module.exports = {
   async changePassword(req, res) {
     const b = req.body || {}; const u = req.apiUser; const errs = {};
     if (!b.current_password) errs.current_password = ['The current password is required.'];
-    if (String(b.password || '').length < 8) errs.password = ['The password must be at least 8 characters.'];
+    const minPw = Math.max(8, Number(await require('../../services/SystemSettings').get('validation.min_password_length')) || 8);   // System Settings > Validation Rules (never below 8)
+    if (String(b.password || '').length < minPw) errs.password = [`The password must be at least ${minPw} characters.`];
     else if (b.password === b.current_password) errs.password = ['The new password must differ from the current one.'];
     if (b.password_confirmation !== undefined && b.password_confirmation !== b.password) errs.password_confirmation = ['The password confirmation does not match.'];
     if (Object.keys(errs).length) throw multi(errs);

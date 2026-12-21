@@ -112,7 +112,7 @@ test('Admin contract reads app profile, payout, driver detail and assignment rec
   const F = require('../../src/services/FleetPartners');
   const profile = await F.profile(tid, false); const T = profile.transporter;
   assert.equal(T.company_name, 'App Test Company'); assert.equal(T.profile.business_reg_no, 'APP-REG-1'); assert.equal(T.address, 'App Road'); assert.equal(T.profile.bank_name, 'Afriland First Bank');
-  assert.equal(T.profile.bank_account, '•••• 5544'); assert.equal(T.profile.payout_accounts[0].account_number, '****5544');
+  assert.equal(T.profile.bank_account, '•••• 5544'); assert.equal(T.profile.payout_accounts[0].account_number, '••••5544');
   assert.equal(T.kyc_status, 'Pending Verification'); assert.equal(T.profile.app_documents[0].type, 'business_registration');
   assert.ok((await F.kycList({ kyc: 'Pending Verification' })).rows.some((x) => x.id === tid));
   assert.equal(profile.drivers.find((d) => d.id === did).licence_expiry, '2031-04-05');

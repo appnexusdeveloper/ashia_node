@@ -86,8 +86,11 @@ async function reopenPeriod(id, u) {
   const p = await one('SELECT * FROM financial_periods WHERE id = :i', { i: id }); if (!p) fail(404, 'Financial period not found.');
   await upd('financial_periods', id, { status: 'open', closed_by: null, closed_at: null }); await audit(u, 'financial_period', id, 'reopened', { code: p.code }); return one('SELECT * FROM financial_periods WHERE id = :i', { i: id });
 }
-async function fxRate(currency, t) {
-  if (currency === U.BASE()) return 1; const r = await one('SELECT rate FROM fx_rates WHERE currency = :c', { c: currency }, t);
+async function fxRate(currency, t, date) {
+  if (currency === U.BASE()) return 1;
+  // Master Data > Currency & Exchange Rates is the primary source (dated history); the finance fx_rates table is the fallback for currencies not configured there
+  try { const C = require('../services/Currencies'); const [c, b] = await Promise.all([C.rateOn(currency, date), C.rateOn(U.BASE(), date)]); if (c && b && c.rate_to_usd > 0 && b.rate_to_usd > 0) return c.rate_to_usd / b.rate_to_usd; } catch (e) { /* fall back */ }
+  const r = await one('SELECT rate FROM fx_rates WHERE currency = :c', { c: currency }, t);
   if (!r) fail(422, `No exchange rate is configured for ${currency}. Add one in Finance settings.`); return Number(r.rate);
 }
 
@@ -101,7 +104,7 @@ async function post(spec, outer) {
     const key = spec.source_type && spec.event ? `${spec.source_type}:${spec.source_id || 0}:${spec.event}` : (spec.posting_key || null);
     if (key) { const dup = await one('SELECT * FROM journal_entries WHERE posting_key = :k', { k: key }, t); if (dup) return { ...dup, duplicate: true }; }
     const date = spec.date || today(); if (!U.isDate(date)) fail(422, 'Journal date is not valid.');
-    const status = spec.status || 'posted'; const currency = (spec.currency || U.BASE()).toUpperCase(); const rate = spec.fx_rate ? Number(spec.fx_rate) : await fxRate(currency, t);
+    const status = spec.status || 'posted'; const currency = (spec.currency || U.BASE()).toUpperCase(); const rate = spec.fx_rate ? Number(spec.fx_rate) : await fxRate(currency, t, spec.date);
     const period = await periodFor(date, t);
     if (status === 'posted' && period.status === 'closed' && !spec.allowClosed) fail(409, `Financial period ${period.code} is closed. Post an adjustment in an open period.`);
     const lines = []; let dr = 0; let cr = 0;

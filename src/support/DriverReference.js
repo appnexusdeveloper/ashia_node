@@ -31,7 +31,7 @@ const M = {
   rejectionReasons: o(['unavailable', 'Not available at that time'], ['rest_required', 'Rest period required'], ['vehicle_issue', 'Vehicle not roadworthy'], ['licence_mismatch', 'Licence category does not match'], ['route_unsafe', 'Route unsafe'], ['personal', 'Personal emergency'], ['other', 'Other']),
   expenseTypes: o(['fuel', 'Fuel'], ['toll', 'Toll'], ['parking', 'Parking'], ['meals', 'Meals'], ['repair', 'Repair'], ['other', 'Other']),
   fuelTypes: o(['diesel', 'Diesel'], ['petrol', 'Petrol']),
-  incidentCategories: o(['breakdown', 'Breakdown'], ['accident', 'Accident'], ['emergency', 'Emergency'], ['cargo', 'Cargo issue'], ['security', 'Security'], ['illness', 'Illness']),
+  incidentCategories: o(['breakdown', 'Breakdown'], ['accident', 'Accident'], ['emergency', 'Emergency'], ['cargo', 'Cargo issue'], ['security', 'Security'], ['illness', 'Illness'], ['refused_entry', 'Refused entry'], ['fine', 'Fine'], ['seal_broken', 'Seal broken'], ['border_closed', 'Border closed']),
   incidentSeverities: ['low', 'medium', 'high', 'critical'],
   ticketCategories: o(['trip', 'Trip issue'], ['payment', 'Payment'], ['vehicle', 'Vehicle'], ['app', 'App problem'], ['account', 'Account'], ['other', 'Other']),
   sensitiveFields: ['name', 'phone', 'national_id', 'date_of_birth', 'nationality'],

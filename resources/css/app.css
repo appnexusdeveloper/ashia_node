@@ -151,6 +151,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
 .tbl .lk { color: var(--blue); font-weight: 600; text-decoration: underline; text-underline-offset: 2px; }
 .tbl.compact th, .tbl.compact td { padding: 10px 8px; font-size: 12.5px; }
 .tbl.compact.wrap td { white-space: normal; }
+.card-b > table.tbl.compact.wrap { table-layout: auto; } .card-b > table.tbl.compact.wrap th, .card-b > table.tbl.compact.wrap td { white-space: normal; overflow-wrap: anywhere; padding: 10px 6px; } .card-b > table.tbl.compact.wrap td:last-child { white-space: normal; }
 .tbl.compact td:last-child, .tbl td .pill, .tbl td .lk { white-space: nowrap; }
 .tbl.compact th:first-child, .tbl.compact td:first-child { padding-left: 16px; }
 .who { display: flex; align-items: center; gap: 10px; font-weight: 600; }
@@ -444,3 +445,14 @@ img, canvas { max-width: 100%; }
 
 /* Invisible native <select> laid over a dashboard filter chip */
 .chip-select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; font-size: 14px; }
+
+/* Master Data screens: self-managed forms (see data-own in resources/js/app.js) */
+[data-own] label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: #202B3C; font-weight: 600; }
+[data-own] input:not([type=checkbox]):not([type=radio]):not([type=hidden]):not([type=file]), [data-own] select, [data-own] textarea { border: 1px solid #cfd9e6; border-radius: 8px; padding: 8px 10px; font: inherit; font-weight: 400; background: #fff; color: #202B3C; min-height: 38px; box-sizing: border-box; }
+[data-own] label input:not([type=checkbox]):not([type=radio]), [data-own] label select, [data-own] label textarea { width: 100%; }
+[data-own] input:focus, [data-own] select:focus, [data-own] textarea:focus { outline: 2px solid #2874C8; outline-offset: 0; border-color: #2874C8; }
+[data-own] textarea { min-height: 70px; }
+[data-own] fieldset { border: 1px solid #cfd9e6; border-radius: 8px; padding: 6px 10px; }
+[data-own] fieldset label { flex-direction: row; align-items: center; gap: 6px; font-weight: 400; display: inline-flex; margin-right: 10px; }
+[data-own] .tbl td, [data-own] .tbl th { vertical-align: top; }
+[data-own] .tbl td:nth-child(3) { max-width: 380px; overflow-wrap: anywhere; white-space: normal; }

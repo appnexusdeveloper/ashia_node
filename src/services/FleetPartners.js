@@ -610,7 +610,7 @@ const S = {
       if (['Inactive', 'Suspended'].includes(d.status)) bad(`Driver ${d.name} is ${d.status} and cannot be assigned.`, 409);
       const other = await one('SELECT id,name FROM drivers WHERE vehicle_id=:v AND id<>:d AND deleted_at IS NULL', { v: vehicleId, d: driverId }, t); if (other) bad(`Vehicle ${v.plate} is already assigned to ${other.name}.`, 409);
       if (Number(d.vehicle_id) === Number(vehicleId)) return;
-      if (d.vehicle_id) await run('UPDATE driver_vehicle_assignments SET released_at=:n, updated_at=:n WHERE driver_id=:d AND released_at IS NULL', { n: ts(), d: driverId }, t);
+      await run('UPDATE driver_vehicle_assignments SET released_at=:n, updated_at=:n WHERE driver_id=:d AND released_at IS NULL', { n: ts(), d: driverId }, t);
       await update('drivers', driverId, { vehicle_id: vehicleId, updated_at: ts() }, t);
       await insert('driver_vehicle_assignments', { driver_id: driverId, vehicle_id: vehicleId, assigned_at: ts(), assigned_by: user ? user.id : null, created_at: ts(), updated_at: ts() }, t);
       await partnerVehicleRecord(d, vehicleId, t);

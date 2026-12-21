@@ -9,6 +9,7 @@
  *   3. shipment SHP-TEST-0001, stuck "Out for Delivery" on vehicle DL01TST0001: set to Cancelled (with a status-history row)
  *   4. the stray border_arrival event on dispatch 24 (booking 76, a domestic trip) and the duplicate in_transit state it wrote in the same second
  *   5. archive (soft delete) the old QA vehicles QA-DISPATCH-9, QA-DISPATCH-10 and DL-01-QA-1001
+ *   6. duplicate "Delivery arrival override" history rows on booking 76 (written by rejected calls before the fix): keeps the earliest
  */
 require('dotenv').config();
 const fs = require('fs'); const path = require('path');
@@ -47,6 +48,10 @@ const q = (sql, r) => s.query(sql, { type: 'SELECT', replacements: r || {} });
   const vs = await q("SELECT id, plate FROM vehicles WHERE plate IN ('QA-DISPATCH-9','QA-DISPATCH-10','DL-01-QA-1001') AND deleted_at IS NULL");
   console.log(`QA vehicles to archive: ${vs.length}`);
   if (APPLY) for (const v of vs) await s.query('UPDATE vehicles SET deleted_at = :n, updated_at = :n WHERE id = :i', { replacements: { n: new Date(), i: v.id } });
+  // 6. duplicate delivery-override history rows (the later ones came from calls the server rejected)
+  const ov = await q("SELECT id FROM booking_status_history WHERE booking_id = 76 AND action = 'Delivery arrival override' ORDER BY id");
+  console.log(`duplicate override history rows: ${Math.max(0, ov.length - 1)}`);
+  if (APPLY) for (const x of ov.slice(1)) await s.query('DELETE FROM booking_status_history WHERE id = :i', { replacements: { i: x.id } });
   console.log(APPLY ? 'Done.' : 'Nothing changed.');
   await s.close();
 })().catch((e) => { console.error('Failed:', e.message); process.exit(1); });

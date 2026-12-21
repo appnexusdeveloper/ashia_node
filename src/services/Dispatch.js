@@ -66,9 +66,13 @@ async function setStatus(t, job, to, c, note) {
   if (job.vehicle_id) { const VF = require('./VehicleFleet'); if (to === 'Dispatched' || to === 'In Transit') await VF.markOnTrip(job.vehicle_id, t); else if (to === 'Completed' || to === 'Cancelled') await VF.afterTrip(job.vehicle_id, t); }
 }
 const notifyAfter = (t, job, title, body) => { if (!job.customer_id) return; const f = () => Promise.resolve().then(() => require('./Notifier').notify(job.customer_id, 'dispatch', title, body, { dispatch_id: job.id, shipment_id: job.shipment_id })).catch(() => {}); if (t && t.afterCommit) t.afterCommit(f); else f(); };
+const AWAIT = 'awaiting_transporter_acceptance';
+/** Hard gate: nothing past allocation may proceed while the assigned transporter has not accepted the offer (NULL = legacy job, treated as accepted). */
+const needAccepted = (j, action) => { if (j.transporter_id && j.acceptance_status && j.acceptance_status !== 'accepted') throw Object.assign(err(409, `Awaiting transporter acceptance: the transporter must accept job ${j.number} before you can ${action}.`, { acceptance_status: j.acceptance_status }), { code: 'job_not_accepted' }); };
+D.needAccepted = needAccepted;
 const mustJob = async (id, t) => { const j = await one('SELECT * FROM dispatch_jobs WHERE id = :id', { id }, t); if (!j) throw err(404, 'Dispatch job not found.'); return j; };
 
-const JOB_SELECT = `SELECT j.*, s.number shipment_number, s.status shipment_status, s.current_location, s.last_tracked_at, b.number booking_number, b.status booking_status, c.name customer_name, s.cargo_description,
+const JOB_SELECT = `SELECT j.*, CASE WHEN j.transporter_id IS NOT NULL AND j.acceptance_status = 'awaiting_transporter_acceptance' THEN 'Awaiting transporter acceptance' WHEN j.acceptance_status = 'rejected' THEN 'Rejected by transporter' END acceptance_label, s.number shipment_number, s.status shipment_status, s.current_location, s.last_tracked_at, b.number booking_number, b.status booking_status, c.name customer_name, s.cargo_description,
   t.name transporter_name, t.code transporter_code, v.plate vehicle_plate, v.type vehicle_type, d.name driver_name, d.phone driver_phone
   FROM dispatch_jobs j JOIN shipments s ON s.id = j.shipment_id LEFT JOIN bookings b ON b.id = j.booking_id LEFT JOIN customers c ON c.id = j.customer_id
   LEFT JOIN transporters t ON t.id = j.transporter_id LEFT JOIN vehicles v ON v.id = j.vehicle_id LEFT JOIN drivers d ON d.id = j.driver_id`;
@@ -182,7 +186,8 @@ async function vehicleCheck(t, v, j, win) {
   if (v.verification_status !== 'Verified') why.push(`Vehicle is ${v.verification_status}, not verified.`);
   if (BLOCKED_V.includes(String(v.status).toLowerCase())) why.push(`Vehicle is ${v.status}.`);
   if (!j.transporter_id) why.push('Assign a transporter first.'); else if (String(v.transporter_id) !== String(j.transporter_id)) why.push('Vehicle belongs to a different transporter.');
-  const cap = capKg(v.capacity); if (cap == null) why.push('Vehicle capacity is not recorded.'); else if (cap < Number(j.cargo_weight_kg || 0)) why.push(`Capacity ${cap} kg is below the cargo weight ${j.cargo_weight_kg} kg.`);
+  let cap = capKg(v.capacity); if (cap == null && v.type) { try { cap = await require('./MasterItems').vehicleCapacityKg(v.type); } catch (e) { cap = null; } }   // fall back to the Master Data vehicle-type capacity
+  if (cap == null) why.push('Vehicle capacity is not recorded.'); else if (cap < Number(j.cargo_weight_kg || 0)) why.push(`Capacity ${cap} kg is below the cargo weight ${j.cargo_weight_kg} kg.`);
   if (!v.insurance_expiry) why.push('Insurance is not recorded.'); else if (ymd(v.insurance_expiry) < end) why.push(`Insurance expires ${ymd(v.insurance_expiry)}, before the delivery.`);
   if (!v.fitness_expiry) why.push('Fitness certificate is not recorded.'); else if (ymd(v.fitness_expiry) < end) why.push(`Fitness certificate expires ${ymd(v.fitness_expiry)}, before the delivery.`);
   if (!String(v.permit_details || '').trim()) why.push('Permit details are missing.');
@@ -220,9 +225,13 @@ D.candidates = async (id, kind, qs) => {
   const like = qs.q ? `%${String(qs.q).replace(/[%_]/g, '')}%` : null; const w = []; const r = { off, size };
   let list;
   if (kind === 'Transporter') {
-    w.push('t.deleted_at IS NULL'); if (like) { w.push('(t.name LIKE :q OR t.code LIKE :q OR t.city LIKE :q)'); r.q = like; } if (qs.status) { w.push('t.status = :st'); r.st = qs.status; }
+    w.push('t.deleted_at IS NULL');
+    // Master Data > Partner Options by Country: when the country has partner rules, only eligible active partners are offered
+    try { const cc = qs.country || j.pickup_country || j.country; if (cc) { const MI = require('./MasterItems'); if (await MI.hasPartnerRules(cc)) { const ids = (await MI.eligiblePartners({ country: cc, service: qs.service || j.service, mode: qs.mode || j.mode })).map((p) => Number(p.partner_id)); w.push(ids.length ? `t.id IN (${ids.join(',')})` : '1 = 0'); } } } catch (e) { /* master data unavailable: no restriction */ }
+    if (like) { w.push('(t.name LIKE :q OR t.code LIKE :q OR t.city LIKE :q)'); r.q = like; } if (qs.status) { w.push('t.status = :st'); r.st = qs.status; }
     list = await rows(`SELECT t.id, t.code, t.name, t.status, t.kyc_status, t.onboarding_status, t.rating, t.city FROM transporters t WHERE ${w.join(' AND ')} ORDER BY t.rating DESC, t.name LIMIT :size OFFSET :off`, r);
     for (const x of list) Object.assign(x, await transporterCheck(null, x, j, win));
+    try { const [bk] = j.booking_id ? await rows('SELECT preferred_partner_id FROM bookings WHERE id = :b', { b: j.booking_id }) : []; const pid = bk && bk.preferred_partner_id; if (pid) { for (const x of list) x.customer_preferred = Number(x.id) === Number(pid); list.sort((a, b) => (b.customer_preferred ? 1 : 0) - (a.customer_preferred ? 1 : 0)); } } catch (e) { /* column not migrated yet */ }
   } else {
     const trId = qs.transporter_id || j.transporter_id; if (kind === 'Vehicle') { w.push('v.deleted_at IS NULL'); if (trId) { w.push('v.transporter_id = :tr'); r.tr = trId; } if (like) { w.push('(v.plate LIKE :q OR v.code LIKE :q)'); r.q = like; } if (qs.type) { w.push('v.type = :ty'); r.ty = qs.type; } }
     else { w.push('d.deleted_at IS NULL'); if (trId) { w.push('d.transporter_id = :tr'); r.tr = trId; } if (like) { w.push('(d.name LIKE :q OR d.code LIKE :q OR d.licence LIKE :q OR d.phone LIKE :q)'); r.q = like; } }
@@ -268,6 +277,15 @@ async function derive(t, j, c, note, force) {
 const ALLOC_OK = ['Awaiting Allocation', 'Partially Allocated', 'Fully Allocated', 'Scheduled', 'Changes Requested'];
 const guard = (j, force) => { if (force) return; if (j.status === 'Pending') throw err(409, 'Start allocation on this request first.'); if (!ALLOC_OK.includes(j.status)) throw err(409, `A ${j.status} job cannot be allocated directly${COMMITTED.includes(j.status) || DEPARTED.includes(j.status) ? '; use Job Reassignment' : ''}.`); };
 
+/** Driver-app assignment (the legacy `dispatches` row). Created only once the transporter has accepted AND a driver is allocated; follows driver/vehicle changes; removed if the offer is rejected. */
+async function ensureAssignment(t, j) {
+  if (!j.shipment_id) return;
+  const ok = j.driver_id && (!j.transporter_id || !j.acceptance_status || j.acceptance_status === 'accepted');
+  const ex = await one('SELECT id, status FROM dispatches WHERE shipment_id = :s', { s: j.shipment_id }, t);
+  if (!ok) { if (ex && ex.status === 'Assigned') await run("UPDATE dispatches SET driver_id = NULL, status = 'Pending', updated_at = :at WHERE id = :id", { at: now(), id: ex.id }, t); return; }
+  if (ex) { if (['Assigned', 'Pending'].includes(ex.status)) await run("UPDATE dispatches SET vehicle_id = :v, driver_id = :d, transporter_id = :tr, status = 'Assigned', updated_at = :at WHERE id = :id", { v: j.vehicle_id || null, d: j.driver_id, tr: j.transporter_id || null, at: now(), id: ex.id }, t); return; }
+  await run("INSERT INTO dispatches (shipment_id, vehicle_id, driver_id, transporter_id, status, dispatched_at, created_at, updated_at) VALUES (:s,:v,:d,:tr,'Assigned',:at,:at,:at)", { s: j.shipment_id, v: j.vehicle_id || null, d: j.driver_id, tr: j.transporter_id || null, at: now() }, t);
+}
 async function assignTx(t, id, kind, b, c, mode, force) {
   b = b || {}; const refId = Number(b[kind.toLowerCase() + '_id']); if (!refId) throw err(422, `${kind} is required.`, { [kind.toLowerCase() + '_id']: `Select a ${kind.toLowerCase()}.` });
   const j = await mustJob(id, t); guard(j, force);
@@ -285,14 +303,53 @@ async function assignTx(t, id, kind, b, c, mode, force) {
   if (kind === 'Transporter' && cur) { for (const k of ['Vehicle', 'Driver']) if (j[KIND_COL[k]]) { await release(t, j, k, `Transporter changed on ${j.number}`, c); released.push(k); } }
   if (cur) await release(t, j, kind, `${mode === 'change' ? 'Changed' : 'Replaced'} by ${chk.label}`, c);
   await place(t, j, kind, refId, chk.label, win, b.remarks, c);
+  if (kind === 'Transporter') { const at = now(); await run('UPDATE dispatch_jobs SET acceptance_status = :s, offered_at = :at, offer_expires_at = :ex, accepted_at = NULL, rejected_at = NULL, rejection_reason = NULL WHERE id = :id', { s: AWAIT, at, ex: new Date(at.getTime() + 24 * 36e5), id }, t); j.acceptance_status = AWAIT; }
   await audit(t, id, `${kind} ${cur ? 'Changed' : 'Assigned'}`, c, { detail: `${kind} ${cur ? 'changed to' : 'assigned:'} ${chk.label}${released.length ? ` (released ${released.join(', ').toLowerCase()})` : ''}`, old: { [KIND_COL[kind]]: cur }, new: { [KIND_COL[kind]]: refId } });
-  await derive(t, j, c, `${kind} ${chk.label}`);
+  await derive(t, j, c, `${kind} ${chk.label}`); await ensureAssignment(t, j);
   notifyAfter(t, j, `${kind} allocated`, `${kind} ${chk.label} has been allocated to dispatch ${j.number}.`);
   return { id, kind, ref_id: refId, label: chk.label, released, status: j.status };
 }
 /** Push to the transporter on the job after an allocation commits (assigned / reassigned). */
 const jobPush = async (id, status, title, body, tid) => { try { const [j] = await rows('SELECT number, transporter_id FROM dispatch_jobs WHERE id = :id', { id }); const t0 = tid || (j && j.transporter_id); if (t0) await require('./PartnerAppAdmin').pushEvent(t0, { type: 'job', entity: 'job', id, status }, title, body.replace('{n}', j ? j.number : '#' + id)); } catch (_) { /* best effort */ } };
-D.assign = async (id, kind, b, c) => { const r = await tx((t) => assignTx(t, id, kind, b, c, 'assign')); jobPush(id, 'assigned', 'Job assigned', `${kind} allocated to job {n}.`); return r; };
+D.assign = async (id, kind, b, c) => { const r = await tx((t) => assignTx(t, id, kind, b, c, 'assign')); if (kind === 'Transporter') jobPush(id, AWAIT, 'New job offer', 'Job {n} has been offered to you. Accept or reject it to continue.'); else jobPush(id, 'assigned', 'Job assigned', `${kind} allocated to job {n}.`); return r; };
+
+// ───────── transporter offers (Transporter app: Pending tab, accept / reject)
+const OFFER_SQL = `SELECT j.id, j.number, j.status, j.acceptance_status, j.offered_at, j.offer_expires_at, j.accepted_at, j.rejected_at, j.rejection_reason, j.transporter_id, j.vehicle_id, j.driver_id, j.booking_id, j.shipment_id, j.pickup_location, j.destination, j.route, j.cargo_category, j.cargo_weight_kg, j.pickup_date, s.number shipment_number, b.number booking_number,
+  (SELECT o.transporter_payout FROM booking_offers o WHERE o.booking_id = j.booking_id) rate, (SELECT o.currency FROM booking_offers o WHERE o.booking_id = j.booking_id) offer_currency,
+  (SELECT sq.amount FROM smart_quotations sq WHERE sq.booking_id = j.booking_id AND sq.transporter_id = j.transporter_id AND sq.status NOT IN ('WITHDRAWN','REJECTED','EXPIRED') ORDER BY sq.id DESC LIMIT 1) quote_amount,
+  (SELECT sq.currency FROM smart_quotations sq WHERE sq.booking_id = j.booking_id AND sq.transporter_id = j.transporter_id AND sq.status NOT IN ('WITHDRAWN','REJECTED','EXPIRED') ORDER BY sq.id DESC LIMIT 1) quote_currency,
+  (SELECT sq.eta_days FROM smart_quotations sq WHERE sq.booking_id = j.booking_id AND sq.transporter_id = j.transporter_id AND sq.status NOT IN ('WITHDRAWN','REJECTED','EXPIRED') ORDER BY sq.id DESC LIMIT 1) eta_days,
+  b.currency booking_currency, (SELECT cd.description FROM booking_cargo_details cd WHERE cd.booking_id = j.booking_id) cargo_description, (SELECT cd.category FROM booking_cargo_details cd WHERE cd.booking_id = j.booking_id) cargo_detail_category,
+  (SELECT v.plate FROM vehicles v WHERE v.id = j.vehicle_id) vehicle_plate, (SELECT dr.name FROM drivers dr WHERE dr.id = j.driver_id) driver_name FROM dispatch_jobs j LEFT JOIN shipments s ON s.id = j.shipment_id LEFT JOIN bookings b ON b.id = j.booking_id`;
+const offerView = (r) => ({ id: `DJ-${r.id}`, dispatch_id: r.id, source: 'dispatch', job_number: r.number, load_number: r.booking_number || r.number, booking_number: r.booking_number || null, booking_id: r.booking_id, shipment_number: r.shipment_number || null,
+  status: r.acceptance_status === AWAIT ? 'awarded' : r.acceptance_status === 'rejected' ? 'rejected' : 'accepted', offer_status: r.acceptance_status || 'accepted', acceptance_label: r.acceptance_status === AWAIT ? 'Awaiting transporter acceptance' : null,
+  origin: r.pickup_location, destination: r.destination, route: r.route || [r.pickup_location, r.destination].filter(Boolean).join(' → '), cargo: r.cargo_description || r.cargo_detail_category || r.cargo_category, cargo_category: r.cargo_detail_category || r.cargo_category, eta_days: r.eta_days == null ? null : Number(r.eta_days), awarded_at: iso(toD(r.offered_at)), vehicle_plate: r.vehicle_plate || null, driver_name: r.driver_name || null, weight_kg: r.cargo_weight_kg == null ? null : Number(r.cargo_weight_kg), weight_t: r.cargo_weight_kg == null ? null : Number(r.cargo_weight_kg) / 1000,
+  pickup_date: r.pickup_date, agreed_price: Number(r.rate) > 0 ? Number(r.rate) : (r.quote_amount == null ? null : Number(r.quote_amount)), rate: Number(r.rate) > 0 ? Number(r.rate) : (r.quote_amount == null ? null : Number(r.quote_amount)), currency: (Number(r.rate) > 0 ? r.offer_currency : null) || r.quote_currency || r.booking_currency || r.offer_currency || null, offered_at: iso(toD(r.offered_at)), expires_at: iso(toD(r.offer_expires_at)), rejection_reason: r.rejection_reason || null,
+  vehicle_id: r.vehicle_id, driver_id: r.driver_id, dispatch_status: r.status });
+/** Dispatch jobs offered to (or accepted by) a transporter, shaped like partner jobs. Legacy rows (no acceptance status) are not listed here. */
+D.partnerOffers = async (tid) => (await rows(`${OFFER_SQL} WHERE j.transporter_id = :t AND j.acceptance_status IS NOT NULL ORDER BY j.id DESC`, { t: tid })).map(offerView);
+D.partnerOffer = async (tid, id) => { const r = await one(`${OFFER_SQL} WHERE j.id = :id AND j.transporter_id = :t`, { id, t: tid }); return r ? offerView(r) : null; };
+D.transporterRespond = (id, tid, accept, reason, c) => tx(async (t) => {
+  const j = await mustJob(id, t); if (!j.transporter_id || String(j.transporter_id) !== String(tid)) throw err(404, 'Job not found.');
+  if (j.acceptance_status !== AWAIT) throw err(409, `This job offer is already ${j.acceptance_status || 'accepted'}.`);
+  if (j.offer_expires_at && toD(j.offer_expires_at) < now()) throw err(409, 'This job offer has expired.');
+  if (accept) { await run("UPDATE dispatch_jobs SET acceptance_status = 'accepted', accepted_at = :at, updated_at = :at WHERE id = :id", { at: now(), id }, t); j.acceptance_status = 'accepted'; await ensureAssignment(t, j); await audit(t, id, 'Transporter Accepted', c, { detail: 'Transporter accepted the job offer' }); return { id, acceptance_status: 'accepted', status: j.status }; }
+  reason = String(reason || '').trim(); if (!reason) throw err(422, 'A reason is required to reject the job.', { reason: 'Enter a rejection reason.' });
+  for (const k of ['Vehicle', 'Driver', 'Transporter']) if (j[KIND_COL[k]]) await release(t, j, k, `Transporter rejected ${j.number}`, c);
+  j.acceptance_status = 'rejected'; await ensureAssignment(t, j);
+  await run("UPDATE dispatch_jobs SET acceptance_status = 'rejected', rejected_at = :at, rejection_reason = :r, updated_at = :at WHERE id = :id", { at: now(), r: reason.slice(0, 500), id }, t);
+  await run("DELETE FROM dispatch_schedules WHERE job_id = :id AND active = :tr", { id, tr: true }, t).catch(() => {});
+  await derive(t, j, c, `Transporter rejected: ${reason.slice(0, 120)}`, true); await audit(t, id, 'Transporter Rejected', c, { detail: `Transporter rejected the job: ${reason}` });
+  return { id, acceptance_status: 'rejected', status: j.status, reason };
+});
+/** Transporter picks vehicle + driver for an accepted dispatch job. */
+D.partnerAssignResources = async (id, tid, b, c) => {
+  const j = await one('SELECT * FROM dispatch_jobs WHERE id = :id AND transporter_id = :t', { id, t: tid }); if (!j) throw err(404, 'Job not found.'); needAccepted(j, 'assign a vehicle and driver');
+  b = b || {}; if (!b.vehicle_id) throw err(422, 'Select a vehicle.', { vehicle_id: 'Select a vehicle.' }); if (!b.driver_id) throw err(422, 'Select a driver.', { driver_id: 'Select a driver.' });
+  const res = {}; for (const [k, f] of [['Vehicle', 'vehicle_id'], ['Driver', 'driver_id']]) { const cur = (await mustJob(id))[KIND_COL[k]]; if (cur && String(cur) === String(b[f])) continue; res[k] = await tx((t) => assignTx(t, id, k, { [f]: b[f] }, c, cur ? 'change' : 'assign', true)); }
+  return { id: `DJ-${id}`, dispatch_id: id, vehicle_id: Number(b.vehicle_id), driver_id: Number(b.driver_id) };
+};
+
 D.change = async (id, kind, b, c) => { let old = null; try { const [j] = await rows('SELECT transporter_id FROM dispatch_jobs WHERE id = :id', { id }); old = j && j.transporter_id; } catch (_) { /* ignore */ } const r = await tx((t) => assignTx(t, id, kind, b, c, 'change')); jobPush(id, 'reassigned', 'Job reassigned', `${kind} changed on job {n}.`); if (kind === 'Transporter' && old) jobPush(id, 'reassigned', 'Job reassigned', 'Job {n} was reassigned to another transporter.', old); return r; };
 D.remove = (id, kind, b, c) => tx(async (t) => {
   const j = await mustJob(id, t); guard(j); if (!j[KIND_COL[kind]]) throw err(409, `No ${kind.toLowerCase()} is assigned.`);
@@ -357,7 +414,7 @@ async function scheduleConflicts(t, j, win) {
   return out;
 }
 async function scheduleTx(t, id, b, c, mode, force) {
-  const v = parseSched(b); const j = await mustJob(id, t);
+  const v = parseSched(b); const j = await mustJob(id, t); if (!force) needAccepted(j, 'schedule it');
   if (j.status === 'Pending' && !force) { const r = await requestIssues(j, t); if (r.issues.length) throw err(422, 'The request failed validation: ' + r.issues.join(' '), { issues: r.issues }); await setStatus(t, j, 'Awaiting Allocation', c, 'Allocation started by scheduling'); }
   if (!force && ![...PRE, ...COMMITTED, 'On Hold'].includes(j.status)) throw err(409, `A ${j.status} job cannot be scheduled; use Job Reassignment.`);
   if (j.status === 'Pending Approval' && !force) throw err(409, 'Decide the pending approval before changing the schedule.');
@@ -425,7 +482,7 @@ D.checklist = async (id, t) => {
   return { job_id: id, ok: items.every((x) => x.ok), items };
 };
 D.submitApproval = (id, b, c) => tx(async (t) => {
-  const j = await mustJob(id, t); if (!['Scheduled', 'Changes Requested'].includes(j.status)) throw err(409, `Only a fully allocated and scheduled job can be submitted (this one is ${j.status}).`);
+  const j = await mustJob(id, t); needAccepted(j, 'submit it for approval'); if (!['Scheduled', 'Changes Requested'].includes(j.status)) throw err(409, `Only a fully allocated and scheduled job can be submitted (this one is ${j.status}).`);
   if (!j.transporter_id || !j.vehicle_id || !j.driver_id || !(await hasSchedule(t, id))) throw err(422, 'Allocate a transporter, vehicle and driver and create a schedule before requesting approval.');
   await run('INSERT INTO dispatch_approvals (job_id, decision, remarks, decided_by, decided_by_name, created_at, updated_at) VALUES (:j,\'Submitted\',:r,:u,:un,:at,:at)', { j: id, r: (b || {}).remarks || null, u: uid(c), un: ctxOf(c).user ? ctxOf(c).user.name : null, at: now() }, t);
   await setStatus(t, j, 'Pending Approval', c, 'Submitted for approval'); await audit(t, id, 'Approval Requested', c, { detail: 'Submitted for dispatch approval' }); return { id, status: j.status };
@@ -434,7 +491,7 @@ async function decide(id, decision, b, c, file) {
   b = b || {}; if (!isApprover(ctxOf(c).user)) throw err(403, 'Only a super admin or operations manager can decide dispatch approvals.');
   if (decision === 'Rejected') { need(b, 'reason', 'Select a rejection reason.'); need(b, 'description', 'Describe the rejection.'); } if (decision === 'Changes Requested') need(b, 'remarks', 'Describe the changes required.');
   return tx(async (t) => {
-    const j = await mustJob(id, t); if (j.status !== 'Pending Approval') throw err(409, `This job is ${j.status}, not awaiting approval.`);
+    const j = await mustJob(id, t); if (decision === 'Approved') needAccepted(j, 'approve it'); if (j.status !== 'Pending Approval') throw err(409, `This job is ${j.status}, not awaiting approval.`);
     const ck = await D.checklist(id, t); const smart = !!(j.shipment_id && await one('SELECT o.id FROM booking_offers o JOIN shipments s ON s.booking_id = o.booking_id WHERE s.id = :s', { s: j.shipment_id }, t)); if (decision === 'Approved' && !ck.ok && !smart) throw err(422, 'Approval checklist failed: ' + ck.items.filter((x) => !x.ok).map((x) => x.label).join('; '), { checklist: ck.items.filter((x) => !x.ok) });
     let docPath = null; if (file) { const docId = await Ship.addDocument(j.shipment_id, 'Other Supporting Document', file, c); docPath = String((docId && docId.id) || docId || ''); }
     await run('INSERT INTO dispatch_approvals (job_id, decision, remarks, reason, description, checklist, document_path, decided_by, decided_by_name, created_at, updated_at) VALUES (:j,:d,:r,:re,:de,:ck,:dp,:u,:un,:at,:at)', { j: id, d: decision, r: b.remarks || null, re: b.reason || null, de: b.description || null, ck: JSON.stringify(ck.items), dp: docPath, u: uid(c), un: ctxOf(c).user.name, at: now() }, t);
@@ -450,7 +507,7 @@ D.approvalHistory = async (id) => { await mustJob(id); return rows('SELECT a.*, 
 // ───────── release & departure
 const genRef = (j) => `DSP-${ymd(now()).replace(/-/g, '')}-${String(j.id).padStart(5, '0')}`;
 D.release = (id, b, c) => tx(async (t) => {
-  b = b || {}; const j = await mustJob(id, t); if (j.status !== 'Approved') throw err(409, `Only an approved dispatch can be released (this one is ${j.status}).`);
+  b = b || {}; const j = await mustJob(id, t); needAccepted(j, 'release it'); if (j.status !== 'Approved') throw err(409, `Only an approved dispatch can be released (this one is ${j.status}).`);
   const miss = ['confirm_transporter', 'confirm_vehicle', 'confirm_driver', 'confirm_pickup', 'confirm_documents'].filter((k) => !(b[k] === true || b[k] === 'true' || b[k] === 1 || b[k] === '1' || b[k] === 'on')); if (miss.length) throw err(422, 'Confirm the transporter, vehicle, driver, pickup schedule and documents before release.', Object.fromEntries(miss.map((k) => [k, 'Confirmation required.'])));
   const ck = await D.checklist(id, t); if (!ck.ok) throw err(422, 'Pre-release checks failed: ' + ck.items.filter((x) => !x.ok).map((x) => x.label).join('; '), { checklist: ck.items.filter((x) => !x.ok) });
   const ref = genRef(j); await run('UPDATE dispatch_jobs SET dispatch_reference = :r, released_at = :at, released_by = :u, updated_at = :at WHERE id = :id', { r: ref, at: now(), u: uid(c), id }, t); j.dispatch_reference = ref;
@@ -459,7 +516,7 @@ D.release = (id, b, c) => tx(async (t) => {
 });
 const CHAIN = ['Created', 'Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched'];
 D.confirmDeparture = (id, b, c) => tx(async (t) => {
-  b = b || {}; const j = await mustJob(id, t); if (j.status !== 'Ready for Dispatch') throw err(409, `Only a released dispatch can depart (this one is ${j.status}).`);
+  b = b || {}; const j = await mustJob(id, t); needAccepted(j, 'confirm departure'); if (j.status !== 'Ready for Dispatch') throw err(409, `Only a released dispatch can depart (this one is ${j.status}).`);
   need(b, 'confirmed_by', 'Enter who confirmed the pickup/departure.'); const at = b.departed_at ? toD(b.departed_at) : now(); if (!at) throw err(422, 'Invalid departure time.', { departed_at: 'Invalid date/time.' });
   if (at.getTime() > Date.now() + 5 * 6e4) throw err(422, 'Actual departure cannot be in the future.', { departed_at: 'Cannot be in the future.' }); if (j.released_at && at.getTime() < toD(j.released_at).getTime() - 6e4) throw err(422, 'Departure cannot precede the dispatch release.', { departed_at: 'Earlier than the release time.' });
   const s = await one('SELECT * FROM shipments WHERE id = :id AND deleted_at IS NULL', { id: j.shipment_id }, t); if (!s) throw err(409, 'The shipment no longer exists.');
@@ -680,7 +737,7 @@ D.stats = async (qs, user) => {
   const stats = {
     total: await cnt(), pending_requests: await cnt("j.status = 'Pending'"), pending_allocation: await cnt("j.status IN ('Pending','Awaiting Allocation','Partially Allocated')"),
     transporter_assigned: await cnt(`${live} AND j.transporter_id IS NOT NULL`), vehicle_assigned: await cnt(`${live} AND j.vehicle_id IS NOT NULL`), driver_assigned: await cnt(`${live} AND j.driver_id IS NOT NULL`),
-    fully_allocated: await cnt(`${live} AND j.transporter_id IS NOT NULL AND j.vehicle_id IS NOT NULL AND j.driver_id IS NOT NULL`), pending_approval: await cnt("j.status = 'Pending Approval'"),
+    fully_allocated: await cnt(`${live} AND j.transporter_id IS NOT NULL AND j.vehicle_id IS NOT NULL AND j.driver_id IS NOT NULL`), pending_approval: await cnt("j.status = 'Pending Approval'"), awaiting_acceptance: await cnt("j.transporter_id IS NOT NULL AND j.acceptance_status = 'awaiting_transporter_acceptance'"),
     approved: await cnt("j.status IN ('Approved','Ready for Dispatch')"), dispatched: await cnt("j.status IN ('Dispatched','In Transit','Delayed') AND j.actual_departure_at IS NOT NULL"), delayed, cancelled: await cnt("j.status = 'Cancelled'"),
     reassignment_requests: Number((await one("SELECT COUNT(*) n FROM dispatch_reassignments WHERE status = 'Pending'")).n), completed: await cnt("j.status = 'Completed'"), on_hold: await cnt("j.status = 'On Hold'"),
   };
