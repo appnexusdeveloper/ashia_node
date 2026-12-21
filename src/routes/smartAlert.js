@@ -49,6 +49,7 @@ r.get('/quotations', h((q) => SA.allQuotations(/^\d+$/.test(String(q.query.booki
 r.get('/bookings/:id/quotations', h((q) => SA.quotations(q.params.id)));
 r.get('/bookings/:id/offer', h((q) => SA.adminOffer(q.params.id)));
 r.put('/bookings/:id/pricing', h((q) => SA.setPricing(q.params.id, B(q), c(q))));
+r.put('/bookings/:id/payout', h((q) => SA.setPayout(q.params.id, B(q), c(q))));
 r.post('/bookings/:id/reassign', h((q) => SA.reassignTransporter(q.params.id, B(q), c(q))));
 r.get('/bookings/:id/acceptance', h((q) => SA.acceptanceOf(q.params.id)));
 r.post('/bookings/:id/payment', h((q) => SA.recordVerifiedPayment(q.params.id, B(q).gateway_ref, B(q).amount)));

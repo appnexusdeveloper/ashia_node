@@ -647,12 +647,12 @@ async function changeAssignment(transporterId, bookingId, b) {
   const i = TRIP.indexOf(o.booking_status); if (i < TRIP.indexOf('DRIVER_ASSIGNED') || i >= TRIP.indexOf('DELIVERED')) throw err(409, `Vehicle/driver can only be changed after the driver is assigned and before delivery (booking is ${o.booking_status}).`);
   const sets = []; const rp = { b: bookingId, n: now() }; const oldDriver = o.driver_id; const oldVehicle = o.vehicle_id; let newVehicle = o.vehicle_id; let newDriver = o.driver_id;
   if (b.vehicle_id && String(b.vehicle_id) !== String(o.vehicle_id)) {
-    const v = await one('SELECT id, status, transporter_id FROM vehicles WHERE id = :i AND deleted_at IS NULL', { i: b.vehicle_id }); if (!v || (transporterId && String(v.transporter_id) !== String(transporterId))) throw err(422, 'That vehicle does not belong to you.', { vehicle_id: 'Invalid vehicle.' });
-    if (v.status && !['Available', 'Active'].includes(v.status)) throw err(409, `That vehicle is not free (${v.status}).`); sets.push('vehicle_id = :vid'); rp.vid = v.id; newVehicle = v.id;
+    const v = await one('SELECT id, status, verification_status, transporter_id FROM vehicles WHERE id = :i AND deleted_at IS NULL', { i: b.vehicle_id }); if (!v || (transporterId && String(v.transporter_id) !== String(transporterId))) throw err(422, 'That vehicle does not belong to you.', { vehicle_id: 'Invalid vehicle.' });
+    if (v.verification_status !== 'Verified') throw err(422, `That vehicle is ${v.verification_status || 'not verified'}. Only ASHIA-verified vehicles can be assigned.`, { vehicle_id: 'Vehicle is not verified.' }); if (v.status && !['Available', 'Active'].includes(v.status)) throw err(409, `That vehicle is not free (${v.status}).`); sets.push('vehicle_id = :vid'); rp.vid = v.id; newVehicle = v.id;
   }
   if (b.driver_id && String(b.driver_id) !== String(o.driver_id)) {
-    const d = await one('SELECT id, status, transporter_id FROM drivers WHERE id = :i AND deleted_at IS NULL', { i: b.driver_id }); if (!d || (transporterId && String(d.transporter_id) !== String(transporterId))) throw err(422, 'That driver does not belong to you.', { driver_id: 'Invalid driver.' });
-    if (d.status && !['Available', 'Active'].includes(d.status)) throw err(409, `That driver is not free (${d.status}).`); await requireOnDuty(d.id); sets.push('driver_id = :did'); rp.did = d.id; newDriver = d.id;
+    const d = await one('SELECT id, status, verification_status, transporter_id FROM drivers WHERE id = :i AND deleted_at IS NULL', { i: b.driver_id }); if (!d || (transporterId && String(d.transporter_id) !== String(transporterId))) throw err(422, 'That driver does not belong to you.', { driver_id: 'Invalid driver.' });
+    if (d.verification_status !== 'Verified') throw err(422, `That driver is ${d.verification_status || 'not verified'}. Only ASHIA-verified drivers can be assigned.`, { driver_id: 'Driver is not verified.' }); if (d.status && !['Available', 'Active'].includes(d.status)) throw err(409, `That driver is not free (${d.status}).`); await requireOnDuty(d.id); sets.push('driver_id = :did'); rp.did = d.id; newDriver = d.id;
   }
   if (!sets.length) throw err(422, 'Send a different vehicle_id and/or driver_id.', { vehicle_id: 'Nothing to change.' });
   await run(`UPDATE booking_offers SET ${sets.join(', ')}, updated_at = :n WHERE booking_id = :b`, rp);
@@ -703,12 +703,12 @@ async function advanceTrip(bookingId, status, transporterId, extra) {
   }
   let setv = ''; const rp = { s: status, n: now(), b: bookingId };
   if (status === 'VEHICLE_ASSIGNED' && extra.vehicle_id) {
-    const v = await one('SELECT id, status, transporter_id FROM vehicles WHERE id = :i AND deleted_at IS NULL', { i: extra.vehicle_id }); if (!v || (transporterId && String(v.transporter_id) !== String(transporterId))) throw err(422, 'That vehicle does not belong to you.', { vehicle_id: 'Invalid vehicle.' });
-    if (v.status && !['Available', 'Active'].includes(v.status)) throw err(409, `That vehicle is not free (${v.status}).`); setv = ', vehicle_id = :vid'; rp.vid = v.id;
+    const v = await one('SELECT id, status, verification_status, transporter_id FROM vehicles WHERE id = :i AND deleted_at IS NULL', { i: extra.vehicle_id }); if (!v || (transporterId && String(v.transporter_id) !== String(transporterId))) throw err(422, 'That vehicle does not belong to you.', { vehicle_id: 'Invalid vehicle.' });
+    if (v.verification_status !== 'Verified') throw err(422, `That vehicle is ${v.verification_status || 'not verified'}. Only ASHIA-verified vehicles can be assigned.`, { vehicle_id: 'Vehicle is not verified.' }); if (v.status && !['Available', 'Active'].includes(v.status)) throw err(409, `That vehicle is not free (${v.status}).`); setv = ', vehicle_id = :vid'; rp.vid = v.id;
   } else if (status === 'VEHICLE_ASSIGNED' && transporterId) throw err(422, 'vehicle_id is required.', { vehicle_id: 'Required.' });
   if (status === 'DRIVER_ASSIGNED' && extra.driver_id) {
-    const d = await one('SELECT id, status, transporter_id FROM drivers WHERE id = :i AND deleted_at IS NULL', { i: extra.driver_id }); if (!d || (transporterId && String(d.transporter_id) !== String(transporterId))) throw err(422, 'That driver does not belong to you.', { driver_id: 'Invalid driver.' });
-    if (d.status && !['Available', 'Active'].includes(d.status)) throw err(409, `That driver is not free (${d.status}).`); await requireOnDuty(d.id); setv = ', driver_id = :did'; rp.did = d.id;
+    const d = await one('SELECT id, status, verification_status, transporter_id FROM drivers WHERE id = :i AND deleted_at IS NULL', { i: extra.driver_id }); if (!d || (transporterId && String(d.transporter_id) !== String(transporterId))) throw err(422, 'That driver does not belong to you.', { driver_id: 'Invalid driver.' });
+    if (d.verification_status !== 'Verified') throw err(422, `That driver is ${d.verification_status || 'not verified'}. Only ASHIA-verified drivers can be assigned.`, { driver_id: 'Driver is not verified.' }); if (d.status && !['Available', 'Active'].includes(d.status)) throw err(409, `That driver is not free (${d.status}).`); await requireOnDuty(d.id); setv = ', driver_id = :did'; rp.did = d.id;
   } else if (status === 'DRIVER_ASSIGNED' && transporterId) throw err(422, 'driver_id is required.', { driver_id: 'Required.' });
   await run(`UPDATE booking_offers SET booking_status = :s${setv}, updated_at = :n WHERE booking_id = :b`, rp);
   if (status === 'DELIVERED') await run("UPDATE booking_offers SET payout_status = 'PENDING' WHERE booking_id = :b AND payout_status = 'PENDING'", { b: bookingId });
@@ -736,6 +736,21 @@ async function advanceTrip(bookingId, status, transporterId, extra) {
   return { booking_status: cur.booking_status, vehicle_id: cur.vehicle_id, driver_id: cur.driver_id, assignment_id: link ? link.assignment_id : null, dispatch_linked: !!link, ...(warnings.length ? { warnings } : {}) };
 }
 /** Admin verifies delivery => payout ELIGIBLE (unless held). Then PROCESSING -> PAID / FAILED, or ON_HOLD for disputes. */
+/** Edit only the transporter payout of an awarded booking (until it is paid). A payout at or above the customer price needs confirm_payout_above_price. */
+async function setPayout(bookingId, b, ctx) {
+  b = b || {}; const uid = ctx && ctx.user ? ctx.user.id : null;
+  const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o || !(Number(o.transporter_id) > 0)) throw err(404, 'This booking has no awarded transporter yet.');
+  if (['PAID', 'SETTLED'].includes(String(o.payout_status || '').toUpperCase())) throw err(409, 'The payout is already paid and can no longer be edited.');
+  const payout = num(b.transporter_payout); if (!(payout > 0)) throw err(422, 'Transporter payout must be greater than zero.', { transporter_payout: 'Enter an amount greater than zero.' });
+  const price = Number(o.customer_price);
+  if (payout >= price && !(b.confirm_payout_above_price === true || b.confirm_payout_above_price === 'true')) { const e = err(409, `The payout (${payout}) is at or above the customer price (${price}). Confirm to save it anyway.`, { transporter_payout: 'At or above the customer price.' }); e.code = 'PAYOUT_NOT_BELOW_PRICE'; throw e; }
+  const m = calc(price, payout, Number(o.tax_amount || 0)); const reason = String(b.reason || '').slice(0, 255) || null;
+  await sequelize.transaction(async (t) => {
+    await run('UPDATE booking_offers SET transporter_payout = :po, margin_amount = :ma, margin_pct = :mp, updated_at = :n WHERE booking_id = :b', { po: payout, ma: m.margin_amount, mp: m.margin_pct, n: now(), b: bookingId }, t);
+    await run('INSERT INTO pricing_audit_logs (booking_id, action, old_price, new_price, old_payout, new_payout, reason, admin_id, created_at, updated_at) VALUES (:b,:a,:p,:p,:opo,:npo,:r,:u,:n,:n)', { b: bookingId, a: 'payout_changed', p: price, opo: o.transporter_payout, npo: payout, r: reason, u: uid, n: now() }, t);
+  });
+  return { booking_id: Number(bookingId), customer_price: price, transporter_payout: payout, margin_amount: m.margin_amount, margin_pct: m.margin_pct, below_price: payout < price };
+}
 async function payoutAction(bookingId, action, b) {
   const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o) throw err(404, 'No offer for this booking.');
   const cur = o.payout_status; const set = (s, extra) => run(`UPDATE booking_offers SET payout_status = :s, ${extra || ''} updated_at = :n WHERE booking_id = :b`, { s, n: now(), b: bookingId });
@@ -900,4 +915,4 @@ module.exports = {
   healDriverStatuses,
   logDuty,
   notifyAdmins, notifyPartner, auditSetting, settingsAudit, setDutyByStaff, tellCustomer, routePlan, bellItems, sendTestAlert, changeAssignment, syncTripRecords, linkDispatch, pushDriver, driverMilestone, customerFields, offersByBooking, recordFailedPayment, paymentStatus, notifyAdmins, startScheduler, locationState, bookingForTransporter, payoutOf, unreadOf, distanceKm, validCoord, settings, saveSettings, preview, distribute, distributeAfterApproval, distributionOf, updateLocation, setBaseLocation, setOptOut, availableFor, markViewed,
-  submitQuotation, withdrawQuotation, notifyAdminsExtraCharge, extraCharges, extraChargesForTransporter, partnerSummary, healAssignment, driverWentOffDuty, dutyMap, requireOnDuty, decideExtraCharge, quotations, allQuotations, setPricing, adminOffer, customerOffer, customerRespond, recordVerifiedPayment, advanceTrip, payoutAction, expireDue, extendDeadline, cancelBooking, bookingStatus, calc };
+  submitQuotation, withdrawQuotation, notifyAdminsExtraCharge, extraCharges, extraChargesForTransporter, partnerSummary, healAssignment, driverWentOffDuty, dutyMap, requireOnDuty, decideExtraCharge, quotations, allQuotations, setPricing, setPayout, adminOffer, customerOffer, customerRespond, recordVerifiedPayment, advanceTrip, payoutAction, expireDue, extendDeadline, cancelBooking, bookingStatus, calc };
