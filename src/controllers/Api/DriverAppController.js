@@ -173,10 +173,13 @@ const withLink = (req, r) => { const o = out(r); const f = (o.files || [])[0]; i
 
 // ── generic builders (used by the route table) ───────────────────────────────────────────
 // create: validates, enforces trip state, stores a record, optionally moves the trip state. opts: kind, scope('a'|'d'), need[], from[], to, status, files, notify, num[], geo, fn
+const RELEASE_GATED = new Set(['arrival', 'arrival_photo', 'loading_start', 'cargo_verification', 'barcode_scan', 'seal', 'loading_photo', 'loading_document', 'cargo_discrepancy', 'loading_complete', 'departure_request']);
 function create(o) {
   return async (req, res) => {
     await driverOf(req); const a = o.scope === 'a' ? await asg(req) : null; const b = req.body || {};
     need(b, o.need || []); (o.num || []).forEach((f) => num(b, f)); if (o.geo) geo(b);
+    // pickup / loading / departure steps need the dispatch released first. One distinct code, never 409 (409 means "already recorded")
+    if (a && RELEASE_GATED.has(o.kind)) { const rel = await releaseOf(a); if (rel.job_status && !rel.released) throw new ApiError(422, 'This trip has not been released for dispatch yet. Wait for Operations to release it, then try again.', { release_status: rel.release_status }, 'TRIP_NOT_RELEASED'); }
     if (o.idempotent) { const prev = await R.findOne({ where: { dispatch_id: a.id, kind: o.kind } }); if (prev) { if (o.onRepeat) await o.onRepeat(req, a); return ok(res, out(prev), o.repeatMsg || 'Already acknowledged.'); } }   // a repeat is answered from the saved record before any other check
     if (o.repeatSafe && o.to) { const cur = await stateOf(a); if (STATE_ORDER.indexOf(cur) >= STATE_ORDER.indexOf(o.to) && STATE_ORDER.indexOf(cur) >= 0) { const prev = await R.findOne({ where: { dispatch_id: a.id, kind: o.kind }, order: [['id', 'DESC']] }); return ok(res, { ...(prev ? out(prev) : {}), trip_state: cur, trip_state_label: stateLabel(cur), already: true }, 'Already done.'); } }   // a repeat answers 200 with the current state
     if (o.check) await o.check(b, req, a);

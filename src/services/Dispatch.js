@@ -66,7 +66,9 @@ async function setStatus(t, job, to, c, note) {
   // customer timeline (booking_status_history) and a driver push, so the apps follow the dispatch lifecycle as it happens
   const CUST = { Scheduled: 'Dispatch scheduled', 'Ready for Dispatch': 'Dispatch released', Dispatched: 'Dispatched', 'In Transit': 'In transit' };
   if (CUST[to] && job.booking_id) await run("INSERT INTO booking_status_history (booking_id, kind, action, remarks, user_name, user_role, created_at) VALUES (:b,'assignment',:a,NULL,'ASHIA Operations','system',:at)", { b: job.booking_id, a: CUST[to], at: now() }, t).catch(() => {});
-  if (['Ready for Dispatch', 'Dispatched'].includes(to) && job.driver_id) { const dr = job.driver_id; const f = () => Promise.resolve().then(() => require('./SmartAlert').pushDriver(dr, to === 'Dispatched' ? 'Trip dispatched' : 'Dispatch released', to === 'Dispatched' ? 'Departure was confirmed. You can start your trip.' : 'Operations released the dispatch. Check your trip readiness.', { type: 'dispatch_released', notification_type: 'dispatch_released', booking_id: job.booking_id, dispatch_job_id: job.id, action: 'refresh_readiness' })).catch(() => {}); if (t && t.afterCommit) t.afterCommit(f); else f(); }
+  if (['Ready for Dispatch', 'Dispatched'].includes(to) && job.driver_id) { const dr = job.driver_id; const f = () => Promise.resolve().then(() => require('./SmartAlert').pushDriver(dr, to === 'Dispatched' ? 'Trip dispatched' : 'Dispatch released', to === 'Dispatched' ? 'Departure was confirmed. You can start your trip.' : 'Departure authorised by Operations. You can start your trip.', { type: 'dispatch_released', notification_type: 'dispatch_released', booking_id: job.booking_id, dispatch_job_id: job.id, action: 'refresh_readiness' })).catch(() => {}); if (t && t.afterCommit) t.afterCommit(f); else f(); }
+  // the driver's departure request is answered by the release / departure itself: resolve it so the driver app flips to "Departure Authorised"
+  if (['Ready for Dispatch', 'Dispatched'].includes(to) && job.shipment_id) { const dx = await one('SELECT id FROM dispatches WHERE shipment_id = :s', { s: job.shipment_id }, t); if (dx) await run("UPDATE driver_records SET status = 'approved', updated_at = :at WHERE dispatch_id = :d AND kind = 'departure_request' AND status = 'pending'", { d: dx.id, at: now() }, t).catch(() => {}); }
   if (job.vehicle_id) { const VF = require('./VehicleFleet'); if (to === 'Dispatched' || to === 'In Transit') await VF.markOnTrip(job.vehicle_id, t); else if (to === 'Completed' || to === 'Cancelled') await VF.afterTrip(job.vehicle_id, t); }
 }
 const notifyAfter = (t, job, title, body) => { if (!job.customer_id) return; const f = () => Promise.resolve().then(() => require('./Notifier').notify(job.customer_id, 'dispatch', title, body, { dispatch_id: job.id, shipment_id: job.shipment_id })).catch(() => {}); if (t && t.afterCommit) t.afterCommit(f); else f(); };
@@ -77,7 +79,7 @@ D.needAccepted = needAccepted;
 const mustJob = async (id, t) => { const j = await one('SELECT * FROM dispatch_jobs WHERE id = :id', { id }, t); if (!j) throw err(404, 'Dispatch job not found.'); return j; };
 
 const JOB_SELECT = `SELECT j.*, CASE WHEN j.transporter_id IS NOT NULL AND j.acceptance_status = 'awaiting_transporter_acceptance' THEN 'Awaiting transporter acceptance' WHEN j.acceptance_status = 'rejected' THEN 'Rejected by transporter' END acceptance_label, s.number shipment_number, s.status shipment_status, s.current_location, s.last_tracked_at, b.number booking_number, b.status booking_status, c.name customer_name, s.cargo_description,
-  t.name transporter_name, t.code transporter_code, v.plate vehicle_plate, v.type vehicle_type, d.name driver_name, d.phone driver_phone
+  (SELECT COUNT(*) FROM driver_records dr0 JOIN dispatches dx0 ON dx0.id = dr0.dispatch_id WHERE dx0.shipment_id = j.shipment_id AND dr0.kind = 'departure_request' AND dr0.status = 'pending') departure_requested, t.name transporter_name, t.code transporter_code, v.plate vehicle_plate, v.type vehicle_type, d.name driver_name, d.phone driver_phone
   FROM dispatch_jobs j JOIN shipments s ON s.id = j.shipment_id LEFT JOIN bookings b ON b.id = j.booking_id LEFT JOIN customers c ON c.id = j.customer_id
   LEFT JOIN transporters t ON t.id = j.transporter_id LEFT JOIN vehicles v ON v.id = j.vehicle_id LEFT JOIN drivers d ON d.id = j.driver_id`;
 const jobRow = async (id, t) => { const j = await one(`${JOB_SELECT} WHERE j.id = :id`, { id }, t); if (!j) throw err(404, 'Dispatch job not found.'); return j; };
@@ -389,6 +391,23 @@ D.partnerAssignResources = async (id, tid, b, c) => {
   return { id: `DJ-${id}`, dispatch_id: id, vehicle_id: Number(b.vehicle_id), driver_id: Number(b.driver_id) };
 };
 
+/** Smart-booking assignments (transporter app) write the booking first; mirror them onto the linked dispatch job, its shipment and the assignment history so Release, Confirm departure and the job panel read one source. Idempotent. */
+D.syncResources = (jobId, ids, c) => tx(async (t) => {
+  const j = await mustJob(jobId, t); const win = await winOf(j, t); const done = [];
+  for (const [kind, table, col] of [['Transporter', 'transporters', 'name'], ['Vehicle', 'vehicles', 'plate'], ['Driver', 'drivers', 'name']]) {
+    const ref = Number(ids && ids[kind.toLowerCase() + '_id']); if (!ref) continue;
+    const row = await one(`SELECT ${col} AS label FROM ${table} WHERE id = :i`, { i: ref }, t); if (!row) continue;
+    const cur = j[KIND_COL[kind]]; const act = await one('SELECT id FROM dispatch_assignments WHERE job_id = :j AND kind = :k AND ref_id = :r AND active = :tr', { j: j.id, k: kind, r: ref, tr: true }, t);
+    const sh = j.shipment_id ? await one(`SELECT ${KIND_COL[kind]} AS v FROM shipments WHERE id = :s`, { s: j.shipment_id }, t) : null;
+    if (cur && String(cur) === String(ref) && act && (!sh || String(sh.v) === String(ref))) continue;
+    if (cur && String(cur) !== String(ref)) await release(t, j, kind, 'Changed by the transporter (smart booking)', c); else if (act) await run('UPDATE dispatch_assignments SET active = :f, released_at = :at, release_reason = :r WHERE id = :id', { f: false, at: now(), r: 'Re-recorded', id: act.id }, t);
+    await place(t, j, kind, ref, row.label, win, 'Assigned by the transporter (smart booking)', c); done.push(kind);
+  }
+  if (done.length) { await audit(t, j.id, 'Assignment Synced', c, { detail: `${done.join(', ')} recorded from the smart booking` }); await ensureAssignment(t, j); }
+  return { job_id: j.id, synced: done };
+});
+/** Backfill: every dispatch job linked to a smart booking whose offer has a vehicle/driver. */
+D.backfillSmartAssignments = async (c) => { const out = []; for (const r of await rows("SELECT j.id, o.transporter_id, o.vehicle_id, o.driver_id FROM dispatch_jobs j JOIN booking_offers o ON o.booking_id = j.booking_id WHERE o.transporter_id > 0 AND (o.vehicle_id IS NOT NULL OR o.driver_id IS NOT NULL) AND j.status NOT IN ('Cancelled','Completed')")) out.push(await D.syncResources(r.id, { transporter_id: r.transporter_id, vehicle_id: r.vehicle_id, driver_id: r.driver_id }, c).catch((e) => ({ job_id: r.id, error: e.message }))); return out; };
 D.change = async (id, kind, b, c) => { let old = null; try { const [j] = await rows('SELECT transporter_id FROM dispatch_jobs WHERE id = :id', { id }); old = j && j.transporter_id; } catch (_) { /* ignore */ } const r = await tx((t) => assignTx(t, id, kind, b, c, 'change')); jobPush(id, 'reassigned', 'Job reassigned', `${kind} changed on job {n}.`); if (kind === 'Transporter' && old) jobPush(id, 'reassigned', 'Job reassigned', 'Job {n} was reassigned to another transporter.', old); return r; };
 D.remove = (id, kind, b, c) => tx(async (t) => {
   const j = await mustJob(id, t); guard(j); if (!j[KIND_COL[kind]]) throw err(409, `No ${kind.toLowerCase()} is assigned.`);
@@ -548,9 +567,11 @@ const genRef = (j) => `DSP-${ymd(now()).replace(/-/g, '')}-${String(j.id).padSta
 D.release = (id, b, c) => tx(async (t) => {
   b = b || {}; const j = await mustJob(id, t); needAccepted(j, 'release it'); if (j.status !== 'Approved') throw err(409, `Only an approved dispatch can be released (this one is ${j.status}).`);
   const miss = ['confirm_transporter', 'confirm_vehicle', 'confirm_driver', 'confirm_pickup', 'confirm_documents'].filter((k) => !(b[k] === true || b[k] === 'true' || b[k] === 1 || b[k] === '1' || b[k] === 'on')); if (miss.length) throw err(422, 'Confirm the transporter, vehicle, driver, pickup schedule and documents before release.', Object.fromEntries(miss.map((k) => [k, 'Confirmation required.'])));
+  const nDocs = Number((await one('SELECT COUNT(*) n FROM shipment_documents WHERE shipment_id = :id', { id: j.shipment_id }, t)).n); const override = String(b.documents_override_reason || '').trim();
+  if (!nDocs && override.length < 3) throw err(422, 'No cargo documents are uploaded for this job. Upload them, or give a reason to release without them.', { documents_override_reason: 'Reason required when no cargo documents exist.' });
   const ck = await D.checklist(id, t); if (!ck.ok) throw err(422, 'Pre-release checks failed: ' + ck.items.filter((x) => !x.ok).map((x) => x.label).join('; '), { checklist: ck.items.filter((x) => !x.ok) });
   const ref = genRef(j); await run('UPDATE dispatch_jobs SET dispatch_reference = :r, released_at = :at, released_by = :u, updated_at = :at WHERE id = :id', { r: ref, at: now(), u: uid(c), id }, t); j.dispatch_reference = ref;
-  await setStatus(t, j, 'Ready for Dispatch', c, `Released as ${ref}`); await audit(t, id, 'Dispatch Released', c, { detail: `Released with reference ${ref}` });
+  await setStatus(t, j, 'Ready for Dispatch', c, `Released as ${ref}`); await audit(t, id, 'Dispatch Released', c, { detail: `Released with reference ${ref}${!nDocs ? '; no cargo documents, override reason: ' + override.slice(0, 200) : ''}` });
   await Ship.audit(t, j.shipment_id, 'Shipment Updated', c, { desc: `Dispatch ${ref} released (not yet departed)` }); return { id, status: j.status, dispatch_reference: ref };
 });
 const CHAIN = ['Created', 'Confirmed', 'Pending Pickup', 'Picked Up', 'Dispatched'];
@@ -734,7 +755,7 @@ D.requeueReleases = async () => {
 };
 D.list = async (qs, user) => {
   qs = qs || {}; await D.requeueReleases(); await D.ensureRequests({ user }); await D.sync(); const r = {}; const w = jobWhere(qs, r); const { size, page, off } = pg(qs);
-  if (qs.view === 'pending') w.push("j.status IN ('Pending','On Hold')"); if (qs.view === 'approval') w.push("j.status IN ('Pending Approval','Changes Requested')");
+  if (qs.view === 'pending') w.push("j.status IN ('Pending','On Hold')"); if (qs.view === 'approval') w.push("(j.status IN ('Pending Approval','Changes Requested') OR (j.status IN ('Approved','Ready for Dispatch') AND (SELECT COUNT(*) FROM driver_records dr0 JOIN dispatches dx0 ON dx0.id = dr0.dispatch_id WHERE dx0.shipment_id = j.shipment_id AND dr0.kind = 'departure_request' AND dr0.status = 'pending') > 0))");
   const total = Number((await one(`SELECT COUNT(*) n FROM dispatch_jobs j JOIN shipments s ON s.id = j.shipment_id LEFT JOIN bookings b ON b.id = j.booking_id LEFT JOIN customers c ON c.id = j.customer_id WHERE ${w.join(' AND ')}`, r)).n);
   const dir = String(qs.dir).toLowerCase() === 'asc' ? 'ASC' : 'DESC'; const sort = SORTS[qs.sort] || 'j.id';
   const list = await rows(`${JOB_SELECT} WHERE ${w.join(' AND ')} ORDER BY ${sort} ${dir}, j.id DESC LIMIT :size OFFSET :off`, { ...r, size, off });
@@ -776,7 +797,7 @@ D.stats = async (qs, user) => {
   const stats = {
     total: await cnt(), pending_requests: await cnt("j.status = 'Pending'"), pending_allocation: await cnt("j.status IN ('Pending','Awaiting Allocation','Partially Allocated')"),
     transporter_assigned: await cnt(`${live} AND j.transporter_id IS NOT NULL`), vehicle_assigned: await cnt(`${live} AND j.vehicle_id IS NOT NULL`), driver_assigned: await cnt(`${live} AND j.driver_id IS NOT NULL`),
-    fully_allocated: await cnt(`${live} AND j.transporter_id IS NOT NULL AND j.vehicle_id IS NOT NULL AND j.driver_id IS NOT NULL`), pending_approval: await cnt("j.status = 'Pending Approval'"), awaiting_acceptance: await cnt("j.transporter_id IS NOT NULL AND j.acceptance_status = 'awaiting_transporter_acceptance'"),
+    fully_allocated: await cnt(`${live} AND j.transporter_id IS NOT NULL AND j.vehicle_id IS NOT NULL AND j.driver_id IS NOT NULL`), pending_approval: await cnt("j.status = 'Pending Approval'"), departure_requested: await cnt("j.status IN ('Approved','Ready for Dispatch') AND (SELECT COUNT(*) FROM driver_records dr0 JOIN dispatches dx0 ON dx0.id = dr0.dispatch_id WHERE dx0.shipment_id = j.shipment_id AND dr0.kind = 'departure_request' AND dr0.status = 'pending') > 0"), awaiting_acceptance: await cnt("j.transporter_id IS NOT NULL AND j.acceptance_status = 'awaiting_transporter_acceptance'"),
     approved: await cnt("j.status IN ('Approved','Ready for Dispatch')"), dispatched: await cnt("j.status IN ('Dispatched','In Transit','Delayed') AND j.actual_departure_at IS NOT NULL"), delayed, cancelled: await cnt("j.status = 'Cancelled'"),
     reassignment_requests: Number((await one("SELECT COUNT(*) n FROM dispatch_reassignments WHERE status = 'Pending'")).n), completed: await cnt("j.status = 'Completed'"), on_hold: await cnt("j.status = 'On Hold'"),
   };

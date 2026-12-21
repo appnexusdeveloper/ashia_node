@@ -55,7 +55,7 @@ module.exports = (authApi, limit) => {
   sec('put', '/partner/smart/location', sm((q, t) => SA.updateLocation(t, q.body || {}))); sec('put', '/partner/smart/base-location', sm((q, t) => SA.setBaseLocation(t, q.body || {})));
   sec('put', '/partner/smart/opt-out', sm((q, t) => SA.setOptOut(t, (q.body || {}).opt_out)));
   sec('get', '/partner/smart/location', sm((q, t) => SA.locationState(t)));
-  sec('get', '/partner/smart/alerts', async (req, res) => { const t = await tid(req); const rows = await SA.availableFor(t, req.query); res.json({ success: true, data: rows, message: 'OK', meta: { unread: SA.unreadOf(await SA.availableFor(t)), total: rows.length, paged: false } }); });
+  sec('get', '/partner/smart/alerts', async (req, res) => { const t = await tid(req); const wantAwarded = String(req.query.status || '').toUpperCase() === 'AWARDED' || ['1', 'true'].includes(String(req.query.include_awarded || '')); const rows = (await SA.availableFor(t, req.query)).filter((x) => wantAwarded || !x.awarded); res.json({ success: true, data: rows, message: 'OK', meta: { unread: SA.unreadOf((await SA.availableFor(t)).filter((x) => !x.awarded)), total: rows.length, paged: false } }); });
   sec('get', '/partner/smart/bookings/:id', sm((q, t) => SA.bookingForTransporter(t, q.params.id)));
   sec('get', '/partner/bookings/:id/extra-charges', sm((q, t) => SA.extraChargesForTransporter(t, q.params.id)));
   sec('put', '/partner/drivers/:id/duty', sm(async (q, t) => { const tn = (await require('../models').sequelize.query('SELECT name FROM transporters WHERE id = :i', { replacements: { i: t }, type: 'SELECT' }))[0]; return SA.setDutyByStaff(q.params.id, (q.body || {}).on_duty === true || (q.body || {}).on_duty === 'true', (tn && tn.name) || 'Transporter', t); }));

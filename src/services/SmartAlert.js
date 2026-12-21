@@ -550,7 +550,7 @@ async function linkDispatch(bookingId, ctx) {
   if (!sh) return null;
   let job = await one("SELECT id FROM dispatch_jobs WHERE shipment_id = :s AND status NOT IN ('Cancelled','Completed') ORDER BY id DESC LIMIT 1", { s: sh.id });
   if (!job) job = await require('./Dispatch').createRequest({ shipment_id: sh.id }, ctx || {});
-  await run("UPDATE dispatch_jobs SET transporter_id = :t, vehicle_id = :v, driver_id = :d, remarks = :r, updated_at = :n WHERE id = :id", { t: o.transporter_id, v: o.vehicle_id, d: o.driver_id, r: 'Assigned by the transporter (smart-alert booking)', n: now(), id: job.id });
+  await require('./Dispatch').syncResources(job.id, { transporter_id: o.transporter_id, vehicle_id: o.vehicle_id, driver_id: o.driver_id }, ctx || {});   // job + shipment + assignment history, same source Release / Confirm departure read
   const vals = { vehicle_id: o.vehicle_id, driver_id: o.driver_id, transporter_id: o.transporter_id, status: 'Assigned', dispatched_at: new Date() };
   let d = await m.Dispatch.findOne({ where: { shipment_id: sh.id } }); if (d) await d.update(vals); else d = await m.Dispatch.create({ shipment_id: sh.id, ...vals });
   await m.Vehicle.update({ status: 'On Trip' }, { where: { id: o.vehicle_id } }); await m.Driver.update({ status: 'Assigned' }, { where: { id: o.driver_id, status: { [require('sequelize').Op.ne]: 'On Trip' } } });
@@ -671,7 +671,7 @@ async function changeAssignment(transporterId, bookingId, b) {
   await run(`UPDATE booking_offers SET ${sets.join(', ')}, updated_at = :n WHERE booking_id = :b`, rp);
   const m = require('./../models'); const sh = await m.Shipment.findOne({ where: { booking_id: bookingId } }); const bk = await m.Booking.findByPk(bookingId);
   if (sh) {
-    await run('UPDATE dispatch_jobs SET vehicle_id = :v, driver_id = :d, updated_at = :n WHERE shipment_id = :s AND status NOT IN (\'Cancelled\',\'Completed\')', { v: newVehicle, d: newDriver, n: now(), s: sh.id });
+    for (const jb of await q("SELECT id FROM dispatch_jobs WHERE shipment_id = :s AND status NOT IN ('Cancelled','Completed')", { s: sh.id })) await require('./Dispatch').syncResources(jb.id, { vehicle_id: newVehicle, driver_id: newDriver }, {}).catch((e) => console.error('[smart-alert] dispatch sync failed:', e && e.message));
     await run('UPDATE dispatches SET vehicle_id = :v, driver_id = :d, updated_at = :n WHERE shipment_id = :s AND status = \'Assigned\'', { v: newVehicle, d: newDriver, n: now(), s: sh.id });
   }
   if (String(newVehicle) !== String(oldVehicle)) { await m.Vehicle.update({ status: 'Available' }, { where: { id: oldVehicle, status: 'On Trip' } }); await m.Vehicle.update({ status: 'On Trip' }, { where: { id: newVehicle } }); }
