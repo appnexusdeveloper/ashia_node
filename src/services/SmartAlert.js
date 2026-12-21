@@ -329,9 +329,10 @@ async function acceptBooking(transporterId, bookingId, b) {
     await run("UPDATE booking_offers SET booking_status = 'WAITING_FOR_ADMIN_PRICING' WHERE booking_id = :b AND booking_status = 'WAITING_FOR_QUOTATIONS'", { b: bookingId }, t);
     await closeOthers(bookingId, transporterId, t);
   });
+  let assigned = null; try { assigned = await require('./Dispatch').autoAssignForBooking(bookingId, {}); } catch (e) { console.error('[smart-alert] auto-assign to dispatch job failed:', e && e.message); }
   const tn = await one('SELECT name FROM transporters WHERE id = :i', { i: transporterId });
   await notifyAdmins('Booking accepted by a transporter', `${(tn && tn.name) || 'A transporter'} accepted booking ${bk.number} (${bk.origin} to ${bk.destination}). Set the final price to send it to the customer.`, bookingId);
-  return { booking_id: Number(bookingId), accepted: true, accepted_at: t0, booking_status: 'WAITING_FOR_ADMIN_PRICING' };
+  return { booking_id: Number(bookingId), accepted: true, accepted_at: t0, booking_status: 'WAITING_FOR_ADMIN_PRICING', dispatch_job_id: assigned ? assigned.job_id : null, assigned: !!assigned };
 }
 /** Admin override: award the booking to another transporter before the trip starts. Clears vehicle/driver and sends the offer back to pricing when the customer had not paid. */
 async function reassignTransporter(bookingId, b, ctx) {

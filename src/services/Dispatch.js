@@ -98,8 +98,25 @@ async function createJob(t, r, c) {
   await run('UPDATE dispatch_jobs SET number = :n WHERE id = :id', { n: 'DJ-' + String(j.id).padStart(6, '0'), id: j.id }, t);
   await run('INSERT INTO dispatch_status_history (job_id, from_status, to_status, note, user_id, created_at, updated_at) VALUES (:j,NULL,\'Pending\',\'Dispatch request created\',:u,:at,:at)', { j: j.id, u: uid(c), at: now() }, t);
   await audit(t, j.id, 'Request Created', c, { detail: `Dispatch request for shipment ${r.number}` });
+  // a transporter already accepted this booking in Available Bookings: the new job goes straight to them (no manual allocation)
+  try { await sq.transaction({ transaction: t }, (t2) => autoAssignTx(t2, j.id, c)); } catch (e) { console.error('[dispatch] auto-assign on creation skipped:', e && e.message); }
   return j.id;
 }
+/** Accept means assigned: put the transporter who accepted the booking (booking_offers.acceptance_source = 'transporter') on its dispatch job, already accepted, with history. No-op when nobody accepted or the job already has a transporter. */
+async function autoAssignTx(t, jobId, c) {
+  const j = await one('SELECT id, booking_id, transporter_id, status FROM dispatch_jobs WHERE id = :i', { i: jobId }, t);
+  if (!j || !j.booking_id || j.transporter_id || ['Cancelled', 'Completed'].includes(j.status)) return null;
+  const o = await one("SELECT transporter_id, transporter_accepted_at FROM booking_offers WHERE booking_id = :b AND transporter_id > 0 AND acceptance_source = 'transporter'", { b: j.booking_id }, t);
+  if (!o) return null;
+  await assignTx(t, jobId, 'Transporter', { transporter_id: o.transporter_id, remarks: 'Auto-assigned: the transporter accepted the booking' }, c, 'assign', true);
+  const at = o.transporter_accepted_at ? new Date(o.transporter_accepted_at) : now();
+  await run("UPDATE dispatch_jobs SET acceptance_status = 'accepted', accepted_at = :at, offer_expires_at = NULL, updated_at = :n WHERE id = :id", { at, n: now(), id: jobId }, t);
+  await run('INSERT INTO dispatch_status_history (job_id, from_status, to_status, note, user_id, created_at, updated_at) VALUES (:j,:s,:s,:n,NULL,:at,:at)', { j: jobId, s: (await one('SELECT status FROM dispatch_jobs WHERE id = :i', { i: jobId }, t)).status, n: 'Transporter Accepted', at: now() }, t);
+  await audit(t, jobId, 'Transporter Accepted', c, { detail: 'The transporter accepted the booking in Available Bookings and was assigned automatically.' });
+  return { job_id: jobId, transporter_id: o.transporter_id };
+}
+/** Called right after a transporter wins a booking: assign them to the booking's open dispatch job when it exists (otherwise createJob does it when the job is created). */
+D.autoAssignForBooking = (bookingId, c) => tx(async (t) => { const j = await one("SELECT id FROM dispatch_jobs WHERE booking_id = :b AND status NOT IN ('Cancelled','Completed') ORDER BY id DESC LIMIT 1", { b: bookingId }, t); return j ? autoAssignTx(t, j.id, c) : null; });
 /** Idempotent: every approved booking's shipment that has no dispatch job yet becomes a pending request. */
 D.ensureRequests = (c) => tx(async (t) => {
   const list = await rows(`${REQ_SELECT} WHERE s.deleted_at IS NULL AND b.deleted_at IS NULL AND b.status IN ${ELIGIBLE_B} AND COALESCE(b.approval_status,'') <> 'Rejected' AND s.status IN ${ELIGIBLE_S}
