@@ -417,7 +417,7 @@ async function setPricing(bookingId, b, ctx) {
     await run('INSERT INTO pricing_audit_logs (booking_id, action, old_price, new_price, old_payout, new_payout, reason, admin_id, created_at, updated_at) VALUES (:b,:a,:op,:np,:opo,:npo,:r,:u,:n,:n)',
       { b: bookingId, a: off && off.transporter_id ? (reset ? 'price_changed_after_acceptance' : 'price_changed') : 'priced', op: off && off.transporter_id ? off.customer_price : null, np: price, opo: off && off.transporter_id ? off.transporter_payout : null, npo: payout, r: String(b.reason || b.exception_reason || '').slice(0, 255) || null, u: uid, n: now() }, t);
   });
-  await syncQuoteStatus(bookingId, 'Approved');   // booking's own quote reads "Quoted" (final price ready) while the offer waits for the customer
+  await syncQuoteAmounts(bookingId); await syncQuoteStatus(bookingId, 'Approved');   // booking's own quote reads "Quoted" (final price ready) while the offer waits for the customer
   tellCustomer(bookingId, 'WAITING_FOR_CUSTOMER_ACCEPTANCE', 'Your final offer is ready', 'The final price for booking {n} is ready. Open the app to review it.');
   notifyPartner(quote.transporter_id, 'Your quotation was selected', `Your quotation for booking ${bk.number} (${bk.origin} to ${bk.destination}) was selected. You will be told when the customer has paid.`, { notification_type: 'quotation_selected', booking_id: bookingId });
   for (const x of await q("SELECT transporter_id FROM smart_quotations WHERE booking_id = :b AND status = 'REJECTED'", { b: bookingId })) notifyPartner(x.transporter_id, 'Quotation not selected', `Another quotation was chosen for booking ${bk.number}.`, { notification_type: 'quotation_rejected', booking_id: bookingId });
@@ -472,6 +472,19 @@ async function customerOffer(bookingId, customerId) {
   return { booking_id: Number(bookingId), ...flat, offer: { final_price: Number(o.customer_price), tax_amount: Number(o.tax_amount), payment_policy: o.payment_policy, amount_due_now: r2(due), balance_after: r2(Number(o.customer_price) - due), status: o.customer_status, payment_status: o.payment_status, paid_amount: Number(o.paid_amount) } };
 }
 /** 174/175: keep the booking's legacy quotation (QT-...) in step with the smart-alert offer so Admin and the customer do not read "Under review" after the offer was made, accepted or paid. Best effort. */
+/** The customer app reads the booking's quotation (QT-...): keep its total and price breakdown in step with the final offer (tax-inclusive customer price = charge + tax). Best effort; never touches the payout or margin. */
+async function syncQuoteAmounts(bookingId) {
+  try {
+    const o = await one('SELECT customer_price, tax_amount, currency FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o || !(Number(o.customer_price) > 0)) return;
+    const total = r2(Number(o.customer_price)); const tax = r2(Number(o.tax_amount || 0)); const net = r2(total - tax);
+    const items = [{ code: 'TRANSPORT', label: 'Transport charge', amount: net }]; if (tax > 0) items.push({ code: 'TAX', label: 'Tax', amount: tax });
+    for (const x of await q("SELECT id, lines FROM quotations WHERE booking_id = :b AND deleted_at IS NULL AND status NOT IN ('Rejected','Expired','Cancelled')", { b: bookingId })) {
+      let ln = {}; try { ln = typeof x.lines === 'string' ? JSON.parse(x.lines || '{}') : (x.lines || {}); } catch (e) { ln = {}; }
+      ln.line_items = items; ln.final_price = true;
+      await run('UPDATE quotations SET amount = :a, currency = COALESCE(:c, currency), lines = :l, updated_at = :n WHERE id = :i', { a: total, c: o.currency || null, l: JSON.stringify(ln), n: now(), i: x.id });
+    }
+  } catch (e) { /* best effort */ }
+}
 async function syncQuoteStatus(bookingId, status) { try { await run("UPDATE quotations SET status = :s, updated_at = :n WHERE booking_id = :b AND deleted_at IS NULL AND status NOT IN ('Rejected','Expired','Cancelled')", { s: status, n: now(), b: bookingId }); } catch (e) { /* best effort */ } }
 async function customerRespond(bookingId, customerId, accept) {
   const bk = await bookingOf(bookingId); if (String(bk.customer_id) !== String(customerId)) throw err(404, 'Booking not found.');
@@ -915,4 +928,4 @@ module.exports = {
   healDriverStatuses,
   logDuty,
   notifyAdmins, notifyPartner, auditSetting, settingsAudit, setDutyByStaff, tellCustomer, routePlan, bellItems, sendTestAlert, changeAssignment, syncTripRecords, linkDispatch, pushDriver, driverMilestone, customerFields, offersByBooking, recordFailedPayment, paymentStatus, notifyAdmins, startScheduler, locationState, bookingForTransporter, payoutOf, unreadOf, distanceKm, validCoord, settings, saveSettings, preview, distribute, distributeAfterApproval, distributionOf, updateLocation, setBaseLocation, setOptOut, availableFor, markViewed,
-  submitQuotation, withdrawQuotation, notifyAdminsExtraCharge, extraCharges, extraChargesForTransporter, partnerSummary, healAssignment, driverWentOffDuty, dutyMap, requireOnDuty, decideExtraCharge, quotations, allQuotations, setPricing, setPayout, adminOffer, customerOffer, customerRespond, recordVerifiedPayment, advanceTrip, payoutAction, expireDue, extendDeadline, cancelBooking, bookingStatus, calc };
+  submitQuotation, withdrawQuotation, notifyAdminsExtraCharge, extraCharges, extraChargesForTransporter, partnerSummary, healAssignment, driverWentOffDuty, dutyMap, requireOnDuty, decideExtraCharge, quotations, allQuotations, setPricing, setPayout, syncQuoteAmounts, adminOffer, customerOffer, customerRespond, recordVerifiedPayment, advanceTrip, payoutAction, expireDue, extendDeadline, cancelBooking, bookingStatus, calc };
