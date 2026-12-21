@@ -211,10 +211,12 @@ function routeSection(b, prev = {}) {
     pickup_address: str(b.pickup_address || pickup.address || prev.pickup_address),
     pickup_contact_name: str(b.pickup_contact_name || pickup.contact_name || pickup.name || prev.pickup_contact_name),
     pickup_contact_phone: str(b.pickup_contact_phone || pickup.contact_phone || pickup.phone || prev.pickup_contact_phone),
+    pickup_contact_company: str(b.pickup_contact_company || b.pickup_company || pickup.contact_company || pickup.company || prev.pickup_contact_company),
     pickup_country: sideCountry(b, 'pickup', pickup, prev.pickup_country),
     delivery_address: str(b.delivery_address || delivery.address || prev.delivery_address),
     delivery_contact_name: str(b.delivery_contact_name || delivery.contact_name || delivery.name || prev.delivery_contact_name),
     delivery_contact_phone: str(b.delivery_contact_phone || delivery.contact_phone || delivery.phone || prev.delivery_contact_phone),
+    delivery_contact_company: str(b.delivery_contact_company || b.delivery_company || delivery.contact_company || delivery.company || prev.delivery_contact_company),
     delivery_country: sideCountry(b, 'delivery', delivery, prev.delivery_country),
     delivery_type: dt,
     ...pts,
@@ -319,14 +321,16 @@ async function persistBooking(tx, customerId, x, p, svc) {
   const id = b.id;
   if (x.preferred_partner_id) { try { await sequelize.query('UPDATE bookings SET preferred_partner_id = :p WHERE id = :i', { transaction: tx, replacements: { p: Number(x.preferred_partner_id), i: id } }); } catch (e) { /* column not migrated yet */ } }
   const pointOf = async (side, a) => (route[`${side}_lat`] != null && route[`${side}_lng`] != null ? { lat: Number(route[`${side}_lat`]), lng: Number(route[`${side}_lng`]), source: route[`${side}_geo_source`] || 'device' } : await GP.geocode({ address: a.address, city: a.city, country: a.country }).catch(() => null));   // no pin from the app: city-centre estimate (flagged approximate)
+  // the contact company falls back to the customer's own company when the form left it empty (pickup side: the customer is the sender)
+  const custCompany = ((await sequelize.query('SELECT legal_name FROM corporate_customers WHERE customer_id = :c', { transaction: tx, replacements: { c: customerId }, type: 'SELECT' }))[0] || {}).legal_name || null;
   for (const a of [
-    { type: 'Pickup', side: 'pickup', name: route.pickup_contact_name, phone: route.pickup_contact_phone, country: route.pickup_country, city: route.origin, address: route.pickup_address, date: schedule.pickup_date, time: null },
-    { type: 'Delivery', side: 'delivery', name: route.delivery_contact_name, phone: route.delivery_contact_phone, country: route.delivery_country, city: route.destination, address: route.delivery_address, date: null, time: null },
+    { type: 'Pickup', side: 'pickup', name: route.pickup_contact_name, company: route.pickup_contact_company || custCompany, phone: route.pickup_contact_phone, country: route.pickup_country, city: route.origin, address: route.pickup_address, date: schedule.pickup_date, time: null },
+    { type: 'Delivery', side: 'delivery', name: route.delivery_contact_name, company: route.delivery_contact_company || null, phone: route.delivery_contact_phone, country: route.delivery_country, city: route.destination, address: route.delivery_address, date: null, time: null },
   ]) {
     const { side, ...row } = a; const pt = await pointOf(side, row);
     if (!row.country) row.country = (pt && isoCountry(GP.countryOf(pt.lat, pt.lng))) || (p.currency === 'INR' ? 'India' : null);   // never store an empty country: Admin's Edit form would default to Cameroon
-    await sequelize.query(`INSERT INTO booking_addresses (booking_id,type,name,phone,country,city,address,scheduled_date,scheduled_time,latitude,longitude,geo_source,created_at,updated_at)
-      VALUES (:id,:type,:name,:phone,:country,:city,:address,:date,:time,:la,:lo,:gs,:t,:t)`, { transaction: tx, replacements: { id, ...row, la: pt ? pt.lat : null, lo: pt ? pt.lng : null, gs: pt ? pt.source : null, t } });
+    await sequelize.query(`INSERT INTO booking_addresses (booking_id,type,name,company,phone,country,city,address,scheduled_date,scheduled_time,latitude,longitude,geo_source,created_at,updated_at)
+      VALUES (:id,:type,:name,:company,:phone,:country,:city,:address,:date,:time,:la,:lo,:gs,:t,:t)`, { transaction: tx, replacements: { id, ...row, la: pt ? pt.lat : null, lo: pt ? pt.lng : null, gs: pt ? pt.source : null, t } });
   }
   const pk0 = (cargo.packages || [])[0] || {}; const sh = cargo.special_handling || [];
   const numOrNull = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null);
