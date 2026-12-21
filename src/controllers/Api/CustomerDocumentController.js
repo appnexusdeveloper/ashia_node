@@ -241,6 +241,10 @@ async function saveDraftFiles(req, res, c, kind) {
     if (!allowed.length) throw conflict('Compliance documents apply to Project & Heavy, Specialised & Hazardous and Bulk bookings only.');
     if (!allowed.includes(docType)) throw E('doc_type', `The doc_type must be one of: ${allowed.join(', ')}.`);
   }
+  if (kind === 'photo' && !(Array.isArray(req.files) && req.files.length)) {   // photos are optional: an empty upload is not an error, it just returns the current photos
+    const cur = await q("SELECT id, kind, doc_type, original_name, mime, size FROM draft_files WHERE draft_id=:d AND kind='photo' ORDER BY id", { d: id });
+    return ok(res, cur, 'No photos sent. Photos are optional.');
+  }
   const files = takeFiles(req, kind === 'photo' ? ['jpg', 'png', 'webp'] : ['pdf', 'jpg', 'png'], kind === 'photo' ? 'photos' : 'file');
   if (kind === 'photo') { const [{ n }] = await q("SELECT COUNT(*) n FROM draft_files WHERE draft_id=:d AND kind='photo'", { d: id }); if (num(n) + files.length > 8) throw E('photos', 'A booking can have at most 8 photos.'); }
   const t = new Date(); const saved = [];

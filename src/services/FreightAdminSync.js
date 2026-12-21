@@ -189,7 +189,7 @@ function stageFields(b, quote) {
   return { customer_status: cs.label, customer_status_key: cs.key, customer_status_text: cs.text, quotation_status_text: quote ? quoteLabel(quote.status) : null, payment_required: cs.key === 'awaiting_payment' || cs.key === 'approved' || cs.key === 'quoted' };
 }
 /** Customer-safe timeline (UTC, sorted): submitted, documents, quote ready / accepted, status changes. No staff names or internal remarks. */
-const SAFE = { 'Booking submitted': 'Submitted', 'Document uploaded': 'Document uploaded', 'Quote sent': 'Quote ready', 'Quote accepted': 'Quote accepted', 'Payment received': 'Payment received', 'Wallet payment': 'Payment received' };
+const SAFE = { 'Booking submitted': 'Submitted', 'Document uploaded': 'Document uploaded', 'Quote sent': 'Quote ready', 'Quote accepted': 'Quote accepted', 'Payment received': 'Payment received', 'Wallet payment': 'Payment received', 'Transporter assigned': 'Transporter assigned', 'Dispatch scheduled': 'Dispatch scheduled', 'Dispatch released': 'Dispatch released', Dispatched: 'Dispatched', 'In transit': 'In transit', 'Trip picked up': 'Picked up', 'Trip in transit': 'In transit', 'Trip delivered': 'Delivered' };
 async function customerTimeline(b, t) {
   const { utcIso, byTime } = require('../utils/time');
   const rows = await sequelize.query("SELECT action, kind, from_status, to_status, remarks, created_at FROM booking_status_history WHERE booking_id=:i AND kind <> 'edit' ORDER BY id", { replacements: { i: b.id }, type: 'SELECT', transaction: t }).catch(() => []);

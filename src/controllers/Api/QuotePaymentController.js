@@ -299,6 +299,8 @@ module.exports = { validAt,
     }
     if (!inv) throw new ApiError(404, 'Invoice not found.');
     if (!METHOD_LABEL[b.method]) throw E('method', `The method must be one of: ${[...METHODS.map((m) => m.id), 'wallet'].join(', ')}.`);
+    // a payment is only created on an explicit confirm: the customer must have chosen the method and ticked "I accept the terms" (set PAYMENT_REQUIRE_TERMS=0 to switch this off)
+    if (process.env.PAYMENT_REQUIRE_TERMS !== '0' && !(b.terms_accepted === true || b.terms_accepted === 'true' || b.terms_accepted === 1 || b.terms_accepted === '1')) throw E('terms_accepted', 'Accept the terms and confirm to pay. No payment was created.');
     const balance = num(inv.amount) - num(inv.paid);
     if (balance <= 0) throw conflict('This invoice is already fully paid.');
     const amount = b.amount === undefined ? balance : Number(b.amount);

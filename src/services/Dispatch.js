@@ -63,6 +63,10 @@ async function setStatus(t, job, to, c, note) {
   await run('UPDATE dispatch_jobs SET status = :to, prev_status = :from, updated_at = :at WHERE id = :id', { to, from, at: now(), id: job.id }, t);
   await run('INSERT INTO dispatch_status_history (job_id, from_status, to_status, note, user_id, created_at, updated_at) VALUES (:j,:f,:t,:n,:u,:at,:at)', { j: job.id, f: from, t: to, n: note ? String(note).slice(0, 500) : null, u: uid(c), at: now() }, t);
   job.prev_status = from; job.status = to;
+  // customer timeline (booking_status_history) and a driver push, so the apps follow the dispatch lifecycle as it happens
+  const CUST = { Scheduled: 'Dispatch scheduled', 'Ready for Dispatch': 'Dispatch released', Dispatched: 'Dispatched', 'In Transit': 'In transit' };
+  if (CUST[to] && job.booking_id) await run("INSERT INTO booking_status_history (booking_id, kind, action, remarks, user_name, user_role, created_at) VALUES (:b,'assignment',:a,NULL,'ASHIA Operations','system',:at)", { b: job.booking_id, a: CUST[to], at: now() }, t).catch(() => {});
+  if (['Ready for Dispatch', 'Dispatched'].includes(to) && job.driver_id) { const dr = job.driver_id; const f = () => Promise.resolve().then(() => require('./SmartAlert').pushDriver(dr, to === 'Dispatched' ? 'Trip dispatched' : 'Dispatch released', to === 'Dispatched' ? 'Departure was confirmed. You can start your trip.' : 'Operations released the dispatch. Check your trip readiness.', { type: 'dispatch_released', notification_type: 'dispatch_released', booking_id: job.booking_id, dispatch_job_id: job.id, action: 'refresh_readiness' })).catch(() => {}); if (t && t.afterCommit) t.afterCommit(f); else f(); }
   if (job.vehicle_id) { const VF = require('./VehicleFleet'); if (to === 'Dispatched' || to === 'In Transit') await VF.markOnTrip(job.vehicle_id, t); else if (to === 'Completed' || to === 'Cancelled') await VF.afterTrip(job.vehicle_id, t); }
 }
 const notifyAfter = (t, job, title, body) => { if (!job.customer_id) return; const f = () => Promise.resolve().then(() => require('./Notifier').notify(job.customer_id, 'dispatch', title, body, { dispatch_id: job.id, shipment_id: job.shipment_id })).catch(() => {}); if (t && t.afterCommit) t.afterCommit(f); else f(); };
@@ -111,7 +115,9 @@ async function autoAssignTx(t, jobId, c) {
   await assignTx(t, jobId, 'Transporter', { transporter_id: o.transporter_id, remarks: 'Auto-assigned: the transporter accepted the booking' }, c, 'assign', true);
   const at = o.transporter_accepted_at ? new Date(o.transporter_accepted_at) : now();
   await run("UPDATE dispatch_jobs SET acceptance_status = 'accepted', accepted_at = :at, offer_expires_at = NULL, updated_at = :n WHERE id = :id", { at, n: now(), id: jobId }, t);
+  { const cur = await mustJob(jobId, t); if (cur.status === 'Pending') await derive(t, cur, c, 'Transporter accepted the booking', true); }   // skip "Awaiting Allocation": a transporter already took it
   await run('INSERT INTO dispatch_status_history (job_id, from_status, to_status, note, user_id, created_at, updated_at) VALUES (:j,:s,:s,:n,NULL,:at,:at)', { j: jobId, s: (await one('SELECT status FROM dispatch_jobs WHERE id = :i', { i: jobId }, t)).status, n: 'Transporter Accepted', at: now() }, t);
+  await run("INSERT INTO booking_status_history (booking_id, kind, action, remarks, user_name, user_role, created_at) VALUES (:b,'assignment','Transporter assigned',NULL,'System','system',:at)", { b: j.booking_id, at: now() }, t).catch(() => {});
   await audit(t, jobId, 'Transporter Accepted', c, { detail: 'The transporter accepted the booking in Available Bookings and was assigned automatically.' });
   return { job_id: jobId, transporter_id: o.transporter_id };
 }
@@ -165,7 +171,7 @@ async function requestIssues(j, t) {
   if (!String(j.pickup_location || '').trim() || !String(j.destination || '').trim()) issues.push('Pickup or destination is missing.');
   if (!j.pickup_date) issues.push('Pickup date is missing.');
   const docs = await one('SELECT COUNT(*) n FROM shipment_documents WHERE shipment_id = :id', { id: j.shipment_id }, t);
-  if (!Number(docs.n)) warnings.push('No cargo documents uploaded yet (required before approval).');
+  if (!Number(docs.n)) warnings.push('No cargo documents uploaded yet. The customer uploads them with the booking, or Admin adds them on the shipment (Shipment > Documents); they are required before approval. The transporter and driver can read them once uploaded, but do not upload them.');
   return { issues, warnings };
 }
 
@@ -397,7 +403,7 @@ D.assignments = async (id) => { await mustJob(id); return rows('SELECT a.*, u.na
 D.startAllocation = (id, c) => tx(async (t) => {
   const j = await mustJob(id, t); if (j.status !== 'Pending') throw err(409, `Only a Pending request can start allocation (this one is ${j.status}).`);
   const r = await requestIssues(j, t); if (r.issues.length) throw err(422, 'The request failed validation: ' + r.issues.join(' '), { issues: r.issues });
-  await setStatus(t, j, 'Awaiting Allocation', c, 'Allocation started'); await audit(t, id, 'Allocation Started', c, { detail: 'Allocation started' });
+  await derive(t, j, c, 'Allocation started', true); await audit(t, id, 'Allocation Started', c, { detail: 'Allocation started' });
   notifyAfter(t, j, 'Dispatch request received', `Dispatch ${j.number} has been received and allocation has started.`); return { id, status: j.status, warnings: r.warnings };
 });
 D.hold = (id, b, c) => tx(async (t) => {

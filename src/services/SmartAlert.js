@@ -15,7 +15,7 @@ const r2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 const now = () => new Date();
 
 const RADII = [30, 50, 70, 100];
-const DEFAULTS = { offer_valid_hours: '72', radius_km: '70', quote_hours: '24', live_fresh_minutes: '120', allow_base_fallback: '1', payment_policy: 'FULL', advance_pct: '30', min_margin_pct: '0', 'pricing.override_threshold_pct': '10', 'pricing.volumetric_kg_per_m3': '167' };
+const DEFAULTS = { arrival_radius_km: '1', offer_valid_hours: '72', radius_km: '70', quote_hours: '24', live_fresh_minutes: '120', allow_base_fallback: '1', payment_policy: 'FULL', advance_pct: '30', min_margin_pct: '0', 'pricing.override_threshold_pct': '10', 'pricing.volumetric_kg_per_m3': '167' };
 
 // ── geometry
 const toRad = (d) => (d * Math.PI) / 180;
@@ -32,7 +32,7 @@ const validCoord = (la, lo) => Number.isFinite(la) && Number.isFinite(lo) && Mat
 async function settings() {
   const rows = await q('SELECT name, value FROM smart_alert_settings'); const o = { ...DEFAULTS };
   for (const r of rows) o[r.name] = r.value;
-  return { radius_km: Number(o.radius_km), quote_hours: Number(o.quote_hours), live_fresh_minutes: Number(o.live_fresh_minutes), allow_base_fallback: o.allow_base_fallback === '1' || o.allow_base_fallback === 'true',
+  return { radius_km: Number(o.radius_km), arrival_radius_km: Number(o.arrival_radius_km), quote_hours: Number(o.quote_hours), live_fresh_minutes: Number(o.live_fresh_minutes), allow_base_fallback: o.allow_base_fallback === '1' || o.allow_base_fallback === 'true',
     offer_valid_hours: Number(o.offer_valid_hours), payment_policy: o.payment_policy, advance_pct: Number(o.advance_pct), min_margin_pct: Number(o.min_margin_pct), override_threshold_pct: Number(o['pricing.override_threshold_pct']), volumetric_kg_per_m3: Number(o['pricing.volumetric_kg_per_m3']), radius_presets: RADII };
 }
 /** One audit row per changed setting (who, when, old and new). Best effort: never blocks a save (the table is created by migration 2027_02_14_000114). */
@@ -44,6 +44,7 @@ const settingsAudit = (limit) => q('SELECT id, name, old_value, new_value, user_
 async function saveSettings(b, ctx) {
   const e = {}; const put = {};
   if (b.radius_km !== undefined) { const v = num(b.radius_km); if (!(v > 0 && v <= 2000)) e.radius_km = 'Radius must be between 1 and 2000 km (30, 50, 70, 100 or custom).'; else put.radius_km = String(v); }
+  if (b.arrival_radius_km !== undefined) { const v = num(b.arrival_radius_km); if (!(v >= 0 && v <= 100)) e.arrival_radius_km = 'Must be between 0 (off) and 100 km.'; else put.arrival_radius_km = String(v); }
   if (b.quote_hours !== undefined) { const v = num(b.quote_hours); if (!(v > 0 && v <= 720)) e.quote_hours = 'Deadline must be 1-720 hours.'; else put.quote_hours = String(v); }
   if (b.live_fresh_minutes !== undefined) { const v = num(b.live_fresh_minutes); if (!(v > 0)) e.live_fresh_minutes = 'Must be positive.'; else put.live_fresh_minutes = String(v); }
   if (b.allow_base_fallback !== undefined) put.allow_base_fallback = b.allow_base_fallback === true || b.allow_base_fallback === '1' || b.allow_base_fallback === 'true' ? '1' : '0';
@@ -201,6 +202,10 @@ async function cargoFacts(bookingId, b) {
     pickup_address: pa.address || (b && b.pickup_address) || null, delivery_address: da.address || (b && b.delivery_address) || null, pickup_point: pt(pa), delivery_point: pt(da), pickup_time_slot: pa.scheduled_time || null,
     loading: tr.loading_equipment || cg.loading_requirements || null, unloading: tr.unloading_equipment || cg.unloading_requirements || null, vehicle_hint: tr.vehicle_type || null, services: svc.map((x) => ({ code: x.code, name: x.name })) };
 }
+/** The ONE trip distance for a booking: the priced route distance (from the price snapshot), shown the same on the customer review, the transporter alert and the route screen. null when not priced. */
+async function routeKm(bookingId) {
+  try { const x = await one("SELECT output FROM road_price_snapshots WHERE booking_id = :b AND price_on_request = :f ORDER BY id DESC", { b: bookingId, f: false }); if (!x) return null; const o = typeof x.output === 'string' ? JSON.parse(x.output) : x.output; const km = Number(o && o.route && o.route.distance_km); return km > 0 ? Math.round(km) : null; } catch (e) { return null; }
+}
 const deadlineText = (v) => (v ? new Date(v).toUTCString().replace(' GMT', ' UTC') : null);
 async function availableFor(transporterId, query) {
   const st = query && query.status ? String(query.status).toUpperCase() : null;
@@ -213,7 +218,7 @@ async function availableFor(transporterId, query) {
     if (m) { awarded = true; status = ['WAITING_FOR_CUSTOMER_ACCEPTANCE', 'WAITING_FOR_PAYMENT'].includes(o.booking_status) ? 'SELECTED' : o.booking_status; }
     else if (o && o.transporter_id && !['EXPIRED', 'CANCELLED'].includes(x.status)) status = 'CLOSED';
     return { ...x, status, awarded, booking_status: m ? o.booking_status : null, payment_status: m ? o.payment_status : null, my_payout: m ? (Number(m.po.transporter_payout) > 0 ? Number(m.po.transporter_payout) : (x.my_quotation_amount == null ? null : Number(x.my_quotation_amount))) : null, currency: m ? (m.po.currency || x.booking_currency || null) : null, awarded_at: m ? (m.po.accepted_at || m.po.updated_at || null) : null, my_quotation_amount: x.my_quotation_amount == null ? null : Number(x.my_quotation_amount),
-      distance_km: x.distance_km == null ? null : Math.round(Number(x.distance_km) * 100) / 100, quote_deadline_text: deadlineText(x.quote_deadline), ...(await cargoFacts(x.booking_id)) };
+      distance_km: x.distance_km == null ? null : Math.round(Number(x.distance_km) * 100) / 100, distance_from_you_km: x.distance_km == null ? null : Math.round(Number(x.distance_km) * 10) / 10, route_distance_km: await routeKm(x.booking_id), quote_deadline_text: deadlineText(x.quote_deadline), ...(await cargoFacts(x.booking_id)) };
   }));
   // a booking that already has a dispatch offer for this transporter is a Job (DJ-n), not a marketplace alert any more
   const dj = new Set((await q("SELECT booking_id FROM dispatch_jobs WHERE transporter_id = :t AND acceptance_status IS NOT NULL AND booking_id IS NOT NULL", { t: transporterId }).catch(() => [])).map((x) => String(x.booking_id)));
@@ -252,7 +257,7 @@ async function bookingForTransporter(transporterId, bookingId) {
   const mine = o && String(o.transporter_id) === String(transporterId);
   const veh = mine && o.vehicle_id ? await one('SELECT id, plate, type FROM vehicles WHERE id = :i', { i: o.vehicle_id }) : null; const drv = mine && o.driver_id ? await one('SELECT id, name, phone FROM drivers WHERE id = :i', { i: o.driver_id }) : null;
   return { booking_id: Number(bookingId), notification_id: r ? r.id : null, pickup_address: pa.address || b.pickup_address || null, pickup_city: pa.city || b.origin, destination_address: da.address || b.delivery_address || null, destination_city: da.city || b.destination, goods_type: b.service, weight: b.weight_kg == null ? null : Number(b.weight_kg), pickup_date: b.pickup_date, special_instructions: pa.instructions || null,
-    distance_km: r && r.distance_km != null ? Math.round(Number(r.distance_km) * 100) / 100 : null, quote_deadline: r ? r.quote_deadline : null, quote_deadline_text: r && r.quote_deadline ? new Date(r.quote_deadline).toUTCString().replace(' GMT', ' UTC') : null,
+    distance_km: r && r.distance_km != null ? Math.round(Number(r.distance_km) * 100) / 100 : null, distance_from_you_km: r && r.distance_km != null ? Math.round(Number(r.distance_km) * 10) / 10 : null, route_distance_km: await routeKm(bookingId), quote_deadline: r ? r.quote_deadline : null, quote_deadline_text: r && r.quote_deadline ? new Date(r.quote_deadline).toUTCString().replace(' GMT', ' UTC') : null,
     cargo_description: cg.description || null, category: cg.category || null, packages: cg.packages == null ? null : Number(cg.packages), volume: cg.volume == null ? (b.volume == null ? null : Number(b.volume)) : Number(cg.volume), fragile: !!cg.fragile, hazardous: !!cg.hazardous,
     pickup_point: pt(pf), delivery_point: pt(df), pickup_time_slot: pf.scheduled_time || null, loading: tr.loading_equipment || cg.loading_requirements || null, unloading: tr.unloading_equipment || cg.unloading_requirements || null,
     vehicle_hint: tr.vehicle_type || null, services: svc.map((x) => ({ code: x.code, name: x.name })), status: r ? r.status : null,
@@ -329,8 +334,9 @@ async function acceptBooking(transporterId, bookingId, b) {
     await run("UPDATE booking_offers SET booking_status = 'WAITING_FOR_ADMIN_PRICING' WHERE booking_id = :b AND booking_status = 'WAITING_FOR_QUOTATIONS'", { b: bookingId }, t);
     await closeOthers(bookingId, transporterId, t);
   });
-  let assigned = null; try { assigned = await require('./Dispatch').autoAssignForBooking(bookingId, {}); } catch (e) { console.error('[smart-alert] auto-assign to dispatch job failed:', e && e.message); }
   const tn = await one('SELECT name FROM transporters WHERE id = :i', { i: transporterId });
+  await run("INSERT INTO booking_status_history (booking_id, kind, action, remarks, user_name, user_role, created_at) VALUES (:b,'assignment',:a,NULL,:un,'transporter',:n)", { b: bookingId, a: 'Accepted by transporter', un: (tn && tn.name) || 'Transporter', n: t0 }).catch(() => {});
+  let assigned = null; try { assigned = await require('./Dispatch').autoAssignForBooking(bookingId, {}); } catch (e) { console.error('[smart-alert] auto-assign to dispatch job failed:', e && e.message); }
   await notifyAdmins('Booking accepted by a transporter', `${(tn && tn.name) || 'A transporter'} accepted booking ${bk.number} (${bk.origin} to ${bk.destination}). Set the final price to send it to the customer.`, bookingId);
   return { booking_id: Number(bookingId), accepted: true, accepted_at: t0, booking_status: 'WAITING_FOR_ADMIN_PRICING', dispatch_job_id: assigned ? assigned.job_id : null, assigned: !!assigned };
 }
@@ -347,6 +353,7 @@ async function reassignTransporter(bookingId, b, ctx) {
     await run('INSERT INTO pricing_audit_logs (booking_id, action, reason, admin_id, created_at, updated_at) VALUES (:b,:a,:r,:u,:n,:n)', { b: bookingId, a: `reassigned_transporter_${from || 0}_to_${to}`, r: reason.slice(0, 255), u: ctx && ctx.user ? ctx.user.id : null, n: now() }, t);
   });
   const bk = await bookingOf(bookingId);
+  await run("INSERT INTO booking_status_history (booking_id, kind, action, remarks, user_name, user_role, created_at) VALUES (:b,'assignment','Transporter reassigned',:r,:un,'admin',:n)", { b: bookingId, r: reason.slice(0, 255), un: ctx && ctx.user ? ctx.user.name : 'Admin', n: now() }).catch(() => {});
   if (from && Number(from) !== to) notifyPartner(from, 'Booking reassigned', `Booking ${bk.number} was reassigned to another transporter.`, { notification_type: 'booking_reassigned', booking_id: bookingId });
   notifyPartner(to, 'Booking awarded to you', `Booking ${bk.number} (${bk.origin} to ${bk.destination}) was awarded to you by ASHIA.`, { notification_type: 'quotation_selected', booking_id: bookingId });
   return adminOffer(bookingId);
@@ -836,7 +843,8 @@ async function routePlan(transporterId, bookingId) {
   }
   cps.sort((x, y) => (x.kind === 'pickup' ? -1 : y.kind === 'pickup' ? 1 : (x._d || 0) - (y._d || 0))); cps.forEach((c, i) => { c.order = i + 1; delete c._d; });
   push({ id: 'delivery', kind: 'delivery', name: (da && da.city) || bk.destination, latitude: D ? D.lat : null, longitude: D ? D.lng : null, radius_m: 200, status: idx >= TRIP.indexOf('DELIVERED') ? 'REACHED' : 'WAITING' });
-  return { booking_id: Number(bookingId), distance_km: P && D ? Math.round(distanceKm(P.lat, P.lng, D.lat, D.lng) * 10) / 10 : null, distance_basis: 'straight_line', corridor_width_km: corridor, checkpoints: cps };
+  const priced = await routeKm(bookingId); const straight = P && D ? Math.round(distanceKm(P.lat, P.lng, D.lat, D.lng) * 10) / 10 : null;   // one distance everywhere: the priced route km when there is one, else the straight line
+  return { booking_id: Number(bookingId), distance_km: priced || straight, route_distance_km: priced, straight_line_km: straight, distance_basis: priced ? 'priced_route' : 'straight_line', corridor_width_km: corridor, checkpoints: cps };
 }
 let timer = null;
 /** Every minute: close expired quotation windows and tell admins. Disabled in tests / by DISABLE_HEARTBEAT=1. */
