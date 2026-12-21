@@ -60,7 +60,13 @@ r.delete('/:id', h((req) => Ship.remove(req.params.id, c(req))));
 r.get('/:id/lifecycle', h((req) => Ship.lifecycle(req.params.id)));
 r.patch('/:id/status', up, h((req) => Ship.changeStatus(req.params.id, B(req), c(req), withDoc(req))));
 r.post('/:id/status', up, h((req) => Ship.changeStatus(req.params.id, B(req), c(req), withDoc(req))));
-r.post('/:id/assign-transporter', h((req) => Ship.assign(req.params.id, 'Transporter', B(req).transporter_id, c(req))));
+// One assignment, not three: assigning a transporter on the shipment also offers the shipment's open dispatch job to that transporter (it then appears in their Jobs to accept), so Admin does not repeat it under Dispatch > Allocate.
+r.post('/:id/assign-transporter', h(async (req) => {
+  const out = await Ship.assign(req.params.id, 'Transporter', B(req).transporter_id, c(req));
+  try { const [j] = await require('../models').sequelize.query("SELECT id FROM dispatch_jobs WHERE shipment_id = :s AND transporter_id IS NULL AND status NOT IN ('Cancelled','Completed') ORDER BY id DESC LIMIT 1", { replacements: { s: req.params.id }, type: 'SELECT' });
+    if (j) { await require('../services/Dispatch').assign(j.id, 'Transporter', { transporter_id: B(req).transporter_id, remarks: 'Assigned from the shipment page' }, c(req)); out.dispatch_job_id = j.id; out.offered_to_transporter = true; } } catch (e) { console.error('[shipment] dispatch offer skipped:', e && e.message); }
+  return out;
+}));
 r.post('/:id/assign-vehicle', h((req) => Ship.assign(req.params.id, 'Vehicle', B(req).vehicle_id, c(req))));
 r.post('/:id/assign-driver', h((req) => Ship.assign(req.params.id, 'Driver', B(req).driver_id, c(req))));
 r.post('/:id/simulate-position', approver, h((req) => Ship.simulatePosition(req.params.id, B(req), c(req)), 201));

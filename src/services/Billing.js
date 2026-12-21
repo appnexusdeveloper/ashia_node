@@ -94,6 +94,7 @@ class Billing {
         }
       }
       if (row && row.booking_id && sum > 0 && sum >= Number(inv.amount)) await sq.query("UPDATE bookings SET status = 'Confirmed', updated_at = :n WHERE id = :b AND status = 'Approved'", { replacements: { b: row.booking_id, n: new Date() }, transaction: t });
+      if (row && row.booking_id && sum > 0 && sum >= Number(inv.amount)) await sq.query("UPDATE quotations SET status = 'Accepted', updated_at = :n WHERE booking_id = :b AND deleted_at IS NULL AND status IN ('Pending','Under Review','Approved','Quoted')", { replacements: { b: row.booking_id, n: new Date() } }).catch(() => {});   // a paid, confirmed booking never leaves its quote "Under review"
     } catch (e) { /* the booking link is optional */ }
   }
 
