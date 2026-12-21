@@ -117,6 +117,22 @@ async function autoAssignTx(t, jobId, c) {
 }
 /** Called right after a transporter wins a booking: assign them to the booking's open dispatch job when it exists (otherwise createJob does it when the job is created). */
 D.autoAssignForBooking = (bookingId, c) => tx(async (t) => { const j = await one("SELECT id FROM dispatch_jobs WHERE booking_id = :b AND status NOT IN ('Cancelled','Completed') ORDER BY id DESC LIMIT 1", { b: bookingId }, t); return j ? autoAssignTx(t, j.id, c) : null; });
+
+/** Trip over (Delivered / Completed): close the booking's open dispatch job, end its allocations and free the vehicle and driver straight away, so they no longer block a new allocation. */
+D.completeForBooking = (bookingId, c) => tx(async (t) => {
+  const jobs = await rows("SELECT * FROM dispatch_jobs WHERE booking_id = :b AND status NOT IN ('Cancelled','Completed')", { b: bookingId }, t); const freed = [];
+  for (const j of jobs) {
+    const veh = j.vehicle_id; const drv = j.driver_id;
+    await setStatus(t, j, 'Completed', c || {}, 'Trip delivered: vehicle and driver released');
+    await run("UPDATE dispatch_assignments SET active = :f, released_at = :at, release_reason = 'Trip completed', end_at = CASE WHEN end_at > :at THEN :at ELSE end_at END, updated_at = :at WHERE job_id = :j AND active = :tr", { f: false, tr: true, at: now(), j: j.id }, t);
+    if (j.shipment_id) await run('UPDATE shipment_assignments SET active = :f, released_at = :at WHERE shipment_id = :id AND active = :tr', { f: false, tr: true, at: now(), id: j.shipment_id }, t).catch(() => {});
+    const open = async (col, id) => Number((await one(`SELECT COUNT(*) n FROM dispatch_jobs WHERE ${col} = :i AND status NOT IN ('Cancelled','Completed') AND id <> :j`, { i: id, j: j.id }, t)).n) > 0;
+    if (veh && !(await open('vehicle_id', veh))) { await run("UPDATE vehicles SET status = 'Available', updated_at = :at WHERE id = :i AND status IN ('On Trip','Assigned','Allocated')", { at: now(), i: veh }, t); freed.push('vehicle'); }
+    if (drv && !(await open('driver_id', drv))) { await run("UPDATE drivers SET status = 'Available', updated_at = :at WHERE id = :i AND status IN ('On Trip','Assigned')", { at: now(), i: drv }, t); freed.push('driver'); }
+    await audit(t, j.id, 'Resources Released', c || {}, { detail: `Trip ended: ${freed.join(' and ') || 'nothing'} released.` });
+  }
+  return { jobs: jobs.map((j) => j.id), freed };
+});
 /** Idempotent: every approved booking's shipment that has no dispatch job yet becomes a pending request. */
 D.ensureRequests = (c) => tx(async (t) => {
   const list = await rows(`${REQ_SELECT} WHERE s.deleted_at IS NULL AND b.deleted_at IS NULL AND b.status IN ${ELIGIBLE_B} AND COALESCE(b.approval_status,'') <> 'Rejected' AND s.status IN ${ELIGIBLE_S}
