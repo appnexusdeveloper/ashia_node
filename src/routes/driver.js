@@ -168,12 +168,12 @@ module.exports = (authApi, limit) => {
   sec('get', '/assignments/:id/active-trip', H.activeTrip);
   sec('post', '/assignments/:id/start-journey', cr({ kind: 'journey_start', scope: 'a', status: 'started', geo: true, from: ['loaded'], to: 'in_transit' }));
   const EV = ['departed_pickup', 'checkpoint', 'break_start', 'break_end', 'delay', 'fuel', 'arrived', 'other'];
-  sec('post', '/assignments/:id/events', cr({ kind: 'event', scope: 'a', need: ['event_type', 'occurred_at'], status: 'synced', geo: true, check: (b) => { if (!EV.includes(b.event_type)) throw E('event_type', `The event type must be one of: ${EV.join(', ')}.`); if (Number.isNaN(Date.parse(b.occurred_at))) throw E('occurred_at', 'Invalid date.'); } }));
+  sec('post', '/assignments/:id/events', cr({ kind: 'event', scope: 'a', need: ['event_type', 'occurred_at'], status: 'synced', geo: true, check: (b) => { if (!EV.includes(b.event_type)) throw E('event_type', `The event type must be one of: ${EV.join(', ')}.`); if (Number.isNaN(Date.parse(b.occurred_at))) throw E('occurred_at', 'Invalid date.'); }, after: async (q, a, b) => { if (b.event_type === 'delay') await require('../services/TripControl').noteDelay(a, { at: b.occurred_at, reason: b.note || b.description }); } }));
   sec('post', '/assignments/:id/events/batch', H.batch);
   const ping = cr({ kind: 'location', scope: 'a', need: ['lat', 'lng'], status: 'ping', geo: true, num: ['accuracy', 'speed'], fn: async (q, a) => { const st = await H.stateOf(a); if (!['loaded', 'in_transit', 'at_delivery', 'at_pickup', 'loading'].includes(st)) throw new ApiError(409, 'Location pings are only accepted during an active trip.', {}, 'INVALID_TRIP_STATE'); return {}; } });
   sec('post', '/assignments/:id/locations', ping); sec('post', '/assignments/:id/locations/batch', H.batch);
   sec('get', '/assignments/:id/progress', H.progress);
-  sec('post', '/assignments/:id/eta-update', cr({ kind: 'eta_update', scope: 'a', need: ['eta', 'reason'], status: 'submitted', check: (b) => { if (Number.isNaN(Date.parse(b.eta))) throw E('eta', 'The ETA is not a valid date.'); } }));
+  sec('post', '/assignments/:id/eta-update', cr({ kind: 'eta_update', scope: 'a', need: ['eta', 'reason'], status: 'submitted', check: (b) => { if (Number.isNaN(Date.parse(b.eta))) throw E('eta', 'The ETA is not a valid date.'); }, after: async (q, a, b) => { await require('../services/TripControl').noteDelay(a, { eta: b.eta, reason: b.reason }); } }));
   sec('post', '/assignments/:id/route-deviation', cr({ kind: 'route_deviation', scope: 'a', need: ['reason'], status: 'pending', from: ['in_transit'], to: 'in_transit', notify: 'Route deviation requested' }));
   sec('get', '/assignments/:id/route-deviation/:reqId', H.deviationGet);
   sec('get', '/assignments/:id/stops', H.lister('stop', 'a'));
@@ -194,12 +194,12 @@ module.exports = (authApi, limit) => {
   sec('post', '/assignments/:id/expenses', cr({ kind: 'expense', scope: 'a', need: ['type', 'amount'], num: ['amount'], status: 'submitted', files: 'optional', check: async (b, req) => { if (!M.expenseTypes.some((t) => t.code === b.type)) throw E('type', 'Unknown expense type.'); if (Number(b.amount) <= 0) throw E('amount', 'The amount must be greater than zero.'); await H.expenseCurrency(b, req); } }));
   sec('put', '/expenses/:expenseId', H.expenseUpdate); sec('delete', '/expenses/:expenseId', H.expenseDelete); sec('post', '/expenses/:expenseId/receipts', H.expenseReceipt);
   pub('get', '/master/expense-types', async (q, s) => ok(s, { expense_types: M.expenseTypes, fuel_types: M.fuelTypes }));
-  sec('get', '/safety/centre', async (q, s) => { await H.driverOf(q); ok(s, { ...M.safetyCentre, contacts: M.emergencyContacts }); });
+  sec('get', '/safety/centre', async (q, s) => { await H.driverOf(q); ok(s, { ...M.safetyCentre, contacts: await require('../services/EmergencyContacts').emergency(q.driver && q.driver.country) }); });
   sec('post', '/assignments/:id/incidents', cr({ kind: 'incident', scope: 'a', need: ['category', 'description'], status: 'reported', files: 'optional', notify: 'Incident reported', type: 'system', check: (b) => { if (!M.incidentCategories.some((c) => c.code === b.category)) throw E('category', 'Unknown incident category.'); if (b.severity && !M.incidentSeverities.includes(b.severity)) throw E('severity', 'Unknown severity.'); }, geo: true }));
   sec('post', '/incidents/drafts/sync', H.incidentDraftSync);
   sec('post', '/incidents/:incId/evidence', H.incidentEvidence); sec('post', '/incidents/:incId/support-request', H.incidentSupport);
   sec('get', '/incidents', H.lister('incident', 'd', { statusQ: true })); sec('get', '/incidents/:incId', H.incident);
-  sec('post', '/emergency/sos', H.sos); sec('get', '/emergency/contacts', async (q, s) => { await H.driverOf(q); ok(s, M.emergencyContacts); });
+  sec('post', '/emergency/sos', H.sos); sec('get', '/emergency/contacts', async (q, s) => { await H.driverOf(q); ok(s, await require('../services/EmergencyContacts').emergency(q.driver && q.driver.country)); });
   pub('get', '/master/incident-categories', async (q, s) => ok(s, { categories: M.incidentCategories, severities: M.incidentSeverities }));
   // 15 Delivery & POD
   sec('get', '/assignments/:id/delivery', H.delivery);
@@ -252,7 +252,7 @@ module.exports = (authApi, limit) => {
   sec('get', '/conversations', H.conversations); sec('get', '/conversations/:id/messages', H.messages); sec('post', '/conversations/:id/messages', H.send); sec('post', '/conversations/:id/attachments', H.attach); sec('post', '/conversations/:id/read', H.convRead);
   sec('get', '/announcements', H.announcements); sec('get', '/announcements/:id', H.announcement);
   // 19 Support
-  sec('get', '/support/contacts', async (q, s) => { await H.driverOf(q); const c = await require('../services/CrossBorderApp').supportContact(); ok(s, { ...c, contacts: M.supportContacts, emergency: M.emergencyContacts }); });
+  sec('get', '/support/contacts', async (q, s) => { await H.driverOf(q); const c = await require('../services/CrossBorderApp').supportContact(); const EC = require('../services/EmergencyContacts'); ok(s, { ...c, contacts: await EC.support(), emergency: await EC.emergency(q.driver && q.driver.country) }); });
   sec('get', '/support/tickets', H.tickets); sec('post', '/support/tickets', H.ticketCreate); sec('get', '/support/tickets/:id', H.ticketShow); sec('post', '/support/tickets/:id/replies', H.ticketReply); sec('post', '/support/tickets/:id/attachments', H.ticketAttach); sec('get', '/support/files/:id', H.ticketFile);
   pub('get', '/master/ticket-categories', H.master('ticketCategories'));
   sec('get', '/help/articles', H.helpArticles); sec('get', '/help/faqs', async (q, s) => { await H.driverOf(q); ok(s, require('../services/CrossBorderApp').faqShape(M.faqs)); }); sec('get', '/help/videos', async (q, s) => { await H.driverOf(q); ok(s, M.videos); }); sec('get', '/help/about', async (q, s) => { await H.driverOf(q); ok(s, M.about); });

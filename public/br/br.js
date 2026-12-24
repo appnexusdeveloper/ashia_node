@@ -7,7 +7,7 @@
   var $$ = function (s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); };
   var esc = function (v) { return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); };
   var d10 = function (v) { return v ? String(v).slice(0, 10) : '—'; };
-  var dt = function (v) { return v ? String(v).replace('T', ' ').slice(0, 16) : '—'; };
+  var dt = function (v) { return v ? (window.AshiaTime ? window.AshiaTime.fmt(v) : String(v).replace('T', ' ').slice(0, 16)) : '—'; };
   var n2 = function (v) { return v == null || v === '' ? '—' : Number(v).toLocaleString(undefined, { maximumFractionDigits: 2 }); };
   var G = { Active: 'green', Approved: 'green', Achieved: 'green', 'On Track': 'green', Success: 'green', Pending: 'amber', 'Pending Approval': 'amber', 'Under Review': 'amber', 'At Risk': 'amber', Draft: '', Suspended: 'red', Rejected: 'red', Missed: 'red', Behind: 'red', Inactive: 'red', 'Permanently Closed': 'red', 'Temporarily Closed': 'amber', Transferred: 'blue', Ended: '', Disabled: 'red', 'Not Started': 'blue' };
   var pill = function (s) { return '<span class="fp-pill ' + (G[s] || '') + '">' + esc(s || '—') + '</span>'; };

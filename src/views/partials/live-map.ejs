@@ -34,17 +34,18 @@
     vs.forEach(function (v) {
       n[v.state] = (n[v.state] || 0) + 1;
       if (v.lat == null || v.lng == null) return;
-      var ll = [v.lat, v.lng]; b.push(ll); allp.push(ll); var active = !!(v.trip_id || v.booking_id) && v.state !== 'offline'; if (active) trips.push(ll); if (v.state !== 'offline') live.push(ll); var id = String(v.vehicle_id || v.plate); seen[id] = 1;
+      var off = v.state === 'offline'; var ll = [v.lat, v.lng]; b.push(ll); allp.push(ll); var active = !!(v.trip_id || v.booking_id) && v.state !== 'offline'; if (active) trips.push(ll); if (v.state !== 'offline') live.push(ll); var id = String(v.vehicle_id || v.plate); seen[id] = 1;
       var eta = v.eta && (v.eta.minutes != null ? Math.round(v.eta.minutes) + ' min' : (v.eta.eta_at || v.eta.at || ''));
       var html = '<b>' + esc(v.plate) + '</b> · ' + esc(v.state) + '<br>' + esc(v.transporter) + (v.driver ? '<br>Driver: ' + esc(v.driver.name) : '') +
           (v.speed != null ? '<br>Speed: ' + Math.round(v.speed) + ' km/h' : '') + (v.booking_id ? '<br>Booking #' + esc(v.booking_id) : '') +
           (v.next_checkpoint ? '<br>Next: ' + esc(v.next_checkpoint.kind) + ' ' + esc(v.next_checkpoint.name) : '') + (eta ? '<br>ETA: ' + esc(eta) : '') +
           (v.route && v.route.distance_km != null ? '<br>Remaining: ' + v.route.distance_km + ' km' + (v.route.minutes != null ? ' · ' + Math.floor(v.route.minutes / 60) + ' h ' + (v.route.minutes % 60) + ' min' : '') : '') +
           '<br><span style="color:#64748b">' + (off ? 'Last seen ' + esc(v.updated_at ? new Date(v.updated_at).toLocaleString() : 'never') + ' (signal lost)' : 'Updated ' + esc(v.updated_at ? new Date(v.updated_at).toLocaleTimeString() : 'never')) + '</span>';
-      var off = v.state === 'offline'; var st = { radius: 10, color: '#fff', weight: 3, fillColor: COLORS[v.state] || COLORS.offline, fillOpacity: off ? 0.45 : 1, opacity: off ? 0.6 : 1 };
+      var st = { radius: active && !off ? 11 : 9, color: '#fff', weight: 3, fillColor: COLORS[v.state] || COLORS.offline, fillOpacity: off ? 0.45 : 1, opacity: off ? 0.6 : 1 };
       var m = marks[id];
-      if (m) { m.setStyle(st); m.setPopupContent(html); glide(m, ll); } else { m = marks[id] = L.circleMarker(ll, st).bindPopup(html); }
+      if (m) { m.setStyle(st); m.setPopupContent(html); glide(m, ll); } else { m = marks[id] = L.circleMarker(ll, st).bindPopup(html); if (active && !off) m.bindTooltip(esc(v.plate), { permanent: true, direction: 'top', offset: [0, -12] }); }
       m.addTo(map); if (v.state === 'moving' && m._path) m._path.classList.add('lm-pulse'); else if (m._path) m._path.classList.remove('lm-pulse');
+      if (off) return;   // offline: greyed dot only (click it for "last seen"); no route, no pins, not part of the zoom
       if (v.pickup && v.pickup.lat != null) pin(v.pickup, '#E5484D', 'Pickup · ' + v.plate).addTo(layer);
       if (v.delivery && v.delivery.lat != null) pin(v.delivery, '#1765C0', 'Delivery · ' + v.plate).addTo(layer);
       var pts = v.route && v.route.polyline ? decode(v.route.polyline) : null;
@@ -57,6 +58,7 @@
     window.__lmAll = allp.concat(pins); window.__lmTrips = trips.concat(pins);
     var fit = trips.length ? trips.concat(pins) : (live.length ? live : allp.concat(pins)); window.__lmFit = fit;
     if (fit.length && !fitted) { fitted = true; doFit(); setTimeout(doFit, 600); setTimeout(doFit, 2000); }
+    if (trips.length && !window.__lmTripFit) { window.__lmTripFit = true; if (!window.__lmUser) { doFit(); setTimeout(doFit, 400); } }   // a live trip appeared after the page loaded: zoom to it
     statusEl.textContent = vs.length ? (n.moving + ' moving · ' + n.idle + ' idle · ' + n.offline + ' offline — updated ' + new Date(at).toLocaleTimeString()) : 'No vehicles with a GPS position yet.';
   }
   function poll() {
@@ -65,6 +67,47 @@
       .then(function (j) { render(j.data.vehicles || [], j.data.server_time); })
       .catch(function (e) { statusEl.textContent = 'Live positions unavailable (' + e.message + '). Retrying…'; });
   }
+  window.__lmPoll = poll;
+  // ---- Manual trip control (demo / QA): move the selected trip's truck along its route by hand ----
+  var CSRF = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
+  var Drive = L.Control.extend({ options: { position: 'bottomleft' }, onAdd: function () {
+    var d = L.DomUtil.create('div', 'leaflet-bar'); d.style.cssText = 'background:#fff;padding:10px 12px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,.25);font:600 12px system-ui,sans-serif;color:#202B3C;min-width:300px;display:none';
+    d.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px"><b style="color:#123B78">Manual trip control</b><span id="dd-note" style="font-weight:600;color:#64748b"></span></div>' +
+      '<select id="dd-trip" style="width:100%;padding:5px;border:1px solid #cbd5e1;border-radius:6px;margin-bottom:6px"></select>' +
+      '<div style="height:8px;background:#e2e8f0;border-radius:6px;overflow:hidden"><div id="dd-bar" style="height:100%;width:0;background:#22A559;transition:width .4s"></div></div>' +
+      '<div id="dd-prog" style="margin:4px 0 8px;color:#475569">&nbsp;</div>' +
+      '<div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap"><button type="button" data-a="start" title="Back to start">\u23EE</button><button type="button" data-a="back">\u25C0 Back</button><button type="button" data-a="forward" style="background:#1765C0;color:#fff">Forward \u25B6</button><button type="button" data-a="end" title="Jump to destination">\u23ED</button>' +
+      '<select id="dd-km" style="padding:4px;border:1px solid #cbd5e1;border-radius:6px"><option>5</option><option selected>10</option><option>25</option><option>50</option></select><span>km</span></div>' +
+      '<div id="dd-msg" style="margin-top:6px;color:#b91c1c"></div>';
+    d.querySelectorAll('button').forEach(function (b) { if (!b.style.background) b.style.background = '#f1f5f9'; b.style.cssText += ';border:1px solid #cbd5e1;border-radius:6px;padding:5px 9px;font-weight:700;font-size:12px;cursor:pointer'; });
+    L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d); return d; } });
+  var drive = new Drive(); map.addControl(drive); var dEl = drive.getContainer(); var dTrips = [], busy = false;
+  function $d(id) { return dEl.querySelector('#' + id); }
+  function dShow() {
+    var t = dTrips.filter(function (x) { return String(x.shipment_id) === $d('dd-trip').value; })[0]; if (!t) return;
+    $d('dd-bar').style.width = (t.percent || 0) + '%'; $d('dd-prog').textContent = t.plate + ' \u00B7 ' + t.km + ' / ' + t.total_km + ' km (' + (t.percent || 0) + '%)' + (t.destination ? ' \u2192 ' + t.destination : '');
+  }
+  function dLoad() {
+    fetch('/admin/smart-alert-api/demo/trips', { credentials: 'same-origin', headers: { Accept: 'application/json' } }).then(function (r) { return r.json(); }).then(function (j) {
+      if (!j.success || !j.data.length) { dEl.style.display = j.success ? 'none' : 'none'; return; }
+      var cur = $d('dd-trip').value; dTrips = j.data; dEl.style.display = '';
+      $d('dd-trip').innerHTML = dTrips.map(function (x) { return '<option value="' + x.shipment_id + '">' + esc(x.number) + ' \u00B7 ' + esc(x.plate) + ' \u00B7 booking #' + esc(x.booking_id) + '</option>'; }).join('');
+      if (cur && dTrips.some(function (x) { return String(x.shipment_id) === cur; })) $d('dd-trip').value = cur; dShow();
+    }).catch(function () {});
+  }
+  function dMove(action) {
+    var id = $d('dd-trip').value; if (!id || busy) return; busy = true; $d('dd-msg').textContent = ''; $d('dd-note').textContent = 'moving\u2026';
+    fetch('/admin/smart-alert-api/demo/trips/' + id + '/move', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-CSRF-TOKEN': CSRF }, body: JSON.stringify({ action: action, km: Number($d('dd-km').value) }) })
+      .then(function (r) { return r.json(); }).then(function (j) {
+        if (!j.success) throw new Error(j.message || 'Could not move the trip.');
+        dTrips.forEach(function (x) { if (x.shipment_id === j.data.shipment_id) { x.km = j.data.km; x.total_km = j.data.total_km; x.percent = j.data.percent; } }); dShow();
+        $d('dd-note').textContent = j.data.percent >= 100 ? 'arrived' : ''; window.__lmUser = false; poll(); setTimeout(poll, 1500);
+      }).catch(function (e) { $d('dd-msg').textContent = e.message; $d('dd-note').textContent = ''; }).then(function () { busy = false; });
+  }
+  dEl.addEventListener('click', function (e) { var b = e.target.closest && e.target.closest('button[data-a]'); if (b) dMove(b.getAttribute('data-a')); });
+  dEl.addEventListener('change', function (e) { if (e.target.id === 'dd-trip') dShow(); });
+  dLoad(); setInterval(dLoad, 30000);
+  // (the server keeps the truck reporting between clicks and pins the phone's own GPS to the demo spot, so every app shows the same position)
   poll(); var t = setInterval(poll, 5000);
   document.addEventListener('visibilitychange', function () { if (!document.hidden) poll(); });
 })();

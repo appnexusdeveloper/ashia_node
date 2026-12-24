@@ -54,7 +54,7 @@ async function createOtp(login, purpose) {
     { replacements: { l: login, p: purpose, h: T.sha(code), e: plus(600), n: now() } });
   console.log(`[otp] ${purpose} code for ${login}: ${code}`);
   if (send.includes('@') && !send.endsWith('@phone.ashia.local')) require('../../utils/mailer').send({ to: login, subject: 'Your ASHIA verification code', text: `Your verification code is ${code}. It expires in 10 minutes.` }).catch(() => {});
-  if (!send.includes('@') && process.env.SMS_GATEWAY_URL) require('../../services/Sms').send(send, `Your ASHIA verification code is ${code}. It expires in 10 minutes.`).catch(() => {});   // SMS gateway when configured; otherwise logged as Failed in message_log
+  if (!send.includes('@') && process.env.SMS_GATEWAY_URL && purpose !== 'delivery') require('../../services/Sms').send(send, `Your ASHIA verification code is ${code}. It expires in 10 minutes.`).catch(() => {});   // SMS gateway when configured; otherwise logged as Failed in message_log
   return code;
 }
 async function checkOtp(login, purpose, code) {

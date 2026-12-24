@@ -37,7 +37,7 @@ const root = document.getElementById('ix-app'); const TOKEN = root.dataset.token
 const BASE = '/admin/international'; const API = '/admin/api/international-freight';
 const $ = (id) => document.getElementById(id);
 const h = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const dt = (s) => (s ? String(s).replace('T', ' ').slice(0, 16) : '—');
+const dt = (s) => (s ? (window.AshiaTime ? window.AshiaTime.fmt(s) : String(s).replace('T', ' ').slice(0, 16)) : '—');
 const PILL = { green: /cleared|completed|active|approved|verified|delivered|operational|in service|handed over|passed|released|arrived|unloaded/i, red: /rejected|failed|delayed|suspended|closed|cancel|out of service|inactive/i, amber: /pending|hold|inspection|review|required|upcoming|draft|submitted|congested|restricted|booked|planned|approaching/i, blue: /transit|departed|loaded|progress|allocated|accepted|handling|active/i };
 const pill = (s) => (s == null || s === '' ? '—' : `<span class="pill ${PILL.red.test(s) ? 'p-red' : PILL.green.test(s) ? 'p-green' : PILL.amber.test(s) ? 'p-amber' : PILL.blue.test(s) ? 'p-blue' : 'p-grey'}">${h(s)}</span>`);
 let META = null; const OPTS = {};

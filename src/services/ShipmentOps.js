@@ -403,7 +403,7 @@ S.simulatePosition = async (id, b, c) => {
     const s = await mustShip(id, t); if (['Draft', ...TERMINAL].includes(norm(s.status))) throw err(409, `Shipment is ${s.status}.`);
     const d = await one('SELECT id, driver_id FROM dispatches WHERE shipment_id = :i ORDER BY id DESC', { i: s.id }, t);
     if (!d) throw err(409, 'This shipment has no dispatch yet, so there is no driver to send a position for.');
-    const data = JSON.stringify({ lat: g.latitude, lng: g.longitude, speed, accuracy: b.accuracy == null || b.accuracy === '' ? 10 : Number(b.accuracy), recorded_at: at.toISOString(), simulated: true });
+    const data = JSON.stringify({ lat: g.latitude, lng: g.longitude, speed, accuracy: b.accuracy == null || b.accuracy === '' ? 10 : Number(b.accuracy), ...(b.heading != null && b.heading !== '' && Number.isFinite(Number(b.heading)) ? { heading: Math.round(Number(b.heading)) } : {}), recorded_at: at.toISOString(), simulated: true });
     await run("INSERT INTO driver_records (driver_id, dispatch_id, kind, status, data, created_at, updated_at) VALUES (:dr,:d,'location','synced',:data,:n,:n)", { dr: d.driver_id || s.driver_id || null, d: d.id, data, n: now() }, t);
     await track(t, s.id, 'GPS Position', c, { latitude: g.latitude, longitude: g.longitude, description: 'Simulated position (QA)', source: 'Simulated', at });
     if (!s.last_tracked_at || new Date(s.last_tracked_at) <= at) await run('UPDATE shipments SET current_location = :l, last_tracked_at = :at WHERE id = :id', { l: `${g.latitude.toFixed(5)}, ${g.longitude.toFixed(5)}`, at, id: s.id }, t);

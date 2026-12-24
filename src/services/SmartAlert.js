@@ -82,11 +82,74 @@ function locationOf(tr, cfg) {
   if (cfg.allow_base_fallback && validCoord(bLa, bLo)) return { lat: bLa, lng: bLo, source: 'base', at: tr.live_updated_at || null };
   return null;
 }
+// ── vehicle fit (bidding): road-pricing classes ("Truck 14 ft") are not fleet types ("Rigid truck"), so both are mapped to a family and compared by family, then by capacity
+const FAMILY_RANK = { light: 1, rigid: 2, heavy: 3 };
+/** light (pickup / van / Tata Ace) | rigid (truck 14-19 ft, box, flatbed, tipper) | heavy (multi-axle, semi-trailer, articulated) | special (tanker, reefer) | null = cannot tell. */
+function vehicleFamily(text) {
+  const t = String(text || '').toLowerCase(); if (!t.trim()) return null;
+  if (/tank|reefer|refriger|cold chain/.test(t)) return 'special';
+  if (/semi|trailer|articulat|multi.?axle|prime mover|tractor|container carrier|heavy goods/.test(t)) return 'heavy';
+  if (/pick.?up|\bvan\b|mini|tempo|\bace\b|light|lcv|3.?wheel/.test(t)) return 'light';
+  if (/truck|lorry|rigid|tipper|dump|flat.?bed|\bbox\b|canter|container|goods/.test(t)) return 'rigid';
+  return null;
+}
+/** Family of the REQUESTED type. Falls back to the road-pricing class capacity (rp_vehicle_classes) when the label gives no hint; null = no mapping, so only capacity is compared. */
+async function requestedFamily(label, t) {
+  const f = vehicleFamily(label); if (f) return f;
+  try {
+    const c = await one('SELECT capacity_kg FROM rp_vehicle_classes WHERE LOWER(name) = :n OR LOWER(code) = :n', { n: String(label).toLowerCase() }, t);
+    const kg = c ? Number(c.capacity_kg) : 0; if (kg > 0) return kg <= 1500 ? 'light' : kg <= 10000 ? 'rigid' : 'heavy';
+  } catch (e) { /* road pricing not installed */ }
+  return null;
+}
+/** "5 t", "5000 kg", "10t" -> kg (0 when unknown). */
+function capacityKg(v) {
+  const x = Number(v.payload_kg) > 0 ? Number(v.payload_kg) : (Number(v.max_load_kg) > 0 ? Number(v.max_load_kg) : 0); if (x) return x;
+  const m = /([\d.,]+)\s*(kg|kgs|t|ton|tons|tonne|tonnes)?/i.exec(String(v.capacity || '')); if (!m) return 0;
+  const n = Number(m[1].replace(/,/g, '')); if (!(n > 0)) return 0; return /^(t|ton|tons|tonne|tonnes)$/i.test(m[2] || '') ? n * 1000 : (m[2] ? n : (n <= 100 ? n * 1000 : n));
+}
+const kgText = (n) => `${Math.round(n).toLocaleString('en-US')} kg`;
+const VEHICLE_REASON_RANK = { no_vehicle: 0, vehicle_not_verified: 1, vehicle_unavailable: 2, vehicle_documents_expired: 3, vehicle_scheduled_elsewhere: 4, vehicle_capacity_too_small: 5, vehicle_type_mismatch: 6 };
+/** Bidding: does the transporter have at least one verified, available vehicle with valid documents that fits the bid (type family + capacity)? Returns { code, detail } or null. When no vehicle fits, the reason is the one of the vehicle that came closest. */
+async function vehicleGateDetail(transporterId, req, t) {
+  const vs = await q("SELECT id, plate, type, category, capacity, status, verification_status, payload_kg, max_load_kg, insurance_expiry, fitness_expiry, permit_expiry FROM vehicles WHERE transporter_id = :t AND deleted_at IS NULL", { t: transporterId }, t);
+  const today = new Date(); today.setHours(0, 0, 0, 0); const expired = (d) => d && new Date(d).getTime() < today.getTime();
+  const wantFam = req.vehicle_type ? await requestedFamily(req.vehicle_type, t) : null; const want = req.vehicle_type ? String(req.vehicle_type).toLowerCase() : '';
+  let best = { code: 'no_vehicle', detail: 'The transporter has no vehicle registered.' };
+  const miss = (code, v, detail) => { if (VEHICLE_REASON_RANK[code] >= VEHICLE_REASON_RANK[best.code]) best = { code, detail: `${v.plate || 'Vehicle #' + v.id} (${v.type || 'type not set'}): ${detail}`.slice(0, 250) }; };
+  for (const v of vs) {
+    if (v.verification_status && v.verification_status !== 'Verified') { miss('vehicle_not_verified', v, `vehicle is ${String(v.verification_status).toLowerCase()}, not verified.`); continue; }
+    if (v.status && !['Available', 'Active'].includes(v.status)) { miss('vehicle_unavailable', v, `vehicle is ${String(v.status).toLowerCase()}, not available.`); continue; }
+    if (expired(v.insurance_expiry) || expired(v.fitness_expiry) || expired(v.permit_expiry)) { miss('vehicle_documents_expired', v, `${expired(v.insurance_expiry) ? 'insurance' : expired(v.fitness_expiry) ? 'fitness certificate' : 'permit'} has expired.`); continue; }
+    if (req.pickup_date) {   // schedule compatibility: the vehicle must not already be committed to another trip on the same pickup day
+      const day = String(new Date(req.pickup_date).toISOString()).slice(0, 10);
+      const busy = (await q("SELECT b.pickup_date FROM booking_offers o JOIN bookings b ON b.id = o.booking_id WHERE o.vehicle_id = :v AND o.booking_id <> :b AND o.booking_status NOT IN ('DELIVERED','COMPLETED','CANCELLED')", { v: v.id, b: req.booking_id || 0 }, t)).some((x) => x.pickup_date && String(new Date(x.pickup_date).toISOString()).slice(0, 10) === day);
+      if (busy) { miss('vehicle_scheduled_elsewhere', v, `already committed to another trip on ${day}.`); continue; }
+    }
+    const cap = capacityKg(v);
+    if (req.min_capacity_kg > 0 && cap > 0 && cap < req.min_capacity_kg) { miss('vehicle_capacity_too_small', v, `capacity ${kgText(cap)} is below the ${kgText(req.min_capacity_kg)} required.`); continue; }
+    if (req.vehicle_type) {
+      const have = `${v.type || ''} ${v.category || ''}`.toLowerCase();
+      const literal = have.trim() && (have.includes(want) || want.includes(String(v.type || '').toLowerCase()) && String(v.type || '').trim());
+      if (!literal && wantFam) {   // no literal match: compare families. An unmapped fleet type (vf = null) is judged on capacity alone, which already passed above.
+        const vf = vehicleFamily(v.type) || vehicleFamily(v.category);
+        const fits = vf && vf !== 'special' && wantFam !== 'special' && FAMILY_RANK[vf] >= FAMILY_RANK[wantFam] && FAMILY_RANK[vf] <= FAMILY_RANK[wantFam] + 1;
+        if (vf && !fits) { miss('vehicle_type_mismatch', v, `${v.type || v.category} (${vf}) does not fit the requested ${req.vehicle_type} (${wantFam}).`); continue; }
+      }
+    }
+    return null;
+  }
+  return best;
+}
+async function vehicleGate(transporterId, req, t) { const g = await vehicleGateDetail(transporterId, req, t); return g ? g.code : null; }
+/** Human text for every exclusion code (shown on the admin bid card). */
+const EXCLUSION_LABELS = { inactive: 'Transporter is not active', not_approved: 'Transporter KYC is not approved', opted_out: 'Transporter switched booking alerts off', no_valid_location: 'No valid live or base location', outside_radius: 'Outside the bid radius', no_vehicle: 'No vehicle registered', vehicle_not_verified: 'Vehicle documents not verified', vehicle_unavailable: 'Vehicle not available', vehicle_documents_expired: 'Vehicle documents expired', vehicle_scheduled_elsewhere: 'Vehicle busy on the pickup date', vehicle_capacity_too_small: 'Vehicle capacity too small', vehicle_type_mismatch: 'Vehicle type does not fit' };
+const EXCLUSION_GROUP = { inactive: 'documents', not_approved: 'documents', opted_out: 'location', no_valid_location: 'location', outside_radius: 'location', no_vehicle: 'type', vehicle_not_verified: 'documents', vehicle_unavailable: 'schedule', vehicle_documents_expired: 'documents', vehicle_scheduled_elsewhere: 'schedule', vehicle_capacity_too_small: 'capacity', vehicle_type_mismatch: 'type' };
 /** Evaluate every transporter against the pickup point. Eligible when active, approved, not opted out, valid location and distance <= radius (inclusive). */
 async function evaluate(point, radiusKm, cfg, t) {
   const trs = await q('SELECT * FROM transporters WHERE deleted_at IS NULL', {}, t); const out = [];
   for (const tr of trs) {
-    const row = { transporter_id: tr.id, name: tr.name, distance_km: null, location_source: null, location_updated_at: null, eligible: false, exclusion_reason: null };
+    const row = { transporter_id: tr.id, name: tr.name, distance_km: null, location_source: null, location_updated_at: null, eligible: false, exclusion_reason: null, exclusion_detail: null };
     if (tr.status !== 'Active') row.exclusion_reason = 'inactive';
     else if (tr.kyc_status && tr.kyc_status !== 'Approved') row.exclusion_reason = 'not_approved';
     else if (tr.alerts_opt_out === true || tr.alerts_opt_out === 1 || tr.alerts_opt_out === '1') row.exclusion_reason = 'opted_out';
@@ -96,9 +159,11 @@ async function evaluate(point, radiusKm, cfg, t) {
       else {
         row.location_source = loc.source; row.location_updated_at = loc.at;
         row.distance_km = Math.round(distanceKm(point.lat, point.lng, loc.lat, loc.lng) * 1000) / 1000;
-        if (row.distance_km <= radiusKm) row.eligible = true; else row.exclusion_reason = 'outside_radius';
+        if (row.distance_km <= radiusKm) row.eligible = true; else { row.exclusion_reason = 'outside_radius'; row.exclusion_detail = `${Math.round(row.distance_km * 10) / 10} km from the pickup, radius is ${radiusKm} km.`; }
+        if (row.eligible && cfg.vehicleReq) { const why = await vehicleGateDetail(tr.id, cfg.vehicleReq, t); if (why) { row.eligible = false; row.exclusion_reason = why.code; row.exclusion_detail = why.detail; } }
       }
     }
+    if (!row.eligible && !row.exclusion_detail) row.exclusion_detail = EXCLUSION_LABELS[row.exclusion_reason] || null;
     out.push(row);
   }
   return out.sort((a, b) => (a.distance_km ?? 1e9) - (b.distance_km ?? 1e9));
@@ -134,6 +199,13 @@ const notifyRecipients = async (distId, booking, point, title, body) => {
   }
   return sent;
 };
+/** booking_distribution_recipients.exclusion_detail comes from migration 000147; without it the code-only reason is still stored. */
+let _detailCol = null;
+async function hasDetailCol() {
+  if (_detailCol === true) return true;
+  try { await q('SELECT exclusion_detail FROM booking_distribution_recipients WHERE 1 = 0'); _detailCol = true; } catch (e) { _detailCol = false; }
+  return _detailCol;
+}
 /** Create a distribution (idempotent per booking unless `redistribute`). Runs after the approval has committed. */
 async function distribute(bookingId, opts, ctx) {
   opts = opts || {}; const b = await bookingOf(bookingId); const cfg = await settings(); const point = await pickupPoint(bookingId);
@@ -142,30 +214,33 @@ async function distribute(bookingId, opts, ctx) {
   if (!point) throw err(422, 'The booking has no valid pickup coordinates.', { pickup: 'Pickup latitude/longitude required.' });
   const radius = opts.radius_km ? Number(opts.radius_km) : cfg.radius_km; if (!(radius > 0)) throw err(422, 'Invalid radius.');
   const hours = opts.quote_hours ? Number(opts.quote_hours) : cfg.quote_hours; const deadline = new Date(Date.now() + hours * 3600000);
+  if (opts.vehicle_req) cfg.vehicleReq = opts.vehicle_req;
   const rows = await evaluate(point, radius, cfg); const eligible = rows.filter((r) => r.eligible);
   const seq = existing ? Number(existing.seq) + 1 : 1;
   const prior = {}; if (existing) for (const x of await q('SELECT transporter_id, status FROM booking_distribution_recipients WHERE booking_id = :b AND eligible = :y', { b: bookingId, y: true })) { if (!prior[x.transporter_id] || x.status === 'QUOTED') prior[x.transporter_id] = x.status; }
   const dist = await sequelize.transaction(async (t) => {
     await run('INSERT INTO booking_distributions (booking_id, seq, radius_km, pickup_lat, pickup_lng, status, matched_count, quote_deadline, trigger_type, note, created_by, started_at, created_at, updated_at) VALUES (:b,:s,:r,:la,:lo,:st,:m,:dl,:tr,:no,:u,:n,:n,:n)',
-      { b: bookingId, s: seq, r: radius, la: point.lat, lo: point.lng, st: 'MATCHING', m: eligible.length, dl: deadline, tr: opts.redistribute ? 'redistribute' : 'approval', no: opts.note ? String(opts.note).slice(0, 255) : null, u: ctx && ctx.user ? ctx.user.id : null, n: now() }, t);
+      { b: bookingId, s: seq, r: radius, la: point.lat, lo: point.lng, st: 'MATCHING', m: eligible.length, dl: deadline, tr: opts.bid_id ? 'bid' : opts.redistribute ? 'redistribute' : 'approval', no: opts.note ? String(opts.note).slice(0, 255) : null, u: ctx && ctx.user ? ctx.user.id : null, n: now() }, t);
     const d = await one('SELECT * FROM booking_distributions WHERE booking_id = :b AND seq = :s', { b: bookingId, s: seq }, t);
+    if (opts.bid_id) await run('UPDATE booking_distributions SET bid_id = :x WHERE id = :id', { x: opts.bid_id, id: d.id }, t);
+    const withDetail = await hasDetailCol();
     for (const r of rows) {
-      await run('INSERT INTO booking_distribution_recipients (distribution_id, booking_id, transporter_id, distance_km, location_source, location_updated_at, eligible, exclusion_reason, status, created_at, updated_at) VALUES (:d,:b,:tr,:km,:src,:at,:el,:why,:st,:n,:n)',
-        { d: d.id, b: bookingId, tr: r.transporter_id, km: r.distance_km, src: r.location_source, at: r.location_updated_at, el: r.eligible, why: r.exclusion_reason, st: r.eligible ? (prior[r.transporter_id] && prior[r.transporter_id] !== 'CANCELLED' && prior[r.transporter_id] !== 'EXPIRED' ? prior[r.transporter_id] : 'CREATED') : 'CANCELLED', n: now() }, t);
+      await run(`INSERT INTO booking_distribution_recipients (distribution_id, booking_id, transporter_id, distance_km, location_source, location_updated_at, eligible, exclusion_reason,${withDetail ? ' exclusion_detail,' : ''} status, created_at, updated_at) VALUES (:d,:b,:tr,:km,:src,:at,:el,:why,${withDetail ? ':wd,' : ''}:st,:n,:n)`,
+        { d: d.id, b: bookingId, tr: r.transporter_id, km: r.distance_km, src: r.location_source, at: r.location_updated_at, el: r.eligible, why: r.exclusion_reason, wd: r.exclusion_detail ? String(r.exclusion_detail).slice(0, 255) : null, st: r.eligible ? (prior[r.transporter_id] && prior[r.transporter_id] !== 'CANCELLED' && prior[r.transporter_id] !== 'EXPIRED' ? prior[r.transporter_id] : 'CREATED') : 'CANCELLED', n: now() }, t);
     }
     return d;
   });
   if (!eligible.length) {
     await run("UPDATE booking_distributions SET status = 'COMPLETED', completed_at = :n, note = COALESCE(note, 'No transporter inside the radius - expand radius or add transporters manually.') WHERE id = :id", { n: now(), id: dist.id });
     notifyAdmins('No transporter in radius', `No eligible transporter within ${radius} km of the pickup. Expand the radius or add transporters manually.`, bookingId);
-    return { distribution: await one('SELECT * FROM booking_distributions WHERE id = :id', { id: dist.id }), zero_matches: true, eligible: 0 };
+    return { distribution: await one('SELECT * FROM booking_distributions WHERE id = :id', { id: dist.id }), zero_matches: true, eligible: 0, excluded: rows.filter((r) => !r.eligible) };
   }
-  const sent = await notifyRecipients(dist.id, b, point, 'New goods booking available', `A booking from ${b.origin} to ${b.destination} is available near your operating location. Open the app to review and submit a quotation.`);
+  const sent = await notifyRecipients(dist.id, b, point, opts.bid_id ? 'New transport bid' : 'New goods booking available', opts.bid_id ? `New bid: ${b.origin} to ${b.destination}${b.pickup_date ? ', pickup ' + String(b.pickup_date).slice(0, 10) : ''}. Open the app to review it and submit your quotation before the deadline.` : `A booking from ${b.origin} to ${b.destination} is available near your operating location. Open the app to review and submit a quotation.`);
   const status = sent === eligible.length ? 'COMPLETED' : sent ? 'PARTIALLY_FAILED' : 'PARTIALLY_FAILED';
   await run('UPDATE booking_distributions SET status = :s, notified_count = :c, completed_at = :n, updated_at = :n WHERE id = :id', { s: status, c: sent, n: now(), id: dist.id });
   if (!(await one('SELECT id FROM booking_offers WHERE booking_id = :b', { b: bookingId }))) await run("INSERT INTO booking_offers (booking_id, transporter_id, customer_price, transporter_payout, margin_amount, margin_pct, booking_status, customer_status, created_at, updated_at) VALUES (:b,0,0,0,0,0,'WAITING_FOR_QUOTATIONS','NONE',:n,:n)", { b: bookingId, n: now() });
   await run("UPDATE booking_offers SET booking_status = 'WAITING_FOR_QUOTATIONS' WHERE booking_id = :b AND customer_status = 'NONE'", { b: bookingId });
-  return { distribution: await one('SELECT * FROM booking_distributions WHERE id = :id', { id: dist.id }), eligible: eligible.length, notified: sent };
+  return { distribution: await one('SELECT * FROM booking_distributions WHERE id = :id', { id: dist.id }), eligible: eligible.length, notified: sent, excluded: rows.filter((r) => !r.eligible) };
 }
 async function distributionOf(bookingId) {
   await bookingOf(bookingId);
@@ -209,15 +284,16 @@ async function routeKm(bookingId) {
 const deadlineText = (v) => (v ? new Date(v).toUTCString().replace(' GMT', ' UTC') : null);
 async function availableFor(transporterId, query) {
   const st = query && query.status ? String(query.status).toUpperCase() : null;
-  const rows = await q("SELECT r.id notification_id, r.booking_id, r.distance_km, r.status, d.quote_deadline, b.origin pickup_city, b.destination destination_city, b.service goods_type, b.pickup_date, b.currency booking_currency, (SELECT amount FROM smart_quotations sq WHERE sq.booking_id = r.booking_id AND sq.transporter_id = r.transporter_id) my_quotation_amount FROM booking_distribution_recipients r JOIN booking_distributions d ON d.id = r.distribution_id AND d.seq = (SELECT MAX(seq) FROM booking_distributions WHERE booking_id = r.booking_id) JOIN bookings b ON b.id = r.booking_id WHERE r.transporter_id = :t AND r.eligible = :yes AND r.status NOT IN ('CANCELLED','NOT_SELECTED','TAKEN') ORDER BY r.id DESC", { t: transporterId, yes: true });
+  const rows = await q("SELECT r.id notification_id, r.booking_id, b.number booking_number, r.distance_km, r.status, d.quote_deadline, b.origin pickup_city, b.destination destination_city, b.service goods_type, b.pickup_date, b.currency booking_currency, (SELECT amount FROM smart_quotations sq WHERE sq.booking_id = r.booking_id AND sq.transporter_id = r.transporter_id) my_quotation_amount FROM booking_distribution_recipients r JOIN booking_distributions d ON d.id = r.distribution_id AND d.seq = (SELECT MAX(seq) FROM booking_distributions WHERE booking_id = r.booking_id) JOIN bookings b ON b.id = r.booking_id WHERE r.transporter_id = :t AND r.eligible = :yes AND (r.status NOT IN ('CANCELLED','NOT_SELECTED','TAKEN') OR (r.status = 'NOT_SELECTED' AND d.bid_id IS NOT NULL)) ORDER BY r.id DESC", { t: transporterId, yes: true });
   // 176: once ASHIA has chosen, the list must say so: SELECTED / CONFIRMED / ... for the winner (with its own payout, never the customer price), CLOSED for the others
   const offers = await offersByBooking(rows.map((x) => x.booking_id)); const mine = {};
   for (const x of rows) { const o = offers[x.booking_id]; if (o && o.transporter_id && String(o.transporter_id) === String(transporterId)) { const po = await one('SELECT transporter_payout, currency, accepted_at, updated_at FROM booking_offers WHERE booking_id = :b', { b: x.booking_id }); mine[x.booking_id] = { o, po }; } }
   const out = await Promise.all(rows.map(async (x) => {
     const o = offers[x.booking_id]; const m = mine[x.booking_id]; let status = x.status; let awarded = false;
-    if (m) { awarded = true; status = ['WAITING_FOR_CUSTOMER_ACCEPTANCE', 'WAITING_FOR_PAYMENT'].includes(o.booking_status) ? 'SELECTED' : o.booking_status; }
-    else if (o && o.transporter_id && !['EXPIRED', 'CANCELLED'].includes(x.status)) status = 'CLOSED';
-    return { ...x, status, awarded, booking_status: m ? o.booking_status : null, payment_status: m ? o.payment_status : null, my_payout: m ? (Number(m.po.transporter_payout) > 0 ? Number(m.po.transporter_payout) : (x.my_quotation_amount == null ? null : Number(x.my_quotation_amount))) : null, currency: m ? (m.po.currency || x.booking_currency || null) : null, awarded_at: m ? (m.po.accepted_at || m.po.updated_at || null) : null, my_quotation_amount: x.my_quotation_amount == null ? null : Number(x.my_quotation_amount),
+    if (m) { awarded = true; status = ['WAITING_FOR_CUSTOMER_ACCEPTANCE', 'WAITING_FOR_PAYMENT', 'TRANSPORTER_ASSIGNED'].includes(o.booking_status) ? 'SELECTED' : o.booking_status; }
+    else if (o && o.transporter_id && !['EXPIRED', 'CANCELLED', 'NOT_SELECTED'].includes(x.status)) status = 'CLOSED';
+    else status = await require('./Bidding').alertStatus(transporterId, x.booking_id, status);   // bid flow: WITHDRAWN / BID_CLOSED
+    return { ...x, status, awarded, booking_status: m ? o.booking_status : null, payment_status: m ? o.payment_status : null, my_payout: m ? (Number(m.po.transporter_payout) > 0 ? Number(m.po.transporter_payout) : (x.my_quotation_amount == null ? null : Number(x.my_quotation_amount))) : null, currency: m ? (m.po.currency || x.booking_currency || null) : (x.booking_currency || null), awarded_at: m ? (m.po.accepted_at || m.po.updated_at || null) : null, my_quotation_amount: x.my_quotation_amount == null ? null : Number(x.my_quotation_amount),
       distance_km: x.distance_km == null ? null : Math.round(Number(x.distance_km) * 100) / 100, distance_from_you_km: x.distance_km == null ? null : Math.round(Number(x.distance_km) * 10) / 10, route_distance_km: await routeKm(x.booking_id), quote_deadline_text: deadlineText(x.quote_deadline), ...(await cargoFacts(x.booking_id)) };
   }));
   // a booking that already has a dispatch offer for this transporter is a Job (DJ-n), not a marketplace alert any more
@@ -227,9 +303,9 @@ async function availableFor(transporterId, query) {
 /** One summary for the transporter app's Home and Loads counters: smart-alert bookings by stage, plus the job list with the agreed payout in the booking's currency (never the customer price). */
 async function partnerSummary(transporterId) {
   const rows = await availableFor(transporterId, {});
-  const bucket = (x) => (x.awarded ? (['DELIVERED', 'COMPLETED'].includes(x.booking_status) ? 'completed' : ['PICKED_UP', 'IN_TRANSIT', 'VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED'].includes(x.booking_status) ? 'in_progress' : (x.booking_status === 'CONFIRMED' ? 'pending' : 'selected')) : (x.status === 'QUOTED' ? 'applied' : (['EXPIRED', 'CLOSED', 'CANCELLED'].includes(x.status) ? 'closed' : 'available')));
+  const bucket = (x) => (x.awarded ? (['DELIVERED', 'COMPLETED'].includes(x.booking_status) ? 'completed' : ['PICKED_UP', 'IN_TRANSIT', 'VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED'].includes(x.booking_status) ? 'in_progress' : (['CONFIRMED', 'TRANSPORTER_ASSIGNED'].includes(x.booking_status) ? 'pending' : 'selected')) : (x.status === 'QUOTED' ? 'applied' : (['EXPIRED', 'CLOSED', 'CANCELLED'].includes(x.status) ? 'closed' : 'available')));
   const counts = { available: 0, applied: 0, selected: 0, pending: 0, in_progress: 0, completed: 0, closed: 0 }; const jobs = [];
-  for (const x of rows) { const b = bucket(x); counts[b]++; if (x.awarded) jobs.push({ booking_id: x.booking_id, stage: b, status: x.booking_status, payment_status: x.payment_status, pickup_city: x.pickup_city, destination_city: x.destination_city, pickup_date: x.pickup_date, agreed_payout: x.my_payout, currency: x.currency, awarded_at: x.awarded_at }); }
+  for (const x of rows) { const b = bucket(x); counts[b]++; if (x.awarded) jobs.push({ booking_id: x.booking_id, booking_number: x.booking_number || null, cargo_description: x.cargo_description || null, delivery_address: x.delivery_address || null, pickup_address: x.pickup_address || null, stage: b, status: x.booking_status, payment_status: x.payment_status, pickup_city: x.pickup_city, destination_city: x.destination_city, pickup_date: x.pickup_date, agreed_payout: x.my_payout, currency: x.currency, awarded_at: x.awarded_at }); }
   // pending = awarded but not yet moving (selected + confirmed); active = in progress. Same split the transporter app uses on Home and My Jobs.
   return { counts: { ...counts, awarded: counts.selected + counts.pending + counts.in_progress + counts.completed, pending_jobs: counts.selected + counts.pending, active_jobs: counts.in_progress }, jobs };
 }
@@ -256,14 +332,16 @@ async function bookingForTransporter(transporterId, bookingId) {
   const pt = (a) => (a && a.latitude != null && a.longitude != null ? { lat: Number(a.latitude), lng: Number(a.longitude) } : null);
   const mine = o && String(o.transporter_id) === String(transporterId);
   const veh = mine && o.vehicle_id ? await one('SELECT id, plate, type FROM vehicles WHERE id = :i', { i: o.vehicle_id }) : null; const drv = mine && o.driver_id ? await one('SELECT id, name, phone FROM drivers WHERE id = :i', { i: o.driver_id }) : null;
-  return { booking_id: Number(bookingId), notification_id: r ? r.id : null, pickup_address: pa.address || b.pickup_address || null, pickup_city: pa.city || b.origin, destination_address: da.address || b.delivery_address || null, destination_city: da.city || b.destination, goods_type: b.service, weight: b.weight_kg == null ? null : Number(b.weight_kg), pickup_date: b.pickup_date, special_instructions: pa.instructions || null,
+  // the awarded transporter reads the trip's own stage (as My Jobs does); the request's "ACCEPTED" stays in request_status
+  const TC = require('./TripControl'); const trip = mine ? await TC.summary(bookingId) : null; const moving = trip && TC.KEY.indexOf(trip.stage) >= TC.KEY.indexOf('assigned');
+  return { booking_id: Number(bookingId), notification_id: r ? r.id : null, pickup_address: pa.address || b.pickup_address || null, pickup_city: pa.city || b.origin, destination_address: da.address || b.delivery_address || null, delivery_address: da.address || b.delivery_address || null, delivery_city: da.city || b.destination, destination_city: da.city || b.destination, goods_type: b.service, weight: b.weight_kg == null ? null : Number(b.weight_kg), pickup_date: b.pickup_date, special_instructions: pa.instructions || null,
     distance_km: r && r.distance_km != null ? Math.round(Number(r.distance_km) * 100) / 100 : null, distance_from_you_km: r && r.distance_km != null ? Math.round(Number(r.distance_km) * 10) / 10 : null, route_distance_km: await routeKm(bookingId), quote_deadline: r ? r.quote_deadline : null, quote_deadline_text: r && r.quote_deadline ? new Date(r.quote_deadline).toUTCString().replace(' GMT', ' UTC') : null,
     cargo_description: cg.description || null, category: cg.category || null, packages: cg.packages == null ? null : Number(cg.packages), volume: cg.volume == null ? (b.volume == null ? null : Number(b.volume)) : Number(cg.volume), fragile: !!cg.fragile, hazardous: !!cg.hazardous,
     pickup_point: pt(pf), delivery_point: pt(df), pickup_time_slot: pf.scheduled_time || null, loading: tr.loading_equipment || cg.loading_requirements || null, unloading: tr.unloading_equipment || cg.unloading_requirements || null,
-    vehicle_hint: tr.vehicle_type || null, services: svc.map((x) => ({ code: x.code, name: x.name })), status: r ? r.status : null,
+    vehicle_hint: tr.vehicle_type || null, services: svc.map((x) => ({ code: x.code, name: x.name })), status: moving ? TC.stageDef(trip.stage).ptr : (r ? r.status : null), request_status: r ? r.status : null,
     my_quotation: mq ? { amount: Number(mq.amount), currency: mq.currency, eta_days: mq.eta_days, terms: mq.terms, status: mq.status, submitted_at: mq.created_at } : null,
     delivered: !!(mine && o && ['DELIVERED', 'COMPLETED'].includes(o.booking_status)), delivered_at: dv && dv.delivered_at ? new Date(dv.delivered_at).toISOString() : null, pod_state: dv ? dv.pod_state : null, pod_state_text: dv ? dv.pod_text : null,
-    selected: !!mine, booking_status: mine ? o.booking_status : (o ? o.booking_status : null), payment_status: mine ? o.payment_status : null, assignment: mine ? { vehicle: veh, driver: drv } : { vehicle: null, driver: null } };
+    ...(trip || {}), selected: !!mine, booking_status: mine ? o.booking_status : (o ? o.booking_status : null), payment_status: mine ? o.payment_status : null, assignment: mine ? { vehicle: veh, driver: drv } : { vehicle: null, driver: null } };
 }
 async function payoutOf(transporterId, bookingId) {
   const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o || String(o.transporter_id) !== String(transporterId)) throw err(404, 'Payout not found.');
@@ -281,24 +359,28 @@ async function markViewed(transporterId, notificationId) {
 }
 /** Transporter submits/updates a quotation for a booking they were alerted about, before the deadline. */
 async function submitQuotation(transporterId, bookingId, b) {
+  const Bid = require('./Bidding'); const bidCtx = await Bid.preSubmit(transporterId, bookingId, b); const bidId = bidCtx ? bidCtx.bid.id : null;
   const r = await one('SELECT r.*, d.quote_deadline, d.status dstatus FROM booking_distribution_recipients r JOIN booking_distributions d ON d.id = r.distribution_id WHERE r.booking_id = :b AND r.transporter_id = :t AND r.eligible = :yes ORDER BY r.id DESC LIMIT 1', { b: bookingId, t: transporterId, yes: true });
   if (!r) throw err(403, 'This booking was not offered to you.');
   { const o2 = await one('SELECT transporter_id FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (['NOT_SELECTED', 'TAKEN'].includes(r.status) || (o2 && Number(o2.transporter_id) > 0 && Number(o2.transporter_id) !== Number(transporterId))) throw err(409, 'Booking already taken'); }
   if (r.status === 'CANCELLED' || r.status === 'EXPIRED') throw err(409, 'This opportunity is closed.');
   if (r.quote_deadline && new Date(r.quote_deadline).getTime() < Date.now()) throw err(409, 'The quotation deadline has passed.');
-  const off = await one('SELECT booking_status FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (off && !['WAITING_FOR_QUOTATIONS', 'WAITING_FOR_ADMIN_PRICING'].includes(off.booking_status)) throw err(409, 'The booking is no longer accepting quotations.');
+  const off = await one('SELECT booking_status FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!bidCtx && off && !['WAITING_FOR_QUOTATIONS', 'WAITING_FOR_ADMIN_PRICING'].includes(off.booking_status)) throw err(409, 'The booking is no longer accepting quotations.');   // bid flow: Bidding.preSubmit already checked the bid is open and before its deadline
   const amount = num(b.amount); if (!(amount > 0)) throw err(422, 'Invalid quotation.', { amount: 'Amount must be greater than zero.' });
   const bk = await bookingOf(bookingId); const bcur = String(bk.currency || 'XAF').toUpperCase().slice(0, 3);
   if (b.currency && String(b.currency).toUpperCase().slice(0, 3) !== bcur) throw err(422, `This booking is priced in ${bcur}. Quote in ${bcur}.`, { currency: `Must be ${bcur}.` });
   const ex = await one('SELECT id, status FROM smart_quotations WHERE booking_id = :b AND transporter_id = :t', { b: bookingId, t: transporterId });
   const eta = b.eta_days == null ? null : Math.max(0, parseInt(b.eta_days, 10) || 0); const terms = b.terms ? String(b.terms).slice(0, 500) : null;
-  if (ex) { if (!['SUBMITTED', 'UNDER_REVIEW', 'SHORTLISTED'].includes(ex.status)) throw err(409, `A ${ex.status} quotation cannot be changed.`); await run("UPDATE smart_quotations SET amount = :a, currency = :c, eta_days = :e, terms = :tm, updated_at = :n WHERE id = :id", { c: bcur, a: amount, e: eta, tm: terms, n: now(), id: ex.id }); }
-  else await run('INSERT INTO smart_quotations (booking_id, distribution_id, transporter_id, amount, currency, eta_days, valid_until, terms, status, created_at, updated_at) VALUES (:b,:d,:t,:a,:c,:e,:v,:tm,:st,:n,:n)', { b: bookingId, d: r.distribution_id, t: transporterId, a: amount, c: bcur, e: eta, v: r.quote_deadline, tm: terms, st: 'SUBMITTED', n: now() });
+  if (ex) { if (!['SUBMITTED', 'UNDER_REVIEW', 'SHORTLISTED'].includes(ex.status)) throw err(409, `A ${ex.status} quotation cannot be changed.`); await run("UPDATE smart_quotations SET amount = :a, currency = :c, eta_days = :e, terms = :tm, bid_id = COALESCE(:bid, bid_id), updated_at = :n WHERE id = :id", { c: bcur, a: amount, e: eta, tm: terms, bid: bidId, n: now(), id: ex.id }); }
+  else await run('INSERT INTO smart_quotations (booking_id, distribution_id, transporter_id, bid_id, amount, currency, eta_days, valid_until, terms, status, created_at, updated_at) VALUES (:b,:d,:t,:bid,:a,:c,:e,:v,:tm,:st,:n,:n)', { bid: bidId, b: bookingId, d: r.distribution_id, t: transporterId, a: amount, c: bcur, e: eta, v: r.quote_deadline, tm: terms, st: 'SUBMITTED', n: now() });
   await run("UPDATE booking_distribution_recipients SET status = 'QUOTED', quoted_at = :n, updated_at = :n WHERE id = :id", { n: now(), id: r.id });
   await run("UPDATE booking_offers SET booking_status = 'WAITING_FOR_ADMIN_PRICING' WHERE booking_id = :b AND booking_status = 'WAITING_FOR_QUOTATIONS'", { b: bookingId });
+  if (bidCtx) await Bid.postSubmit(bidCtx, transporterId, bookingId, b);
+  else { const trn = await one('SELECT name FROM transporters WHERE id = :i', { i: transporterId }); await notifyAdmins('New transporter quotation', `${(trn && trn.name) || 'A transporter'} ${ex ? 'revised' : 'submitted'} a quotation (${amount} ${bcur}).`, bookingId); }   // legacy (non-bidding) flow: Bidding.postSubmit already alerts admins
   return one('SELECT * FROM smart_quotations WHERE booking_id = :b AND transporter_id = :t', { b: bookingId, t: transporterId });
 }
 async function withdrawQuotation(transporterId, bookingId) {
+  await require('./Bidding').preWithdraw(transporterId, bookingId);
   const x = await one('SELECT id, status FROM smart_quotations WHERE booking_id = :b AND transporter_id = :t', { b: bookingId, t: transporterId }); if (!x) throw err(404, 'Quotation not found.');
   if (!['SUBMITTED', 'UNDER_REVIEW', 'SHORTLISTED'].includes(x.status)) throw err(409, `A ${x.status} quotation cannot be withdrawn.`);
   await run("UPDATE smart_quotations SET status = 'WITHDRAWN', updated_at = :n WHERE id = :id", { n: now(), id: x.id }); return { id: x.id, status: 'WITHDRAWN' };
@@ -317,6 +399,7 @@ async function closeOthers(bookingId, winnerId, t) {
 }
 /** Transporter accepts an open booking. Atomic compare-and-set on booking_offers.transporter_id: the first eligible transporter wins, the rest get 409. */
 async function acceptBooking(transporterId, bookingId, b) {
+  if (await require('./Bidding').isRequired()) throw err(409, 'Direct acceptance is disabled. Submit a quotation on the open bid; the admin selects the transporter.');
   const r = await one('SELECT r.*, d.quote_deadline FROM booking_distribution_recipients r JOIN booking_distributions d ON d.id = r.distribution_id WHERE r.booking_id = :b AND r.transporter_id = :t AND r.eligible = :y ORDER BY r.id DESC LIMIT 1', { b: bookingId, t: transporterId, y: true });
   if (!r) throw err(403, 'This booking was not offered to you.');
   const bk = await bookingOf(bookingId);
@@ -346,7 +429,7 @@ async function reassignTransporter(bookingId, b, ctx) {
   const to = Number(b.transporter_id); const reason = String(b.reason || '').trim();
   if (!(to > 0) || !(await one('SELECT id FROM transporters WHERE id = :i AND deleted_at IS NULL', { i: to }))) throw err(422, 'Choose a transporter.', { transporter_id: 'Required.' });
   if (!reason) throw err(422, 'A reason is required to reassign.', { reason: 'Reason required.' });
-  const i = TRIP.indexOf(off.booking_status); if (i >= TRIP.indexOf('PICKED_UP') || ['CANCELLED', 'DELIVERED', 'COMPLETED'].includes(off.booking_status)) throw err(409, `The trip has started (${off.booking_status}); it can no longer be reassigned.`);
+  const i = tripIdx(off.booking_status); if (i >= TRIP.indexOf('PICKED_UP') || ['CANCELLED', 'DELIVERED', 'COMPLETED'].includes(off.booking_status)) throw err(409, `The trip has started (${off.booking_status}); it can no longer be reassigned.`);
   const from = off.transporter_id; await sequelize.transaction(async (t) => {
     await run("UPDATE booking_offers SET transporter_id = :t, vehicle_id = NULL, driver_id = NULL, quotation_id = NULL, transporter_accepted_at = :n, acceptance_source = 'admin_override', acceptance_note = :no, updated_at = :n WHERE booking_id = :b", { t: to, n: now(), no: reason.slice(0, 255), b: bookingId }, t);
     await run("UPDATE booking_distribution_recipients SET status = CASE WHEN transporter_id = :t THEN 'ACCEPTED' ELSE 'NOT_SELECTED' END, updated_at = :n WHERE booking_id = :b AND eligible = :y AND status NOT IN ('CANCELLED','EXPIRED')", { t: to, n: now(), b: bookingId, y: true }, t);
@@ -444,6 +527,7 @@ function customerFields(row, offer) {
   const legacy = String((row && row.status) || '').toLowerCase(); const live = offer && offer.transporter_id ? offer.booking_status : (offer && offer.booking_status && offer.booking_status !== 'CANCELLED' ? offer.booking_status : null);
   let bs = (offer && offer.booking_status === 'CANCELLED') ? 'CANCELLED' : (live && !(legacy === 'rejected') ? live : (LEGACY_BOOKING[legacy] || String(row && row.status || 'PENDING_ADMIN_APPROVAL').toUpperCase().replace(/\s+/g, '_')));
   if (EARLY.includes(bs) && ADMIN_LATER.includes(LEGACY_BOOKING[legacy])) bs = LEGACY_BOOKING[legacy];   // admin confirmed / shipped: the booking status follows the admin lifecycle, not a stale offer state
+  if (['TRANSPORTER_ASSIGNED', 'VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED', 'CONFIRMED'].includes(bs) && ['SHIPMENT_CREATED', 'DISPATCHED'].includes(LEGACY_BOOKING[legacy])) bs = LEGACY_BOOKING[legacy];   // shipment created / dispatched by Admin: show it (trip milestones - picked up, in transit... - still win once the driver reports them)
   const lp = String((row && row.payment_status) || 'Unpaid').toLowerCase().replace(/_/g, ' ');
   let ps = offer && offer.transporter_id ? offer.payment_status : (LEGACY_PAY[lp] || lp.toUpperCase().replace(/\s+/g, '_'));
   // the payment status wins over a stale offer state: a paid booking is never "Waiting for payment" / "Waiting for customer acceptance"
@@ -452,14 +536,35 @@ function customerFields(row, offer) {
   const hasOffer = !!(offer && offer.transporter_id && offer.valid_until); const vu = hasOffer ? new Date(offer.valid_until) : null;
   const expired = !!(vu && vu.getTime() < Date.now() && offer.customer_status === 'OFFERED');
   const finalReady = !!(offer && offer.transporter_id && ['OFFERED', 'ACCEPTED'].includes(offer.customer_status));   // price is final only once Admin has issued the offer
-  return { is_estimate: !finalReady, booking_status: bs, payment_status: ps, customer_status_text: expired ? 'This offer has expired. Please ask us to re-issue the price.' : (STATUS_TEXT[bs] || 'We will keep you updated.'),
+  const ended = ['rejected', 'cancelled', 'delivered', 'completed', 'closed'].includes(legacy) || ['CANCELLED', 'DELIVERED', 'COMPLETED'].includes(bs); const assigned = isAssignedOffer(offer);
+  return { can_cancel: !assigned && !ended, cancel_blocked_reason: assigned ? CANCEL_LOCKED_TEXT : null, is_estimate: !finalReady, booking_status: bs, payment_status: ps, customer_status_text: expired ? 'This offer has expired. Please ask us to re-issue the price.' : (STATUS_TEXT[bs] || 'We will keep you updated.'),
     valid_until: vu ? vu.toISOString() : null, offer_expired: expired,
     valid_until_text: vu ? (expired ? 'The offer has expired; ask ASHIA to re-issue the price.' : 'This price is held until the date shown. After that you must ask ASHIA to re-issue it.') : null };
 }
 async function offersByBooking(ids) { const out = {}; if (!ids.length) return out; for (const o of await q(`SELECT booking_id, transporter_id, booking_status, payment_status, valid_until, customer_status FROM booking_offers WHERE booking_id IN (${ids.map(Number).filter(Boolean).join(',') || 0})`)) out[o.booking_id] = o; return out; }
 /** Tell the customer (in-app row + push with data type/booking_id/status). Best effort. */
+/** Offer states in which the customer must NOT yet see who the transporter is (before the customer has accepted / paid, or after cancellation). */
+const PRE_ASSIGNMENT = ['PENDING_ADMIN_APPROVAL', 'UNDER_REVIEW', 'APPROVED', 'WAITING_FOR_QUOTATIONS', 'WAITING_FOR_ADMIN_PRICING', 'WAITING_FOR_CUSTOMER_ACCEPTANCE', 'WAITING_FOR_PAYMENT', 'CANCELLED'];
+/** True once a transporter is assigned and the customer has accepted (offer row only; no query). Used to hide / refuse customer cancellation and to reveal the transporter. */
+const isAssignedOffer = (o) => !!(o && Number(o.transporter_id) > 0 && !PRE_ASSIGNMENT.includes(o.booking_status) && o.customer_status !== 'OFFERED');
+const CANCEL_LOCKED_TEXT = 'A transporter has been assigned to this booking, so it can no longer be cancelled in the app. Please contact support if you need a change.';
+/** Customer-safe assigned transporter / driver / vehicle of a booking, or null until a transporter is assigned. Never includes quotation, payout or margin. */
+async function customerAssignment(bookingId) {
+  const o = await one('SELECT transporter_id, vehicle_id, driver_id, booking_status, customer_status FROM booking_offers WHERE booking_id = :b', { b: bookingId });
+  if (!isAssignedOffer(o)) return null;
+  const r = (await one('SELECT vehicle_id, driver_id FROM booking_transport_requirements WHERE booking_id = :b', { b: bookingId })) || {};   // fallback: the copy synced onto the booking
+  const vid = o.vehicle_id || r.vehicle_id; const did = o.driver_id || r.driver_id;
+  const tr = await one('SELECT name, company_name, phone FROM transporters WHERE id = :i', { i: o.transporter_id });
+  const v = vid ? await one('SELECT plate, type FROM vehicles WHERE id = :i', { i: vid }) : null; const d = did ? await one('SELECT name, phone FROM drivers WHERE id = :i', { i: did }) : null;
+  return { transporter: tr ? { name: tr.name, company_name: tr.company_name || tr.name, phone: tr.phone || null } : null, driver: d ? { name: d.name, phone: d.phone || null } : null, vehicle: v ? { plate: v.plate, type: v.type || null } : null };
+}
+/** Flat notification-data form of the assignment: { transporter, driver, vehicle_no, assignment } (names as strings; full object under "assignment"). */
+async function assignmentData(bookingId) {
+  const a = await customerAssignment(bookingId); if (!a) return {};
+  return { transporter: a.transporter ? a.transporter.name : null, driver: a.driver ? a.driver.name : null, vehicle_no: a.vehicle ? a.vehicle.plate : null, assignment: a };
+}
 async function tellCustomer(bookingId, status, title, body, type) {
-  try { const b = await one('SELECT customer_id, number FROM bookings WHERE id = :id', { id: bookingId }); if (!b) return; await require('./Notifier').notify(b.customer_id, type || 'booking', title, body.replace('{n}', b.number), { booking_id: bookingId, status, reference: b.number }); } catch (e) { /* best effort */ }
+  try { const b = await one('SELECT customer_id, number FROM bookings WHERE id = :id', { id: bookingId }); if (!b) return; const extra = await assignmentData(bookingId).catch(() => ({})); await require('./Notifier').notify(b.customer_id, type || 'booking', title, body.replace('{n}', b.number), { booking_id: bookingId, status, reference: b.number, ...extra }); } catch (e) { /* best effort */ }
 }
 
 // ── customer side (never exposes quotation, payout or margin)
@@ -522,7 +627,7 @@ async function recordVerifiedPayment(bookingId, gatewayRef, amount) {
   const gateOk = o.payment_policy === 'ADVANCE' ? paid >= Number(o.advance_amount) : paid >= total;
   await sequelize.transaction(async (t) => {
     await run("INSERT INTO offer_payments (booking_id, gateway_ref, amount, status, created_at, updated_at) VALUES (:b,:r,:a,'VERIFIED',:n,:n)", { b: bookingId, r: ref, a: amt, n: now() }, t);
-    await run('UPDATE booking_offers SET paid_amount = :p, payment_status = :s, booking_status = :bs, updated_at = :n WHERE booking_id = :b', { p: paid, s: status, bs: gateOk ? 'CONFIRMED' : o.booking_status, n: now(), b: bookingId }, t);
+    await run('UPDATE booking_offers SET paid_amount = :p, payment_status = :s, booking_status = :bs, updated_at = :n WHERE booking_id = :b', { p: paid, s: status, bs: gateOk && ['WAITING_FOR_PAYMENT', 'WAITING_FOR_CUSTOMER_ACCEPTANCE', 'CONFIRMED'].includes(o.booking_status) ? 'CONFIRMED' : o.booking_status, n: now(), b: bookingId }, t);
   });
   if (gateOk) await syncQuoteStatus(bookingId, 'Accepted');
   tellCustomer(bookingId, status, 'Payment verified', `We received your payment for booking {n}.`);
@@ -541,6 +646,18 @@ async function pushDriver(driverId, title, body, data) {
   } catch (e) { /* best effort */ }
 }
 /** Once vehicle + driver are assigned: make sure the booking has a shipment, a dispatch job and the `dispatches` row the Driver app reads, then notify the driver (type trip_assigned). */
+/** Trip ETA = pickup + the delivery time of the ACCEPTED (selected) transporter quotation (never the fixed +3 days the shipment was created with). Idempotent; never throws. */
+async function syncShipmentEta(bookingId) {
+  try {
+    const sh = await one('SELECT id, eta FROM shipments WHERE booking_id = :b AND deleted_at IS NULL ORDER BY id DESC', { b: bookingId }); if (!sh) return null;
+    const sq = await one("SELECT delivery_hours, eta_days, earliest_pickup_at FROM smart_quotations WHERE booking_id = :b AND status = 'SELECTED' ORDER BY id DESC", { b: bookingId }); if (!sq) return null;
+    const hours = Number(sq.delivery_hours) > 0 ? Number(sq.delivery_hours) : (Number(sq.eta_days) > 0 ? Number(sq.eta_days) * 24 : 0); if (!hours) return null;
+    const bk = await one('SELECT pickup_date FROM bookings WHERE id = :b', { b: bookingId }); const base = sq.earliest_pickup_at ? new Date(sq.earliest_pickup_at) : (bk && bk.pickup_date ? new Date(bk.pickup_date) : null); if (!base || Number.isNaN(base.getTime())) return null;
+    const eta = new Date(base.getTime() + hours * 3600000); const day = new Date(eta.getTime() + 330 * 60000).toISOString().slice(0, 10);   // delivery day in India time (the trips run there); a date column
+    if (String(sh.eta || '').slice(0, 10) !== day) await run('UPDATE shipments SET eta = :e, updated_at = :n WHERE id = :i', { e: day, n: now(), i: sh.id });
+    return day;
+  } catch (e) { return null; }
+}
 async function linkDispatch(bookingId, ctx) {
   const m = require('./../models'); const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId });
   if (!o || !o.vehicle_id || !o.driver_id) return null;
@@ -548,12 +665,15 @@ async function linkDispatch(bookingId, ctx) {
   let sh = await m.Shipment.findOne({ where: { booking_id: bookingId } });
   if (!sh) { await require('./Workflow').approveBooking(bk, null, 'Confirmed'); sh = await m.Shipment.findOne({ where: { booking_id: bookingId } }); }   // 'Confirmed' skips the legacy payment gate: payment was verified by the smart-alert flow
   if (!sh) return null;
+  await syncShipmentEta(bookingId);
+  if (!String(sh.cargo_description || '').trim()) { const cd = await one('SELECT description FROM booking_cargo_details WHERE booking_id = :b', { b: bookingId }); const txt = cd && String(cd.description || '').trim(); if (txt) { await run('UPDATE shipments SET cargo_description = :d, updated_at = :n WHERE id = :i', { d: txt.slice(0, 255), n: now(), i: sh.id }); sh.cargo_description = txt; } }   // the description lives in the booking's cargo details
   let job = await one("SELECT id FROM dispatch_jobs WHERE shipment_id = :s AND status NOT IN ('Cancelled','Completed') ORDER BY id DESC LIMIT 1", { s: sh.id });
   if (!job) job = await require('./Dispatch').createRequest({ shipment_id: sh.id }, ctx || {});
   await require('./Dispatch').syncResources(job.id, { transporter_id: o.transporter_id, vehicle_id: o.vehicle_id, driver_id: o.driver_id }, ctx || {});   // job + shipment + assignment history, same source Release / Confirm departure read
   const vals = { vehicle_id: o.vehicle_id, driver_id: o.driver_id, transporter_id: o.transporter_id, status: 'Assigned', dispatched_at: new Date() };
   let d = await m.Dispatch.findOne({ where: { shipment_id: sh.id } }); if (d) await d.update(vals); else d = await m.Dispatch.create({ shipment_id: sh.id, ...vals });
   await m.Vehicle.update({ status: 'On Trip' }, { where: { id: o.vehicle_id } }); await m.Driver.update({ status: 'Assigned' }, { where: { id: o.driver_id, status: { [require('sequelize').Op.ne]: 'On Trip' } } });
+  await healDriverStatuses(o.transporter_id);
   pushDriver(o.driver_id, 'New trip assigned', `You have a new trip: ${bk.origin} to ${bk.destination}.`, { type: 'trip_assigned', assignment_id: d.id, booking_id: bookingId, status: 'DRIVER_ASSIGNED' });
   return { assignment_id: d.id, shipment_id: sh.id, dispatch_job_id: job.id };
 }
@@ -626,9 +746,25 @@ async function logDuty(driverId, online, by, userId) {
     await run('INSERT INTO driver_availability_log (driver_id, from_status, to_status, reason, user_id, created_at, updated_at) VALUES (:d,:f,:t,:r,:u,:n,:n)', { d: driverId, f: last ? last.to_status : null, t: to, r: `Switched ${online ? 'on' : 'off'} duty by ${by}`, u: userId || null, n: now() });
   } catch (e) { /* best effort */ }
 }
-/** A driver holding an assigned / started smart-alert trip must not read Available or Off Duty in Admin or the transporter app. Idempotent, one statement, best effort. */
-async function healDriverStatuses() {
-  try { await run("UPDATE drivers SET status = CASE WHEN id IN (SELECT driver_id FROM booking_offers WHERE driver_id IS NOT NULL AND booking_status IN ('PICKED_UP','IN_TRANSIT')) THEN 'On Trip' ELSE 'Assigned' END, updated_at = :n WHERE status IN ('Available','Off Duty','Active','Unavailable') AND deleted_at IS NULL AND id IN (SELECT driver_id FROM booking_offers WHERE driver_id IS NOT NULL AND booking_status IN ('DRIVER_ASSIGNED','PICKED_UP','IN_TRANSIT'))", { n: now() }); } catch (e) { /* best effort */ }
+/** One rule for drivers AND vehicles, so the two never disagree: what an open trip holds. A trip is over once its shipment is Delivered / Returned / Cancelled or its booking is cancelled, even if the offer or dispatch job was left behind.
+ *  Holders read On Trip / Assigned; anyone who has had a trip and holds none reads Available. Manual states (Maintenance, Inactive, Suspended, Under Review ...) are never touched. Idempotent, best effort.
+ *  Pass a transporterId to limit it to that fleet. */
+async function healDriverStatuses(transporterId) {
+  const live = (sid) => `NOT EXISTS (SELECT 1 FROM shipments sh WHERE sh.id = ${sid} AND (sh.deleted_at IS NOT NULL OR sh.status IN ('Delivered','Returned','Cancelled')))`;
+  const offers = (col, states) => `SELECT o.${col} FROM booking_offers o JOIN bookings b ON b.id = o.booking_id WHERE o.${col} IS NOT NULL AND o.booking_status IN (${states}) AND b.deleted_at IS NULL AND b.status <> 'Cancelled' AND ${live('(SELECT MAX(x.id) FROM shipments x WHERE x.booking_id = o.booking_id AND x.deleted_at IS NULL)')}`;
+  const trips = (col) => `SELECT p.${col} FROM dispatches p WHERE p.${col} IS NOT NULL AND p.status = 'Assigned' AND ${live('p.shipment_id')}`;
+  const jobs = (col) => `SELECT j.${col} FROM dispatch_jobs j WHERE j.${col} IS NOT NULL AND j.status NOT IN ('Cancelled','Completed','Delivered') AND ${live('j.shipment_id')}`;
+  const had = (col) => `SELECT ${col} FROM dispatches WHERE ${col} IS NOT NULL UNION SELECT ${col} FROM booking_offers WHERE ${col} IS NOT NULL UNION SELECT ${col} FROM dispatch_jobs WHERE ${col} IS NOT NULL`;
+  const mine = transporterId ? ' AND transporter_id = :tid' : ''; const r = () => ({ n: now(), tid: transporterId || null });
+  const started = "'DRIVER_ASSIGNED','PICKED_UP','IN_TRANSIT'";
+  try {
+    for (const [table, col] of [['drivers', 'driver_id'], ['vehicles', 'vehicle_id']]) {
+      const holding = col === 'vehicle_id' ? `'VEHICLE_ASSIGNED',${started}` : started;
+      await run(`UPDATE ${table} SET status = 'Available', updated_at = :n WHERE status IN ('On Trip','Assigned'${col === 'vehicle_id' ? ",'Allocated'" : ''}) AND deleted_at IS NULL${mine} AND id IN (${had(col)}) AND id NOT IN (${offers(col, holding)}) AND id NOT IN (${trips(col)}) AND id NOT IN (${jobs(col)})`, r());
+    }
+    await run(`UPDATE drivers SET status = CASE WHEN id IN (${offers('driver_id', "'PICKED_UP','IN_TRANSIT'")}) THEN 'On Trip' ELSE 'Assigned' END, updated_at = :n WHERE status IN ('Available','Off Duty','Active','Unavailable') AND deleted_at IS NULL${mine} AND (id IN (${offers('driver_id', started)}) OR id IN (${trips('driver_id')}))`, r());
+    await run(`UPDATE vehicles SET status = 'On Trip', updated_at = :n WHERE status IN ('Available','Active') AND deleted_at IS NULL${mine} AND (id IN (${offers('vehicle_id', started)}) OR id IN (${trips('vehicle_id')}))`, r());
+  } catch (e) { console.error('[smart-alert] driver / vehicle status sync failed', e.message); }
 }
 /** Control tower (item 140): Admin acts on a trip exception. acknowledge | note | notify_customer. Every action is logged in exception_actions with who and when. */
 async function exceptionAction(eventId, body, ctx) {
@@ -657,7 +793,7 @@ async function driverWentOffDuty(driverId) {
 async function changeAssignment(transporterId, bookingId, b) {
   b = b || {}; const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o) throw err(404, 'No offer for this booking.');
   if (transporterId && String(o.transporter_id) !== String(transporterId)) throw err(403, 'This booking is not assigned to you.');
-  const i = TRIP.indexOf(o.booking_status); if (i < TRIP.indexOf('DRIVER_ASSIGNED') || i >= TRIP.indexOf('DELIVERED')) throw err(409, `Vehicle/driver can only be changed after the driver is assigned and before delivery (booking is ${o.booking_status}).`);
+  const i = tripIdx(o.booking_status); if (i < TRIP.indexOf('DRIVER_ASSIGNED') || i >= TRIP.indexOf('DELIVERED')) throw err(409, `Vehicle/driver can only be changed after the driver is assigned and before delivery (booking is ${o.booking_status}).`);
   const sets = []; const rp = { b: bookingId, n: now() }; const oldDriver = o.driver_id; const oldVehicle = o.vehicle_id; let newVehicle = o.vehicle_id; let newDriver = o.driver_id;
   if (b.vehicle_id && String(b.vehicle_id) !== String(o.vehicle_id)) {
     const v = await one('SELECT id, status, verification_status, transporter_id FROM vehicles WHERE id = :i AND deleted_at IS NULL', { i: b.vehicle_id }); if (!v || (transporterId && String(v.transporter_id) !== String(transporterId))) throw err(422, 'That vehicle does not belong to you.', { vehicle_id: 'Invalid vehicle.' });
@@ -685,13 +821,26 @@ async function changeAssignment(transporterId, bookingId, b) {
     pushDriver(newDriver, 'Vehicle changed', `The vehicle for booking ${bk ? bk.number : ''} was changed.`, { type: 'trip_updated', assignment_id: d ? d.id : '', booking_id: bookingId, status: o.booking_status });
   }
   await syncAssignmentToBooking(bookingId, 'Vehicle / driver changed');
+  await healDriverStatuses(o.transporter_id);
   tellCustomer(bookingId, o.booking_status, 'Booking update', 'The vehicle or driver for booking {n} was updated.');
-  return { booking_status: o.booking_status, vehicle_id: newVehicle, driver_id: newDriver };
+  let warnings = []; if (String(newVehicle) !== String(oldVehicle)) { try { warnings = await vehicleReadinessWarnings(newVehicle); } catch (e) { /* warning only */ } }
+  return { booking_status: o.booking_status, vehicle_id: newVehicle, driver_id: newDriver, ...(warnings.length ? { warnings } : {}) };
 }
 
 // ── trip + payout
 const TRIP = ['CONFIRMED', 'VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED', 'PICKED_UP', 'IN_TRANSIT', 'DELIVERED', 'COMPLETED'];
+/** TRANSPORTER_ASSIGNED (bid selected by Admin) is the start of the trip flow, same position as CONFIRMED: no customer-payment gate. */
+const tripIdx = (s) => TRIP.indexOf(s === 'TRANSPORTER_ASSIGNED' ? 'CONFIRMED' : s);
 /** A warning (never a block) when the assigned vehicle is much bigger than the cargo needs: capacity over 4x the cargo weight and over 3x the vehicle the price assumed. */
+/** Vehicle papers Dispatch will check before release (permit, insurance, fitness): the transporter hears about a gap when it assigns the vehicle, not at the release. */
+async function vehicleReadinessWarnings(vehicleId) {
+  const v = await one('SELECT plate, permit_details, insurance_expiry, fitness_expiry FROM vehicles WHERE id = :i', { i: vehicleId }); if (!v) return [];
+  const today = new Date(); today.setHours(0, 0, 0, 0); const out = []; const gone = (d) => d && new Date(d).getTime() < today.getTime();
+  if (!String(v.permit_details || '').trim()) out.push(`${v.plate}: permit details are missing. Add the permit in Vehicles, or Operations cannot release this trip for departure.`);
+  if (!v.insurance_expiry) out.push(`${v.plate}: insurance is not recorded.`); else if (gone(v.insurance_expiry)) out.push(`${v.plate}: insurance has expired.`);
+  if (!v.fitness_expiry) out.push(`${v.plate}: fitness certificate is not recorded.`); else if (gone(v.fitness_expiry)) out.push(`${v.plate}: fitness certificate has expired.`);
+  return out;
+}
 async function vehicleSizeWarning(bookingId, vehicleId) {
   const v = await one('SELECT plate, type, capacity FROM vehicles WHERE id = :i', { i: vehicleId }); const cg = await one('SELECT weight, weight_unit FROM booking_cargo_details WHERE booking_id = :b', { b: bookingId });
   const m = v && String(v.capacity || '').trim().toLowerCase().match(/^([\d.,]+)\s*(kg|kgs|t|ton|tons|tonne|tonnes)?/); if (!m || !cg) return null;
@@ -705,10 +854,14 @@ async function advanceTrip(bookingId, status, transporterId, extra) {
   extra = extra || {};
   const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o) throw err(404, 'No offer for this booking.');
   if (transporterId && String(o.transporter_id) !== String(transporterId)) throw err(403, 'This booking is not assigned to you.');
-  const from = TRIP.indexOf(o.booking_status); const to = TRIP.indexOf(status);
+  const from = tripIdx(o.booking_status); const to = TRIP.indexOf(status);
   if (from >= TRIP.indexOf('DELIVERED') && status !== 'COMPLETED') throw Object.assign(err(409, 'This trip is already delivered. No further trip steps can be recorded.', { booking_status: o.booking_status }), { code: 'TRIP_ALREADY_DELIVERED' });
   if (from < 0) throw err(409, `This booking is ${o.booking_status}; it can only be moved after the customer has paid and it is CONFIRMED.`); if (to !== from + 1) throw err(409, `Cannot move from ${o.booking_status} to ${status}; the next step is ${TRIP[from + 1] || 'none'}.`);
   if (!status) throw err(422, 'status is required.', { status: 'Required.' });
+  if ((transporterId || extra.source === 'Driver') && status === 'DELIVERED') {   // neither the transporter app nor the driver app can mark the trip delivered until the truck has reached the delivery point (Admin can still move a trip manually)
+    const FG = require('./FleetGeo'); const ck = await FG.deliveryCheck(bookingId, (await settings()).arrival_radius_km);
+    if (ck.checked && !ck.ok) throw Object.assign(err(409, FG.deliveryMessage(ck), { distance_m: ck.distance_m == null ? null : ck.distance_m, radius_m: ck.radius_m }), { code: 'NOT_AT_DELIVERY' });
+  }
   if (transporterId && (status === 'PICKED_UP' || status === 'IN_TRANSIT')) {   // the trip cannot start before Operations releases the dispatch (Admin > Dispatch Approval)
     const j = await one('SELECT j.status FROM dispatch_jobs j JOIN shipments s ON s.id = j.shipment_id WHERE s.booking_id = :b ORDER BY j.id DESC LIMIT 1', { b: bookingId }).catch(() => null);
     const released = j && ['Approved', 'Ready for Dispatch', 'Dispatched', 'In Transit', 'Delayed', 'Completed', 'Delivered'].includes(j.status);
@@ -729,13 +882,15 @@ async function advanceTrip(bookingId, status, transporterId, extra) {
   if (TELL[status]) tellCustomer(bookingId, status, 'Booking update', TELL[status], ['PICKED_UP', 'IN_TRANSIT', 'DELIVERED'].includes(status) ? 'trip_milestone' : undefined);
   const cur = await one('SELECT booking_status, vehicle_id, driver_id FROM booking_offers WHERE booking_id = :b', { b: bookingId });
   if (status === 'DELIVERED') {   // trip over: complete the dispatch and free the vehicle and driver
-    try { const m = require('./../models'); const sh = await m.Shipment.findOne({ where: { booking_id: bookingId } }); if (sh) await m.Dispatch.update({ status: 'Completed', completed_at: new Date() }, { where: { shipment_id: sh.id, status: 'Assigned' } });
-      if (cur.vehicle_id) await m.Vehicle.update({ status: 'Available' }, { where: { id: cur.vehicle_id, status: 'On Trip' } }); if (cur.driver_id) await m.Driver.update({ status: 'Available' }, { where: { id: cur.driver_id, status: 'On Trip' } }); } catch (e) { console.error('[smart-alert] delivery cleanup failed', bookingId, e.message); }
+    try { const m = require('./../models'); const sh = await m.Shipment.findOne({ where: { booking_id: bookingId } }); if (sh) await m.Dispatch.update({ status: 'Completed', completed_at: new Date() }, { where: { shipment_id: sh.id, status: 'Assigned' } }); } catch (e) { console.error('[smart-alert] delivery cleanup failed', bookingId, e.message); }
   }
   if (status === 'DELIVERED' || status === 'COMPLETED') { try { await require('./Dispatch').completeForBooking(bookingId, {}); } catch (e) { console.error('[smart-alert] dispatch release failed', bookingId, e.message); } }   // free the vehicle and driver and end the allocation now
   await syncTripRecords(bookingId, status, extra);
+  await healDriverStatuses(o.transporter_id);
+  await require('./TripControl').noteOffer(bookingId, status, transporterId ? 'transporter' : extra.source === 'Driver' ? 'driver' : 'staff');   // one trip stage for all apps (never backwards)
   if (status === 'VEHICLE_ASSIGNED') await syncAssignmentToBooking(bookingId, 'Vehicle assigned'); else if (status === 'DRIVER_ASSIGNED') await syncAssignmentToBooking(bookingId, 'Driver assigned'); else if (TELL[status]) await run("INSERT INTO booking_status_history (booking_id, kind, action, remarks, user_name, user_role, created_at) VALUES (:b,'assignment',:a,:rm,:un,:ur,:n)", { b: bookingId, a: `Trip ${status.replace('_', ' ').toLowerCase()}`, n: now(), ...(transporterId ? { rm: null, un: 'Transporter app', ur: 'transporter' } : extra && extra.actor === 'driver' ? { rm: null, un: 'Driver app', ur: 'driver' } : { rm: 'Moved manually by staff (not by the transporter app).', un: 'Admin (manual)', ur: 'admin' }) }).catch(() => {});
   let warnings = [];
+  if (status === 'VEHICLE_ASSIGNED' && rp.vid) { try { for (const w of await vehicleReadinessWarnings(rp.vid)) { warnings.push(w); await run("INSERT INTO booking_status_history (booking_id, kind, action, remarks, user_name, user_role, created_at) VALUES (:b, 'assignment', 'Vehicle papers incomplete', :r, 'System', 'system', :n)", { b: bookingId, r: w, n: now() }).catch(() => {}); } } catch (e) { /* warning only */ } }
   if (status === 'VEHICLE_ASSIGNED' && rp.vid) { try { const w = await vehicleSizeWarning(bookingId, rp.vid); if (w) { warnings.push(w); await run("INSERT INTO booking_status_history (booking_id, kind, action, remarks, user_name, user_role, created_at) VALUES (:b, 'assignment', 'Vehicle size warning', :r, 'System', 'system', :n)", { b: bookingId, r: w, n: now() }).catch(() => {}); } } catch (e) { /* warning only */ } }
   let link = null;
   if (status === 'DRIVER_ASSIGNED') {
@@ -830,7 +985,13 @@ async function bellItems(u) {
     const awarded = new Set((await q('SELECT booking_id FROM booking_offers WHERE transporter_id IS NOT NULL')).map((o) => String(o.booking_id)));
     // a "no quotation" alert is stale once the booking has been awarded
     const live = rows.filter((r) => { const m = /\(booking (\d+)\)\s*$/.exec(r.context || ''); return !(r.label === 'No quotation received' && m && awarded.has(m[1])); });
-    return live.map((r) => [r.label, r.context || '', r.created_at ? new Date(r.created_at).toISOString().slice(0, 10) : '', 'red', 'bell', '/admin/bookings']);
+    const Bd = require('./Bidding'); const mk = (c) => String(c || '').replace(/\s*\[q\d+v\d+\]/, '');   // the revision marker is for links only
+    return Promise.all(live.map(async (r) => {
+      const m = /\(booking (\d+)\)\s*$/.exec(r.context || ''); let link = m ? '/admin/bookings/booking-details/' + m[1] : '/admin/bookings';
+      if (m && /quotation/i.test(r.label || '')) { const rv = await Bd.revisionFor(m[1], r.context, r.created_at); link += (rv ? '?quotation=' + rv.quotation_id + '&version=' + rv.version : '') + '#bid-card'; }
+      if (m && /inspection/i.test(r.label || '')) link += '#sa-insp';
+      return [r.label, mk(r.context), r.created_at ? new Date(r.created_at).toISOString().slice(0, 10) : '', 'red', 'bell', link];
+    }));
   } catch (e) { return []; }
 }
 /** Admin QA: create a test booking at one transporter's location and alert only that transporter (ring, quotation and trip screens can then be used). */
@@ -860,17 +1021,20 @@ function distToSegmentKm(p, a, b) {
 /** Route plan for a confirmed booking, for the selected transporter only (no price/margin): pickup, depots near the straight-line corridor, delivery. */
 async function routePlan(transporterId, bookingId) {
   const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o || String(o.transporter_id) !== String(transporterId)) throw err(404, 'Booking not found.');
-  if (TRIP.indexOf(o.booking_status) < 0) throw err(409, 'The route plan is available once the booking is CONFIRMED.');
+  if (tripIdx(o.booking_status) < 0) throw err(409, 'The route plan is available once the booking is CONFIRMED.');
   const pa = await one("SELECT address, city, latitude, longitude FROM booking_addresses WHERE booking_id = :b AND type = 'Pickup'", { b: bookingId }); const da = await one("SELECT address, city, latitude, longitude FROM booking_addresses WHERE booking_id = :b AND type = 'Delivery'", { b: bookingId });
   const bk = await bookingOf(bookingId); const P = pa && validCoord(num(pa.latitude), num(pa.longitude)) ? { lat: num(pa.latitude), lng: num(pa.longitude) } : null; const D = da && validCoord(num(da.latitude), num(da.longitude)) ? { lat: num(da.latitude), lng: num(da.longitude) } : null;
-  const idx = TRIP.indexOf(o.booking_status); const corridor = 10;
+  const corridor = 10;
+  const TC = require('./TripControl'); const st = await TC.stageOf(bookingId); const sIdx = TC.KEY.indexOf(st.stage); const left = sIdx >= TC.KEY.indexOf('loaded'); const arrived = sIdx >= TC.KEY.indexOf('delivered');
+  const at = {}; for (const e of await q("SELECT stage, occurred_at FROM trip_stage_events WHERE booking_id = :b AND kind = 'move'", { b: bookingId })) at[e.stage] = new Date(e.occurred_at).toISOString();
+  const seen = {}; for (const e of await q("SELECT g.depot_id, g.occurred_at FROM geofence_events g JOIN dispatches p ON p.id = g.dispatch_id JOIN shipments s ON s.id = p.shipment_id WHERE s.booking_id = :b AND g.event = 'enter'", { b: bookingId }).catch(() => [])) seen[e.depot_id] = new Date(e.occurred_at).toISOString();
   const cps = []; const push = (c) => cps.push({ order: cps.length + 1, planned_from: null, planned_to: null, reached_at: null, ...c });
-  push({ id: 'pickup', kind: 'pickup', name: (pa && pa.city) || bk.origin, latitude: P ? P.lat : null, longitude: P ? P.lng : null, radius_m: 200, status: idx >= TRIP.indexOf('PICKED_UP') ? 'REACHED' : 'WAITING' });
+  push({ id: 'pickup', kind: 'pickup', name: (pa && pa.city) || bk.origin, latitude: P ? P.lat : null, longitude: P ? P.lng : null, radius_m: 200, status: left ? 'REACHED' : 'WAITING', reached_at: at.loaded || null });
   if (P && D) for (const d of await q('SELECT id, name, type, lat, lng, radius_m FROM partner_depots WHERE transporter_id = :t AND deleted_at IS NULL AND COALESCE(admin_status, \'Unverified\') <> \'Disabled\'', { t: transporterId }).catch(() => [])) {
-    if (distToSegmentKm({ lat: num(d.lat), lng: num(d.lng) }, P, D) <= corridor) push({ id: `depot-${d.id}`, kind: ['border', 'fuel'].includes(d.type) ? d.type : 'depot', name: d.name, latitude: num(d.lat), longitude: num(d.lng), radius_m: Number(d.radius_m), status: 'WAITING', _d: distanceKm(P.lat, P.lng, num(d.lat), num(d.lng)) });
+    if (distToSegmentKm({ lat: num(d.lat), lng: num(d.lng) }, P, D) <= corridor) push({ id: `depot-${d.id}`, kind: ['border', 'fuel'].includes(d.type) ? d.type : 'depot', name: d.name, latitude: num(d.lat), longitude: num(d.lng), radius_m: Number(d.radius_m), status: seen[d.id] ? 'REACHED' : arrived ? 'SKIPPED' : 'WAITING', reached_at: seen[d.id] || null, _d: distanceKm(P.lat, P.lng, num(d.lat), num(d.lng)) });
   }
   cps.sort((x, y) => (x.kind === 'pickup' ? -1 : y.kind === 'pickup' ? 1 : (x._d || 0) - (y._d || 0))); cps.forEach((c, i) => { c.order = i + 1; delete c._d; });
-  push({ id: 'delivery', kind: 'delivery', name: (da && da.city) || bk.destination, latitude: D ? D.lat : null, longitude: D ? D.lng : null, radius_m: 200, status: idx >= TRIP.indexOf('DELIVERED') ? 'REACHED' : 'WAITING' });
+  push({ id: 'delivery', kind: 'delivery', name: (da && da.city) || bk.destination, latitude: D ? D.lat : null, longitude: D ? D.lng : null, radius_m: 200, status: arrived ? 'REACHED' : 'WAITING', reached_at: at.delivered || null });
   const priced = await routeKm(bookingId); const straight = P && D ? Math.round(distanceKm(P.lat, P.lng, D.lat, D.lng) * 10) / 10 : null;   // one distance everywhere: the priced route km when there is one, else the straight line
   return { booking_id: Number(bookingId), distance_km: priced || straight, route_distance_km: priced, straight_line_km: straight, distance_basis: priced ? 'priced_route' : 'straight_line', corridor_width_km: corridor, checkpoints: cps };
 }
@@ -890,10 +1054,13 @@ async function driverMilestone(driverId, bookingId, b) {
 }
 /** After-commit hook for booking approval: start the distribution in the background so the admin never waits on push dispatch. */
 function distributeAfterApproval(bookingId, ctx) {
-  setImmediate(() => { distribute(bookingId, {}, ctx).catch((e) => console.error('[smart-alert] distribution failed', bookingId, e.message)); });
+  setImmediate(async () => {
+    // Quotation -> bidding workflow: transporters are NEVER alerted on approval; the admin publishes a bid after the customer accepted the quotation.
+    try { if (await require('./Bidding').isRequired()) return; } catch (e) { console.error('[bidding] gate check failed', e.message); return; } distribute(bookingId, {}, ctx).catch((e) => console.error('[smart-alert] distribution failed', bookingId, e.message)); });
 }
 /** Close quotation windows past their deadline: recipients without a quote -> EXPIRED, open quotes -> EXPIRED. Returns the bookings needing admin attention. */
 async function expireDue() {
+  try { await require('./Bidding').expireBids(); } catch (e) { console.error('[bidding] expire failed', e.message); }
   const due = await q("SELECT id, booking_id FROM booking_distributions WHERE quote_deadline < :n AND status IN ('COMPLETED','PARTIALLY_FAILED')", { n: now() }); const out = [];
   for (const d of due) {
     const had = await one("SELECT COUNT(*) n FROM smart_quotations WHERE booking_id = :b AND status IN ('SUBMITTED','UNDER_REVIEW','SHORTLISTED')", { b: d.booking_id });
@@ -914,6 +1081,7 @@ async function extendDeadline(bookingId, hours, ctx) {
   return one('SELECT * FROM booking_distributions WHERE id = :id', { id: d.id });
 }
 async function cancelBooking(bookingId) {
+  try { await require('./Bidding').onBookingCancelled(bookingId); } catch (e) { console.error('[bidding] cancel hook failed', e.message); }
   const prev = await q("SELECT DISTINCT transporter_id FROM booking_distribution_recipients WHERE booking_id = :b AND eligible = :y AND status NOT IN ('CANCELLED')", { b: bookingId, y: true });
   for (const x of prev) pushPartner(x.transporter_id, 'Booking cancelled', 'A booking you were alerted about was cancelled.', { notification_type: 'booking_cancelled', booking_id: bookingId });
   await run("UPDATE booking_distribution_recipients SET status = 'CANCELLED', updated_at = :n WHERE booking_id = :b AND status NOT IN ('QUOTED')", { n: now(), b: bookingId });
@@ -923,7 +1091,9 @@ async function cancelBooking(bookingId) {
 }
 
 module.exports = {
+  customerAssignment, assignmentData, isAssignedOffer, CANCEL_LOCKED_TEXT,
   acceptBooking, reassignTransporter, acceptanceOf, requireAccepted, closeOthers,
+  bookingOf, capacityKg, syncShipmentEta, vehicleGate, vehicleGateDetail, vehicleFamily, EXCLUSION_LABELS, EXCLUSION_GROUP, pickupPoint,
   exceptionAction,
   healDriverStatuses,
   logDuty,

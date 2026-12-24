@@ -32,6 +32,13 @@ const page = (create) => async (req, res, next) => {
   const m = await Portal.module('pricing'); const s = await Portal.screen('pricing', req.params.screen); if (!m || !s) return next();
   res.render('screens/pricing', { module: 'pricing', mod: m, slug: req.params.screen, screen: s, dash: null, cfg: { ...sc, screen: req.params.screen, id: req.params.id ? Number(req.params.id) : null, create: !!create, can: Object.fromEntries(['view', 'tariff', 'contract', 'discount', 'quote', 'submit', 'approve', 'send', 'accept', 'convert'].map((x) => [x, P.can(req.user, x)])) } });
 };
+// Price & Send: the dedicated pricing form for one customer booking quote request (draft -> preview -> finalize & send).
+r.get('/admin/pricing/quote-request/:id', auth, gate, id, async (req, res, next) => {
+  const m = await Portal.module('pricing'); if (!m) return next();
+  res.render('screens/quote-pricing-form', { module: 'pricing', mod: m, slug: 'quote-request', screen: { title: 'Price & Send Quotation' }, dash: null, requestId: Number(req.params.id), can: { quote: P.can(req.user, 'quote'), send: P.can(req.user, 'send') } });
+});
+// Notification / dashboard deep links point at /quotation-approval/{id}: open that request in the Price & Send form.
+r.get('/admin/pricing/quotation-approval/:id', auth, gate, (req, res, next) => (/^\d+$/.test(req.params.id) ? res.redirect(`/admin/pricing/quote-request/${req.params.id}`) : next()));
 r.get('/admin/pricing/:screen', auth, gate, page(false));
 r.get('/admin/pricing/:screen/new', auth, gate, page(true));
 r.get('/admin/pricing/:screen/:id', auth, gate, (req, res, next) => (/^\d+$/.test(req.params.id) ? page(false)(req, res, next) : next()));
@@ -128,6 +135,15 @@ r.post(`${A}/quotations/:id/send`, ...pre, id, h((req) => P.quotes.send(req.para
 r.post(`${A}/quotations/:id/accept`, ...pre, id, h((req) => P.quotes.accept(req.params.id, u(req))));
 r.post(`${A}/quotations/:id/decline`, ...pre, id, h((req) => P.quotes.decline(req.params.id, b(req), u(req))));
 r.post(`${A}/quotations/:id/convert-to-booking`, ...pre, id, h((req) => P.quotes.convert(req.params.id, u(req)), 201));
+// Customer booking quote requests: pricing-first workflow (src/services/QuoteWorkflow.js). Nothing here is visible to the customer until /finalize.
+const QW = require('../services/QuoteWorkflow'); const QR = `${A}/quote-requests`;
+r.get(QR, ...pre, h(async (req) => { P.need(u(req), 'view'); return (await require('../services/QuotePricing').list(Object.fromEntries(['view', 'quote', 'send'].map((x) => [x, P.can(u(req), x)])))); }));
+r.get(`${QR}/:id`, ...pre, id, h((req) => QW.context(Number(req.params.id), u(req))));
+r.post(`${QR}/:id/draft`, ...pre, id, h((req) => QW.saveDraft(Number(req.params.id), b(req), u(req))));
+r.delete(`${QR}/:id/draft`, ...pre, id, h((req) => QW.discardDraft(Number(req.params.id), u(req))));
+r.post(`${QR}/:id/preview`, ...pre, id, h((req) => QW.previewQuote(Number(req.params.id), b(req), u(req))));
+r.post(`${QR}/:id/finalize`, ...pre, id, h((req) => QW.finalize(Number(req.params.id), b(req), u(req))));
+r.post(`${QR}/:id/revise`, ...pre, id, h((req) => QW.revise(Number(req.params.id), u(req))));
 r.all(`${A}/*splat`, ...pre, (req, res) => res.status(404).json({ success: false, message: 'Unknown pricing endpoint.' }));
 
 module.exports = r;

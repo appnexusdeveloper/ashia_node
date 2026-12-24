@@ -28,8 +28,10 @@ const TYPES = { pdf: ['application/pdf', (b) => b.slice(0, 4).toString() === '%P
 const EXT = { pdf: 'pdf', png: 'png', jpg: 'jpg', jpeg: 'jpg', webp: 'webp' };
 const ROOT = () => path.join(config.paths.storage, 'app', 'private', 'customer');
 
+const FIELD_ALIASES = { photos: ['photo', 'photos', 'image', 'images', 'file', 'files'] };   // draft photos: any of these multipart field names (with or without [])
 function takeFiles(req, allowed, field = 'file') {
-  const files = (Array.isArray(req.files) ? req.files : []).filter((f) => !field || f.fieldname === field || f.fieldname === `${field}[]` || f.fieldname === 'files' || f.fieldname === 'files[]');
+  const names = new Set([field, 'files', ...(FIELD_ALIASES[field] || [])].flatMap((n) => [n, `${n}[]`]));
+  const files = (Array.isArray(req.files) ? req.files : []).filter((f) => !field || names.has(f.fieldname));
   if (!files.length) throw E(field, `The ${field} field is required (send multipart/form-data).`);
   return files.map((f) => {
     const ext = EXT[path.extname(f.originalname || '').slice(1).toLowerCase()];

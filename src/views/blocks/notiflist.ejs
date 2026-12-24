@@ -1,0 +1,20 @@
+<%
+    // Full notification list (what the bell's "View all" should show); same sources as partials/topbar.ejs
+    const ExecutiveDashboard = require('../services/ExecutiveDashboard');
+    let __all = await (await ExecutiveDashboard.make({ query: {} }, auth_user)).alerts();
+    for (const svc of ['IntlAgents', 'SmartAlert', 'support/cases']) { try { __all = __all.concat(await require('../services/' + svc).bellItems(auth_user)); } catch (e) { /* optional */ } }
+    __all = __all.filter((n) => n[0] !== 'All clear');
+%>
+<div class="card" style="grid-column:1/-1">
+    <div class="card-h"><h3>All notifications (<%= __all.length %>)</h3></div>
+    <div class="card-b" style="padding:0">
+        <% if (!__all.length) { %><div style="padding:22px;text-align:center;color:var(--muted)">You're all caught up.</div><% } %>
+        <% for (const [t, s, ti, c, i, lnk] of __all) { const l = lnk || ['dashboard', 'business-alerts']; %>
+            <a href="/admin/notifications/read?sig=<%= encodeURIComponent(t + '|' + s) %><%= typeof l === 'string' ? '&u=' + encodeURIComponent(l) : '&m=' + l[0] + '&s=' + l[1] + (l[2] ? '&u=' + encodeURIComponent(l[2]) : '') %>" style="display:flex;gap:12px;align-items:center;padding:12px 18px;border-bottom:1px solid #edf2fa">
+                <span class="ico-circle <%= c %>" style="width:36px;height:36px"><%- icon(i, {style: 'width:17px;height:17px'}) %></span>
+                <span style="flex:1"><b><%= t %></b><small style="display:block;color:var(--muted)"><%= s %></small></span>
+                <small style="color:#8a9bb8;white-space:nowrap"><%= ti %></small>
+            </a>
+        <% } %>
+    </div>
+</div>

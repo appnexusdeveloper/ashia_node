@@ -24,9 +24,26 @@ r.get('/depot-report.csv', async (req, res) => { try { const d = await DA.report
 r.get('/geofence-settings', h(() => require('../services/TripGeo').cfgSettings())); r.put('/geofence-settings', h((q) => require('../services/TripGeo').saveCfg(B(q), c(q))));
 r.get('/settings-audit', h((q) => SA.settingsAudit(q.query.limit)));
 r.get('/bookings/:id/inspection', h((q) => require('../services/TripInspection').forAdmin(q.params.id)));
+r.get('/bookings/:id/inspection/photos/:idx', async (q, res) => { try { const f = await require('../services/TripInspection').photoFile(q.params.id, q.params.idx); res.setHeader('Content-Type', f.mime); res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Content-Disposition', `inline; filename="${String(f.name).replace(/["\r\n]/g, '')}"`); res.sendFile(f.abs); } catch (e) { res.status(e.status || 500).json({ success: false, message: e.status ? e.message : 'Unexpected server error.' }); } });
 r.put('/bookings/:id/inspection/review', h((q) => require('../services/TripInspection').review(q.params.id, B(q), q.user)));
 r.post('/test-exception', h((q) => require('../services/TripGeo').testException(B(q)), 201));
 r.get('/settings', h(() => SA.settings())); r.put('/settings', h((q) => SA.saveSettings(B(q), c(q))));
+r.param('bid', (req, res, next, id) => (/^\d+$/.test(id) ? next() : res.status(404).json({ success: false, message: 'Booking not found.' })));
+const tcUpload = (req, res, next) => { req.file = (req.files || []).find((f) => f.fieldname === 'file') || null; next(); };   // multipart bodies are parsed globally (memory storage)
+// TRIP CONTROL: Admin moves any active trip stage by stage; every app follows (see services/TripControl.js)
+const TC = require('../services/TripControl');
+r.get('/trip-control/trips', h((q) => TC.list(c(q), q.query)));
+r.get('/trip-control/:bid', h((q) => TC.detail(q.params.bid, c(q))));
+r.post('/trip-control/:bid/move', h(async (q) => { const b = B(q); const to = b.to || null; const cur = await TC.stageOf(q.params.bid); const target = to || (cur.index < TC.KEY.length - 1 ? TC.KEY[cur.index + 1] : null); if (!target) throw Object.assign(new Error('The trip is already completed.'), { status: 409 }); await TC.applyStage(q.params.bid, target, { actor: 'admin', note: b.note, location: b.location, at: b.at, lat: b.lat, lng: b.lng, skip_pod: b.skip_pod === true || b.skip_pod === 'true' }, c(q)); return TC.detail(q.params.bid, c(q)); }));
+r.post('/trip-control/:bid/hold', h(async (q) => { await TC.hold(q.params.bid, B(q), c(q)); return TC.detail(q.params.bid, c(q)); }));
+r.post('/trip-control/:bid/resume', h(async (q) => { await TC.resume(q.params.bid, B(q), c(q)); return TC.detail(q.params.bid, c(q)); }));
+r.post('/trip-control/:bid/checkpoints', h(async (q) => { await TC.addCheckpoint(q.params.bid, B(q), c(q)); return TC.detail(q.params.bid, c(q)); }));
+r.delete('/trip-control/:bid/checkpoints/:cp', h(async (q) => { await TC.removeCheckpoint(q.params.bid, q.params.cp, c(q)); return TC.detail(q.params.bid, c(q)); }));
+r.post('/trip-control/:bid/position', h(async (q) => { await TC.setPosition(q.params.bid, B(q), c(q)); return TC.detail(q.params.bid, c(q)); }));
+r.post('/trip-control/:bid/pod', tcUpload, h(async (q) => { await TC.pod(q.params.bid, B(q), q.file || null, c(q)); return TC.detail(q.params.bid, c(q)); }));
+// DEMO / QA: move a live trip's truck by hand along its route (non-production only; super admin / operations manager)
+r.get('/demo/trips', h((q) => require('../services/DemoDrive').trips(c(q))));
+r.post('/demo/trips/:id/move', h((q) => require('../services/DemoDrive').move(q.params.id, B(q), c(q))));
 r.get('/live-positions', h(async () => { const v = await require('../services/FleetGeo').allPositions(); return { vehicles: v, server_time: new Date().toISOString() }; }));
 r.post('/exceptions/:id/actions', h((q) => SA.exceptionAction(q.params.id, B(q), c(q)), 201));
 r.get('/exceptions', h((q) => require('../services/FleetGeo').exceptions(q.query.days)));
@@ -56,4 +73,20 @@ r.post('/bookings/:id/payment', h((q) => SA.recordVerifiedPayment(q.params.id, B
 r.post('/bookings/:id/trip', h((q) => SA.advanceTrip(q.params.id, B(q).status, null, B(q))));
 r.put('/bookings/:id/assignment', h((q) => SA.changeAssignment(null, q.params.id, B(q))));
 r.post('/bookings/:id/payout/:action', h((q) => SA.payoutAction(q.params.id, q.params.action, B(q))));
+// ── Quotation -> transporter bidding workflow (admin only; transporter prices are never sent to customer/transporter endpoints)
+const BD = require('../services/Bidding');
+r.param('bid', (req, res, next, id) => (/^\d+$/.test(id) ? next() : res.status(404).json({ success: false, message: 'Bid not found.' })));
+r.get('/bidding/settings', h(() => BD.cfg())); r.put('/bidding/settings', h((q) => BD.saveConfig(B(q), c(q))));
+r.get('/bids', h((q) => BD.list({ status: q.query.status, booking_id: /^\d+$/.test(String(q.query.booking_id || '')) ? q.query.booking_id : null })));
+r.get('/bookings/:id/bid', h((q) => BD.bookingState(q.params.id)));
+r.get('/bookings/:id/lifecycle', h(async (q) => ({ lifecycle: await BD.lifecycle(q.params.id), history: await BD.history(q.params.id) })));
+r.get('/bookings/:id/customer-quotations', h((q) => BD.customerAcceptance(q.params.id)));
+r.post('/bookings/:id/bids', h((q) => BD.createBid(q.params.id, B(q), c(q)), 201));
+r.post('/bookings/:id/rebid', h((q) => BD.rebid(q.params.id, B(q), c(q))));
+r.get('/bids/:bid', h((q) => BD.detail(q.params.bid)));
+r.post('/bids/:bid/publish', h((q) => BD.publish(q.params.bid, B(q), c(q))));
+r.post('/bids/:bid/extend-radius', h((q) => BD.publish(q.params.bid, B(q), c(q))));
+r.get('/bids/:bid/comparison', h((q) => BD.comparison(q.params.bid)));
+r.post('/bids/:bid/select', h((q) => BD.select(q.params.bid, B(q), c(q))));
+r.post('/bids/:bid/cancel', h((q) => BD.cancelBid(q.params.bid, B(q), c(q))));
 module.exports = r;

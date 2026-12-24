@@ -131,6 +131,7 @@ class ScreenController {
     const m = await Portal.module(module);
     let s = await Portal.screen(module, screen);
     abort_unless(m && s, 404);
+    if (module === 'global-ops' && screen === 'active-trips') return res.render('screens/active-trips', { module, mod: m, slug: screen, screen: s, dash: null });
     if (module === 'payments' && screen === 'wallet-admin') return res.redirect('/admin/payments/wallets');
     if (module === 'customers') return res.render('screens/customers', { module, mod: m, slug: screen, screen: s, dash: null, mode: 'list', sid: null, auth_user: req.user });
     if (module === 'shipments') return res.render('screens/shipments', { module, mod: m, slug: screen, screen: s, dash: null, mode: 'list', sid: null });

@@ -12,7 +12,7 @@
  <% if (d.canEdit) { %><small><a href="#" data-reset="<%= s.key %>">reset to default (<%= s.def === '' ? 'blank' : s.def %>)</a></small><% } %></label><% } %></div></div><% } %>
 <% if (d.canEdit) { %><button class="btn primary" id="ssave">Save changes</button> <span data-out style="font-size:13px"></span><% } %></form>
 <h3>Change history</h3><div class="card" style="overflow:auto"><table class="tbl" style="width:100%"><thead><tr><th>When</th><th>Setting</th><th>From</th><th>To</th><th>User</th></tr></thead><tbody>
-<% for (const h of d.history) { %><tr><td><%= new Date(h.created_at).toISOString().replace('T', ' ').slice(0, 16) %></td><td><code><%= h.key %></code></td><td><%= h.old_value %></td><td><%= h.new_value %></td><td>#<%= h.user_id || '—' %></td></tr><% } %>
+<% for (const h of d.history) { %><tr><td><span data-utc="<%= new Date(h.created_at).toISOString() %>"><%= new Date(h.created_at).toISOString().replace('T', ' ').slice(0, 16) %></span></td><td><code><%= h.key %></code></td><td><%= h.old_value %></td><td><%= h.new_value %></td><td>#<%= h.user_id || '—' %></td></tr><% } %>
 <% if (!d.history.length) { %><tr><td colspan="5" style="text-align:center;padding:16px;color:#6b7a90">No changes yet.</td></tr><% } %></tbody></table></div>
 <script>
 function mcPost(url, body) { var p = new URLSearchParams(); Object.keys(body).forEach(function (k) { p.append(k, body[k]); }); return fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: p.toString() }).then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); }); }

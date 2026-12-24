@@ -37,9 +37,11 @@ async function ensureRecords(bookingId, t) {
   const supplier = str(d.supplier_name) || null;
   const label = (b.scope === 'domestic' ? 'Domestic ' : '') + (b.mode === 'air' ? 'Air Freight' : 'Sea Freight');
 
-  await run(`UPDATE bookings SET booking_type = COALESCE(booking_type, :btype), currency = COALESCE(currency, 'XAF'), approval_status = COALESCE(approval_status, 'Not Submitted'),
+  // currency: the booking's own, else the one the currency rule gives for its route (INR for India, XAF for Cameroon, USD for international) - never a blanket XAF
+  let cdef = 'XAF'; try { cdef = require('../support/CurrencyRule').forBooking(b, null).currency; } catch (e) { /* keep the legacy default */ }
+  await run(`UPDATE bookings SET booking_type = COALESCE(booking_type, :btype), currency = COALESCE(currency, :cdef), approval_status = COALESCE(approval_status, 'Not Submitted'),
     service_type = COALESCE(service_type, :lb), transport_mode = COALESCE(transport_mode, :tm), payment_status = COALESCE(payment_status, 'Unpaid'), booking_date = COALESCE(booking_date, :bd), total_packages = COALESCE(total_packages, :pk), updated_at = :t WHERE id = :i`,
-  { lb: label, btype: b.scope === 'domestic' ? (b.mode === 'air' ? 'Domestic Air Freight' : 'Domestic Sea Freight') : 'International Freight', tm: b.mode === 'air' ? 'Air' : 'Sea', bd: now.toISOString().slice(0, 10), pk: Number(d.packages) || 1, t: now, i: b.id }, t);
+  { cdef, lb: label, btype: b.scope === 'domestic' ? (b.mode === 'air' ? 'Domestic Air Freight' : 'Domestic Sea Freight') : 'International Freight', tm: b.mode === 'air' ? 'Air' : 'Sea', bd: now.toISOString().slice(0, 10), pk: Number(d.packages) || 1, t: now, i: b.id }, t);
 
   if (b.scope === 'domestic' && b.booking_type === 'Domestic Freight') await run('UPDATE bookings SET booking_type=:bt, service_type=COALESCE(service_type, :lb) WHERE id=:i', { bt: label, lb: label, i: b.id }, t);   // older domestic air/sea rows were typed like road freight
   // Pickup/Delivery fall back to the origin/destination text the customer entered; the contact is the customer for pickup (export) / delivery (import).
@@ -68,11 +70,13 @@ async function ensureRecords(bookingId, t) {
   if (!(await one('SELECT id FROM quotations WHERE booking_id=:i AND deleted_at IS NULL', { i: b.id }, t))) {
     const lines = JSON.stringify({ cargo: { description: b.cargo_description, category: d.category || null, weight_kg: Number(b.weight_kg) || null, quantity: Number(d.packages) || null }, origin: b.origin, destination: b.destination, pickup_date: b.pickup_date, mode: b.mode, trade_type: b.trade_type });
     const number = code('QT');
-    await run("INSERT INTO quotations (number, customer_id, service, route, amount, margin, valid_until, status, booking_id, currency, lines, created_at, updated_at) VALUES (:n,:c,:s,:r,0,0,:v,'Under Review',:b,'XAF',:l,:t,:t)",
-      { n: number, c: b.customer_id, s: label.slice(0, 30), r: `${b.origin} → ${b.destination}`.slice(0, 120), v: plusDays(14), b: b.id, l: lines, t: now }, t);
+    await run("INSERT INTO quotations (number, customer_id, service, route, amount, margin, valid_until, status, booking_id, currency, lines, created_at, updated_at) VALUES (:n,:c,:s,:r,0,0,:v,'Under Review',:b,:cur,:l,:t,:t)",
+      { cur: b.currency || cdef, n: number, c: b.customer_id, s: label.slice(0, 30), r: `${b.origin} → ${b.destination}`.slice(0, 120), v: plusDays(14), b: b.id, l: lines, t: now }, t);
     const q = await one('SELECT id FROM quotations WHERE number=:n', { n: number }, t);
     await run("INSERT INTO quote_events (quotation_id, kind, amount, note, created_at, updated_at) VALUES (:q,'request',NULL,:n,:t,:t)",
       { q: q.id, n: `Booking ${b.number}: ${str(b.cargo_description).slice(0, 120)} · ${b.weight_kg} kg`, t: now }, t);
+    // once per request (this branch only runs when the quote row is first created): the customer is told pricing is under review - no price, no quotation number
+    const tm = setTimeout(() => { require('./Notifier').notify(b.customer_id, 'booking', 'Booking request received', `Booking ${b.number} was received. Pricing is under review; we will send your quotation soon.`, { booking_id: b.id, booking_number: b.number }).catch(() => {}); }, 400); if (tm.unref) tm.unref();   // after the caller's transaction (if any) has committed
   }
   const lq = await one('SELECT id FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id }, t);
   if (lq && !b.quotation_id) await run('UPDATE bookings SET quotation_id=:q WHERE id=:i', { q: lq.id, i: b.id }, t); await syncDetails(b, t);
@@ -80,18 +84,18 @@ async function ensureRecords(bookingId, t) {
 }
 
 /** A priced quote becomes the booking price. Safe for any booking: only international air/sea bookings are touched. */
-async function applyQuotePrice(quotation, t) {
+async function applyQuotePrice(quotation, t, anyBooking) {
   if (!quotation || !quotation.booking_id) return;
   const b = await one('SELECT * FROM bookings WHERE id=:i AND deleted_at IS NULL', { i: quotation.booking_id }, t);
-  if (!isFreight(b)) return;
+  if (!b || (!anyBooking && !isFreight(b))) return;   // anyBooking: the customer accepted an admin quotation for a road booking
   const total = Number(quotation.amount) || 0; if (!(total > 0)) return;
   const cur = quotation.currency || b.currency || 'XAF'; const now = new Date();
   const lines = parse(quotation.lines); const items = Array.isArray(lines.line_items) ? lines.line_items : [];
   const amt = (c) => items.filter((x) => x.code === c).reduce((s, x) => s + (Number(x.amount) || 0), 0);
   // Same line items as the quote: base -> freight, handling -> handling, fuel (+ option / other surcharges) -> additional, agreed discount -> discount, VAT -> tax.
-  const tax = amt('tax'); const known = ['base', 'fuel', 'handling', 'tax', 'offer_adjustment'];
+  const tax = amt('tax'); const known = ['base', 'fuel', 'handling', 'tax', 'offer_adjustment', 'discount'];
   const other = items.filter((x) => !known.includes(x.code)).reduce((s, x) => s + (Number(x.amount) || 0), 0); const adj = amt('offer_adjustment');
-  const handling = amt('handling'); const additional = amt('fuel') + other + (adj > 0 ? adj : 0); const discount = adj < 0 ? -adj : 0;
+  const handling = amt('handling'); const additional = amt('fuel') + other + (adj > 0 ? adj : 0); const discount = (adj < 0 ? -adj : 0) + Math.abs(amt('discount'));   // 'discount' = the admin's discount on the total (stored as a negative line)
   const freight = items.length ? amt('base') : total - tax;
   const sub = freight + handling + additional - discount;
   const rate = Number.isFinite(Number(lines.vat_rate)) && lines.vat_rate !== undefined && lines.vat_rate !== null ? Number(lines.vat_rate) : (sub > 0 ? Math.round((tax / sub) * 10000) / 100 : 0);
@@ -158,12 +162,15 @@ async function raiseInvoiceForPriced(bookingId, t) {
 /** Customer-facing stage of ANY booking (one function for the customer API and the admin panel): Submitted > Under Review > Quoted > Awaiting payment > Paid > Confirmed. */
 const STEPS = {
   submitted: ['Submitted', 'Booking submitted. Our team will review it shortly.'],
-  quote_under_review: ['Quote under review', 'Quote under review. We are preparing your price.'],
+  quote_under_review: ['Quote under review', 'Pricing is under review. We are preparing your quotation; the price will appear here once it is sent.'],
   quoted: ['Quoted', 'Your quote is ready. Review and accept it to continue.'],
   awaiting_payment: ['Awaiting payment', 'Quote accepted. Pay now to move your booking forward.'],
   approved: ['Approved', 'Booking approved. Pay the invoice to confirm it.'],
   paid: ['Paid — awaiting approval', 'Payment received. Your booking is waiting for the required approval.'],
   confirmed: ['Confirmed', 'Booking confirmed.'],
+  in_transit: ['In transit', 'Your shipment is on its way.'],
+  delivered: ['Delivered', 'Your shipment has been delivered.'],
+  completed: ['Completed', 'Your booking is complete.'],
   info_requested: ['Information needed', 'We need more information to continue. Please check the request.'],
   rejected: ['Rejected', 'Booking rejected.'],
   cancelled: ['Cancelled', 'Booking cancelled.'],
@@ -173,6 +180,8 @@ function customerStatus(b, quote) {
   const unpaid = b.payment_status !== 'Paid' && b.payment_status !== 'Refunded';
   const key = (() => {
     if (st === 'Rejected') return 'rejected'; if (st === 'Cancelled') return 'cancelled'; if (st === 'Additional Information Required' || st === 'Info Requested') return 'info_requested';
+    // once the goods move, the stage follows the trip; an unpaid balance is reported separately (payment_required / balance)
+    if (st === 'Completed') return 'completed'; if (st === 'Delivered') return 'delivered'; if (st === 'In Transit' || st === 'Dispatched') return 'in_transit';
     if (st === 'Confirmed' || st === 'Shipment Created') return 'confirmed'; if (b.payment_status === 'Paid') return st === 'Approved' || b.approval_status === 'Approved' ? 'confirmed' : 'paid';   // paid AND approved = nothing left to wait for
     if (quote && quote.status === 'Accepted') return unpaid && st === 'Approved' ? 'approved' : 'awaiting_payment';
     if (st === 'Approved') return quote && quote.status === 'Approved' ? 'quoted' : (Number(b.amount) > 0 ? 'awaiting_payment' : 'approved');
@@ -186,7 +195,7 @@ function customerStatus(b, quote) {
 /** Fields every customer booking endpoint adds. `quote` = latest quotation row (or null). */
 function stageFields(b, quote) {
   const cs = customerStatus(b, quote);
-  return { customer_status: cs.label, customer_status_key: cs.key, customer_status_text: cs.text, quotation_status_text: quote ? quoteLabel(quote.status) : null, payment_required: cs.key === 'awaiting_payment' || cs.key === 'approved' || cs.key === 'quoted' };
+  return { customer_status: cs.label, customer_status_key: cs.key, customer_status_text: cs.text, quotation_status_text: quote ? quoteLabel(quote.status) : null, payment_required: cs.key === 'awaiting_payment' || cs.key === 'approved' || cs.key === 'quoted' || (['in_transit', 'delivered', 'completed'].includes(cs.key) && b.payment_status !== 'Paid' && b.payment_status !== 'Refunded' && Number(b.amount) > 0) };
 }
 /** Customer-safe timeline (UTC, sorted): submitted, documents, quote ready / accepted, status changes. No staff names or internal remarks. */
 const SAFE = { 'Booking submitted': 'Submitted', 'Document uploaded': 'Document uploaded', 'Quote sent': 'Quote ready', 'Quote accepted': 'Quote accepted', 'Payment received': 'Payment received', 'Wallet payment': 'Payment received', 'Transporter assigned': 'Transporter assigned', 'Dispatch scheduled': 'Dispatch scheduled', 'Dispatch released': 'Dispatch released', Dispatched: 'Dispatched', 'In transit': 'In transit', 'Trip picked up': 'Picked up', 'Trip in transit': 'In transit', 'Trip delivered': 'Delivered' };
@@ -233,10 +242,10 @@ async function fillInvoice(invoiceId, t) {
   let items = await one('SELECT COUNT(*) n FROM invoice_items WHERE invoice_id=:i', { i: inv.id }, t);
   if (!Number(items.n)) {
     let l = q && q.lines; if (typeof l === 'string') { try { l = JSON.parse(l); } catch (_) { l = null; } }
-    let li = l && Array.isArray(l.line_items) ? l.line_items.filter((x) => x && x.code !== 'tax' && Number(x.amount) > 0) : [];
+    let li = l && Array.isArray(l.line_items) ? l.line_items.filter((x) => x && x.code !== 'tax' && (Number(x.amount) > 0 || x.code === 'discount')) : [];
     if (!li.length) li = await bookingLines(inv, t);
     const rate = l && Number(l.vat_rate) > 0 ? Number(l.vat_rate) : 0; const now = new Date();
-    for (const x of li) await run('INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, tax_rate, discount, line_total, created_at, updated_at) VALUES (:i,:d,1,:a,:r,0,:a,:t,:t)', { i: inv.id, d: String(x.label || x.description || 'Charge').slice(0, 255), a: Number(x.amount), r: rate, t: now }, t);
+    for (const x of li) await run('INSERT INTO invoice_items (invoice_id, description, quantity, unit_price, tax_rate, discount, line_total, created_at, updated_at) VALUES (:i,:d,1,:a,:r,0,:a,:t,:t)', { i: inv.id, d: String(x.label || x.description || 'Charge').slice(0, 255), a: Number(x.amount), r: x.code === 'discount' ? 0 : rate, t: now }, t);   // the discount is taken off the total price after tax, so it carries no tax rate
   }
   const [sum] = await sequelize.query('SELECT COALESCE(SUM(line_total),0) sub, COALESCE(SUM(line_total*tax_rate/100),0) tax FROM invoice_items WHERE invoice_id=:i', { replacements: { i: inv.id }, type: 'SELECT', transaction: t });
   await run('UPDATE invoices SET currency=:c, subtotal=:s, tax_total=:x WHERE id=:i', { c: cur, s: Number(sum.sub), x: Number(sum.tax), i: inv.id }, t);

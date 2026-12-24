@@ -71,7 +71,11 @@ async function estimate(raw, opt = {}) {
   const lane = lanes.find((l) => eq(l.from_city, o.pickup.city) && eq(l.to_city, o.delivery.city));
   let km = o.distance_km; let states = []; let routeSource = 'client';
   if (lane) { km = Number(lane.distance_km); states = parse(lane.states_crossed, []); routeSource = 'lane'; }
-  else if (!(km > 0) && o.pickup.lat != null && o.delivery.lat != null) { km = Math.round(haversineKm(o.pickup, o.delivery) * sNum(S, 'road_factor', 1.3)); routeSource = 'estimated'; }
+  else if (!(km > 0) && o.pickup.lat != null && o.delivery.lat != null) {
+    // the real road distance (the same one the route screens show) before a straight line x factor, which can be 20% longer than the road (180 km vs 152 km)
+    let rk = null; try { rk = await Promise.race([require('./Maps').routeKm(o.pickup.lat, o.pickup.lng, o.delivery.lat, o.delivery.lng), new Promise((r) => setTimeout(() => r(null), 2500))]); } catch (e) { rk = null; }
+    if (rk > 0) { km = rk; routeSource = 'route'; } else { km = Math.round(haversineKm(o.pickup, o.delivery) * sNum(S, 'road_factor', 1.3)); routeSource = 'estimated'; }
+  }
   if (!states.length) states = [...new Set([o.pickup.state, o.delivery.state].filter(Boolean))];
   const route = { distance_km: km || null, states_crossed: states, source: routeSource };
   if (!(km > 0)) return finish(o, POR('The road distance for this lane is not available yet.', { currency, route, chargeable_weight_kg: chargeable }), opt);
@@ -200,7 +204,7 @@ async function estimate(raw, opt = {}) {
   if (step > 0) { const st = dec(step); const r = divRound(total, st) * st; rounding = r - total; total = r; }
   const validHours = sNum(S, 'valid_hours', 24); const validUntil = new Date(Date.now() + validHours * 3600000).toISOString();
   const result = {
-    price_on_request: false, is_firm: !tollEstimate && routeSource !== 'estimated', currency, route, chargeable_weight_kg: chargeable, vehicle, load_type: o.load_type,
+    price_on_request: false, is_firm: !tollEstimate && routeSource !== 'estimated' && routeSource !== 'route', currency, route, chargeable_weight_kg: chargeable, vehicle, load_type: o.load_type,
     lines: lines.map((l) => ({ code: l.code, label: l.label, amount: out(l.amount), rule: l.rule, ...(l.note ? { note: l.note } : {}) })),
     subtotal: out(taxableGross), discount: out(discount), discount_label: discountLabel, taxable_amount: out(taxable), taxable_value: out(taxable), grand_total_before_rounding: out(taxable + taxTotal),
     taxes: taxes.map((t) => ({ code: t.code, label: t.label, rate: t.rate, amount: out(t.amount) })), tax_total: out(taxTotal), rounding: out(rounding), total: out(total), grand_total: out(total), valid_until: validUntil, distance_km: km, vehicle_class: vc.name, unavailable_services: unavailable, pickup_slot_used: o.pickup_slot || (o.time_known ? 'time of pickup_at' : null),

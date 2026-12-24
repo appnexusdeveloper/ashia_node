@@ -195,6 +195,19 @@ PAGES.bookings = async (id) => {
   const ch = () => { st.search = $('#s').value.trim(); st.status = $('#st').value; st.from = $('#f1').value; st.to = $('#f2').value; page = 1; draw().catch((e) => toast(e.message, true)); };
   ['s', 'st', 'f1', 'f2'].forEach((i) => { $('#' + i).onchange = ch; }); await draw();
 };
+/** Booking Details > Quotation: before the quotation is sent only a "pricing under review" message (no price, no quotation number); after it, the itemised breakdown from the backend. */
+function quotationCards(b) {
+  const sent = (b.quotations || []).filter((x) => Number(x.amount) > 0);
+  if (!sent.length) return `<div class="card" style="background:var(--tint)"><b>Pricing under review</b><br><span class="muted">${esc(b.pricing_message || 'Your booking request was received. Pricing is under review; your quotation will appear here once it is ready.')}</span></div>`;
+  return sent.map((x) => {
+    const items = ((x.lines || {}).line_items || []).filter((l) => Number(l.amount) !== 0); const cur = x.currency; const expired = x.status === 'Expired' || (x.status === 'Approved' && String(x.valid_until).slice(0, 10) < new Date().toISOString().slice(0, 10));
+    const rows = items.map((l) => `<tr><td>${esc(l.label)}</td><td style="text-align:right">${money(l.amount, cur)}</td></tr>`).join('');
+    return `<div class="card" style="background:var(--tint)"><b>${esc(x.quotation_number || 'Quotation')}</b>${x.current_revision > 1 ? ` <span class="muted">revision ${x.current_revision}</span>` : ''} ${pill(expired ? 'Expired' : x.status === 'Approved' ? 'Quoted' : x.status)}<br><span class="muted">Valid until ${dt(x.valid_until)}</span>
+    <div class="tw"><table>${rows}${x.subtotal != null ? `<tr><td><b>Subtotal</b></td><td style="text-align:right"><b>${money(x.subtotal, cur)}</b></td></tr>` : ''}${x.tax_total != null ? `<tr><td>Tax</td><td style="text-align:right">${money(x.tax_total, cur)}</td></tr>` : ''}${Number(x.rounding) ? `<tr><td>Rounding adjustment</td><td style="text-align:right">${money(x.rounding, cur)}</td></tr>` : ''}<tr><td><b>Final quoted amount (${esc(cur)})</b></td><td style="text-align:right"><b>${money(x.amount, cur)}</b></td></tr></table></div>
+    <span class="muted">${esc(x.terms || '')}</span>
+    ${x.status === 'Approved' && !expired ? `<div class="bar"><button class="btn sm" data-q="accept" data-id="${x.id}" data-rev="${x.current_revision || ''}">Accept Quotation</button><button class="btn danger sm" data-q="decline" data-id="${x.id}" data-rev="${x.current_revision || ''}">Reject Quotation</button><button class="btn ghost sm" data-q="revision" data-id="${x.id}">Ask for clarification</button></div>` : (expired ? '<span class="muted">This quotation has expired. We will send a new one if you still need it.</span>' : '')}</div>`;
+  }).join('');
+}
 async function bookingDetail(id) {
   const b = (await api('GET', `/customer/freight/bookings/${id}`)).data; const d = b.details || {};
   const ship = (await api('GET', `/customer/bookings/${id}`)).data.shipment;
@@ -203,8 +216,7 @@ async function bookingDetail(id) {
   <div><label>Service</label>${esc(b.service)}</div><div><label>Route</label>${esc(b.origin)} &rarr; ${esc(b.destination)}</div><div><label>Pickup</label>${dt(b.pickup_date)}</div><div><label>Weight</label>${esc(b.weight_kg)} kg</div><div><label>Packages</label>${esc(d.packages)}</div><div><label>Shipment</label>${ship ? `<a href="#/shipments/${ship.id}">${esc(ship.number)}</a>` : 'Created after approval'}</div></div>
   <p>${esc(b.cargo_description)}</p>${b.info_request ? `<div class="err">Information requested: ${esc(b.info_request)}</div>` : ''}
   <div class="bar">${live ? '<button class="btn danger sm" id="cx">Request cancellation</button>' : ''}${b.scope === 'international' && ['Approved', 'Confirmed'].includes(b.status) ? '<button class="btn sm" id="cu">Request customs clearance</button>' : ''}</div></div>
-  <div class="card"><h3>Quotations</h3>${b.quotations.length ? b.quotations.map((x) => `<div class="card" style="background:var(--tint)"><b>${esc(x.number)}</b> ${pill(x.status)} &mdash; <b>${money(x.amount, x.currency)}</b> <span class="muted">valid until ${dt(x.valid_until)}</span><br>${Object.entries(x.lines || {}).filter(([, v]) => v).map(([k, v]) => `${esc(k)}: ${money(v, x.currency)}`).join(' &middot; ')}<br><span class="muted">${esc(x.terms || '')}</span>
-  ${x.status === 'Approved' ? `<div class="bar"><button class="btn sm" data-q="accept" data-id="${x.id}">Accept</button><button class="btn danger sm" data-q="decline" data-id="${x.id}">Reject</button><button class="btn ghost sm" data-q="revision" data-id="${x.id}">Ask for clarification</button></div>` : ''}</div>`).join('') : empty('No quotation yet. You will be notified when it is ready.')}</div>
+  <div class="card"><h3>Quotation</h3>${quotationCards(b)}</div>
   <div class="card"><h3>Documents</h3><div class="tw"><table><tr><th>Required</th><th>Status</th></tr>${b.required_documents.map((r) => `<tr><td>${esc(r.label)}</td><td>${r.uploaded ? pill('Approved').replace('Approved', 'Uploaded') : '<span class="pill p-amber">Missing</span>'}</td></tr>`).join('')}</table></div>
   ${b.documents.map((x) => `<p><a href="#" data-dl="${x.id}">${esc(x.original_name)}</a> <span class="muted">(${esc(x.doc_type)}, ${Math.round(x.size / 1024)} KB)</span></p>`).join('')}
   ${live ? `<form id="uf" class="bar"><select name="doc_type">${Object.entries((S.cfg || (S.cfg = null, { documents: {} })).documents || {}).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select><input type="file" name="file" accept=".pdf,.png,.jpg,.jpeg" required style="max-width:260px"><button class="btn sm">Upload</button></form><span class="muted">PDF/JPG/PNG up to 10 MB</span>` : ''}</div>`;
@@ -213,6 +225,8 @@ async function bookingDetail(id) {
     const k = bt.dataset.q; let body = {};
     if (k === 'decline' && !(await confirmBox('Reject this quotation?'))) return; if (k === 'accept' && !(await confirmBox('Accept this quotation?'))) return;
     if (k === 'revision') { const n = await askBox('Request clarification', 'What would you like clarified?'); if (!n) return; body = { note: n }; }
+    if (k === 'accept' || k === 'decline') body = { revision: bt.dataset.rev ? Number(bt.dataset.rev) : undefined };
+    if (k === 'decline') { const why = await askBox('Reject quotation', 'Reason (optional)'); if (why) body.reason = why; }
     try { await api('POST', `/quotes/${bt.dataset.id}/${k}`, body); toast('Done.'); bookingDetail(id); } catch (e) { toast(e.message, true); } }; });
   if ($('#cx')) $('#cx').onclick = async () => { const r = await askBox('Request cancellation', 'Reason'); if (!r) return; try { await api('POST', `/bookings/${id}/cancel`, { reason: r }); toast('Cancellation requested.'); bookingDetail(id); } catch (e) { toast(e.message, true); } };
   if ($('#cu')) $('#cu').onclick = async () => { try { await api('POST', '/customer/customs', { booking_id: id }); toast('Customs clearance requested.'); location.hash = '#/customs'; } catch (e) { toast(e.message, true); } };

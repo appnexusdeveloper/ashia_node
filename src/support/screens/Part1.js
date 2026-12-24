@@ -29,7 +29,7 @@ class Part1 extends Presets {
             'driver-transporter-performance' : Part1.s('Driver & Transporter Performance', [{'t' : 'analytics', 'src' : 'people', 'span' : 12}], 'Driver and transporter counts, status and ratings from live data', []),
             'customer-analytics' : Part1.s('Customer Analytics', [{'t' : 'analytics', 'src' : 'customers', 'span' : 12}], 'Customer growth, KYC status and top customers from live data', []),
             'branch-regional' : Part1.s('Branch & Regional Performance', [{'t' : 'analytics', 'src' : 'branches', 'span' : 12}], 'Branches by country from live data', []),
-            'business-alerts' : Part1.s('Business Alerts & Executive Notifications', [{'t' : 'analytics', 'src' : 'alerts', 'span' : 12}], 'Everything that needs attention, counted from live data', []),
+            'business-alerts' : Part1.s('Business Alerts & Executive Notifications', [{'t' : 'notiflist', 'span' : 12}, {'t' : 'analytics', 'src' : 'alerts', 'span' : 12}], 'Everything that needs attention, counted from live data', []),
         }, 'blue');
     }
 
@@ -44,6 +44,8 @@ class Part1 extends Presets {
                 B.map('Live Fleet Map', 9, {'h' : 560, 'live' : true}),
                 Object.assign(B.alerts('Vehicles on the Road', [], 3), { live_list: true }),
             ], 'Real-time vehicle and shipment positions', ['Filters|filter', 'Full Screen|maximize|primary']),
+            // Rendered by views/screens/active-trips.ejs (/admin/smart-alert-api/trip-control): move any active road trip stage by stage; every app follows.
+            'active-trips' : Part1.s('Active Trips', [], 'Move any active road trip to its next stage, hold or resume it, set the vehicle position and handle the proof of delivery', []),
             'delayed-at-risk' : Part1.s('Delayed & At-Risk Shipments', [
                 {'t' : 'delayboard', 'title' : 'Shipments Needing Attention', 'span' : 12},
             ], 'Live from shipments on the road: past their expected delivery date, due soon, on hold or with a tracking exception'),

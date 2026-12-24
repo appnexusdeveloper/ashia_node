@@ -296,10 +296,47 @@ route('GET', '/admin/notifications/read', 'notifications.read', ...A, async (req
       await require('../models').sequelize.query('INSERT INTO portal_settings (key, value, created_at, updated_at) VALUES (:k, :v, :t, :t) ON CONFLICT (key) DO UPDATE SET value=:v, updated_at=:t', { replacements: { k: key, v: true, t: now } });
     } catch (e) { /* session copy still applies */ }
   }
+  if (/^\/admin\/[a-z0-9\/-]+(\?[a-z0-9_=&-]*)?(#[a-z0-9_-]+)?$/i.test(String(q.u || ''))) return res.redirect(String(q.u));
   if (safe(q.m) && safe(q.s)) return res.redirect(`/admin/${q.m}/${q.s}`);
   return res.redirect('/admin/dashboard/business-alerts');
 });
-route('GET', '/admin', 'admin.root', (req, res) => res.redirect('/admin/dashboard'));
+// Live bell: the same partial the top bar renders, re-fetched by public/shared/live-notifications.js so new alerts appear without a page reload.
+route('GET', '/admin/notifications/bell', 'notifications.bell', ...A, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  return res.render('partials/bell', { auth_user: req.user });
+});
+// Newest customer bookings awaiting review (polled by public/shared/new-booking-alert.js to ring the alarm + pop the dialog)
+route('GET', '/admin/notifications/new-bookings', 'notifications.newBookings', ...A, async (req, res) => {
+  try {
+    const rows = await require('../models').sequelize.query(
+      `SELECT b.id, b.number, b.service, b.origin, b.destination, b.created_at, c.name AS customer
+         FROM bookings b LEFT JOIN customers c ON c.id = b.customer_id
+        WHERE b.deleted_at IS NULL AND b.status IN ('Pending', 'Submitted')
+        ORDER BY b.id DESC LIMIT 10`, { type: 'SELECT' });
+    let quotes = [];
+    try { quotes = await require('../models').sequelize.query(
+      "SELECT q.id, q.number, q.service, q.route, q.created_at, c.name AS customer FROM quotations q LEFT JOIN customers c ON c.id = q.customer_id WHERE q.deleted_at IS NULL AND q.status IN ('Pending', 'Under Review') ORDER BY q.id DESC LIMIT 10", { type: 'SELECT' }); } catch (e) { /* quotes optional */ }
+    // Transporter-side events that need an admin (quotation submitted/revised, pre-trip inspection submitted, booking accepted, extra charge, bidding closed ...): written to action_log by SmartAlert.notifyAdmins; newest first, id is the cursor.
+    let tquotes = [];
+    try {
+      const logs = await require('../models').sequelize.query("SELECT id, label, context, created_at FROM action_log WHERE page = 'smart-alert' AND event = 'admin_attention' AND label NOT IN ('Transporter assigned', 'Provider document expiring') ORDER BY id DESC LIMIT 10", { type: 'SELECT' });
+      const ids = [...new Set(logs.map((r) => (/\(booking (\d+)\)\s*$/.exec(r.context || '') || [])[1]).filter(Boolean))];
+      const nums = {}; if (ids.length) for (const b of await require('../models').sequelize.query(`SELECT id, number FROM bookings WHERE id IN (${ids.map(Number).join(',')})`, { type: 'SELECT' })) nums[String(b.id)] = b.number;
+      const Bd = require('../services/Bidding'); const isQuote = (r) => /quotation/i.test(r.label || ''); const revs = await Promise.all(logs.map((r) => { const m = /\(booking (\d+)\)\s*$/.exec(r.context || ''); return m && /^New transporter quotation/i.test(r.label || '') ? Bd.revisionFor(m[1], r.context, r.created_at) : null; }));
+      tquotes = logs.map((r, i) => { const m = /\(booking (\d+)\)\s*$/.exec(r.context || ''); const bid = m ? m[1] : null; const rv = revs[i]; const anchor = /inspection/i.test(r.label || '') ? '#sa-insp' : isQuote(r) ? '#bid-card' : ''; return { id: Number(r.id), kind: r.label || 'Update', number: bid ? (nums[bid] || ('#' + bid)) : '', customer: String(r.context || '').replace(/\s*\(booking \d+\)\s*$/, '').replace(/\s*\[q\d+v\d+\]/, '') || 'A transporter', service: 'Open the booking to review', route: '', created_at: r.created_at, url: bid ? `/admin/bookings/booking-details/${bid}${rv ? `?quotation=${rv.quotation_id}&version=${rv.version}` : ''}${anchor}` : '/admin/bookings/all-bookings' }; });
+    } catch (e) { /* optional */ }
+    res.set('Cache-Control', 'no-store');
+    return res.json({
+      tq_max_id: tquotes.length ? Math.max(...tquotes.map((r) => r.id)) : 0,
+      tquotes,
+      quote_max_id: quotes.length ? Math.max(...quotes.map((r) => Number(r.id))) : 0,
+      quotes: quotes.map((r) => ({ id: Number(r.id), kind: 'Quote request', number: r.number, service: r.service, customer: r.customer || 'Customer', route: r.route || '', created_at: r.created_at, url: `/admin/pricing/quotation-approval/${r.id}` })),
+      max_id: rows.length ? Math.max(...rows.map((r) => Number(r.id))) : 0,
+      items: rows.map((r) => ({ id: Number(r.id), number: r.number, service: r.service, customer: r.customer || 'Customer', route: [r.origin, r.destination].filter(Boolean).join(' → '), created_at: r.created_at, url: `/admin/bookings/booking-details/${r.id}` })),
+    });
+  } catch (e) { return res.json({ max_id: 0, items: [] }); }
+});
+route('GET', '/admin', 'admin.root',(req, res) => res.redirect('/admin/dashboard'));
 route('GET', '/admin/dashboard', 'dashboard', ...A, bind(ScreenController, 'dashboard'));
 route('GET', '/admin/{module}', 'module', ...A, bind(ScreenController, 'module'));
 route('GET', '/admin/{module}/{screen}', 'screen', ...A, bind(ScreenController, 'show'));

@@ -1,0 +1,21 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <a href="/admin/pricing/quotation-approval">Quotation Approval</a> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<style>
+  .qf-grid{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:16px;align-items:start}@media(max-width:1100px){.qf-grid{grid-template-columns:1fr}}
+  .qf-sum dl{display:grid;grid-template-columns:auto 1fr;gap:4px 14px;margin:0;font-size:13px}.qf-sum dt{color:#55657f}.qf-sum dd{margin:0;font-weight:600}
+  .qf-t{width:100%;border-collapse:collapse}.qf-t th,.qf-t td{padding:8px 6px;border-bottom:1px solid #edf1f7;font-size:13px;vertical-align:top;text-align:left}.qf-t th{font-size:11.5px;color:#55657f;text-transform:uppercase}
+  .qf-t input,.qf-t select,.qf-f input,.qf-f select,.qf-f textarea{padding:7px 9px;border:1px solid var(--line);border-radius:8px;font:inherit;background:#fff;max-width:100%}.qf-t input.amt{width:130px;text-align:right}.qf-t .bad,.qf-f .bad{border-color:#c0262c;background:#fff6f6}
+  .qf-err{color:#c0262c;font-size:12px;margin-top:3px}.qf-msg{padding:9px 13px;border-radius:8px;margin-bottom:12px;font-size:13px}.qf-msg.ok{background:#e6f6ec;color:#146c3a}.qf-msg.err{background:#fdeaea;color:#a02020}.qf-msg.warn{background:#fff4d6;color:#7a5a00}.qf-cm{padding:8px 0;border-bottom:1px solid #e5ecf6;font-size:13px}.qf-cm:last-child{border:0}.qf-cm-h{margin-bottom:2px}.qf-actions{position:sticky;bottom:0;z-index:5;display:flex;gap:8px;flex-wrap:wrap;margin:16px -18px -18px;padding:12px 18px;background:#fff;border-top:1px solid #e5ecf6;border-radius:0 0 12px 12px;box-shadow:0 -4px 10px rgba(18,59,120,.06)}.qf-revise-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}.qf-revise-bar .btn{flex:0 0 auto;white-space:nowrap}
+  .qf-tot td{font-weight:700}.qf-tot tr.g td{font-size:15px;color:#123B78;border-top:2px solid #123B78}.qf-f{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px 14px;margin-top:10px}.qf-f label{display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:600;color:#55657f}.qf-f label.full{grid-column:1/-1}
+  .qf-seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}.qf-seg label{padding:6px 11px;font-size:12.5px;cursor:pointer;background:#fff;display:block;font-weight:600;color:#55657f}.qf-seg input{display:none}.qf-seg input:checked+span{color:#fff}.qf-seg label:has(input:checked){background:#1765C0;color:#fff}.qf-seg label:has(input[value=no]:checked){background:#7a8699}
+  .qf-pv h4{margin:12px 0 4px;color:#123B78}.qf-pv table{width:100%;border-collapse:collapse}.qf-pv td{padding:5px 4px;border-bottom:1px solid #edf1f7;font-size:13px}.qf-pv td.r{text-align:right}
+  .qf-hist td,.qf-hist th{padding:6px;font-size:12.5px;border-bottom:1px solid #edf1f7;text-align:left}
+</style>
+<div class="page-head"><div><h1>Price &amp; Send Quotation</h1><p class="muted" id="qf-sub">Loading…</p></div><div style="display:flex;gap:8px"><a class="btn" href="/admin/pricing/quotation-approval">Back to requests</a></div></div>
+<div id="qf-msg"></div>
+<div id="qf-root" data-id="<%= requestId %>" data-token="<%= csrf_token() %>" data-quote="<%= can.quote ? 1 : 0 %>" data-send="<%= can.send ? 1 : 0 %>"><div class="card"><div class="card-b">Loading…</div></div></div>
+<script src="/shared/quote-math.js?v=2"></script>
+<script src="/pricing/quote-form.js?v=6"></script>
+<% __output = end(__output) %>

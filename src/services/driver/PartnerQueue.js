@@ -18,6 +18,25 @@ async function tell(d, title, body, data) {
   } catch (_) { /* push is best-effort */ }
 }
 
+/** Approval is allowed only when the licence (with its image) and every required document (identity, medical fitness ...) are uploaded and not rejected / expired. { [driverId]: [what is missing] } */
+async function approvalBlockers(ids) {
+  const out = {}; ids = (ids || []).map(Number).filter(Boolean); if (!ids.length) return out; const list = ids.join(',');
+  const s = await K.settings(); const req = [...new Set(['Identity Proof', 'Medical Fitness Certificate', ...(s.required_documents || [])])];
+  const lic = await q(`SELECT driver_id, status, front_path, expiry_date FROM driver_licences WHERE driver_id IN (${list}) AND is_current = :t AND deleted_at IS NULL ORDER BY id`, { t: true });
+  const docs = await q(`SELECT driver_id, doc_type, status, path, expiry_date FROM driver_document_records WHERE driver_id IN (${list}) AND is_current = :t AND deleted_at IS NULL ORDER BY id`, { t: true });
+  const today = new Date().toISOString().slice(0, 10); const ymd = (v) => (v ? new Date(v).toISOString().slice(0, 10) : null);
+  for (const id of ids) {
+    const m = []; const L = lic.filter((x) => Number(x.driver_id) === id).pop();
+    if (!L || !L.front_path) m.push('Driving licence: upload the licence (front image)'); else if (['Rejected', 'Expired'].includes(L.status) || (L.expiry_date && ymd(L.expiry_date) < today)) m.push(`Driving licence is ${L.status === 'Rejected' ? 'rejected' : 'expired'}`);
+    for (const t of req) {
+      const d = docs.filter((x) => Number(x.driver_id) === id && x.doc_type === t).pop();
+      if (d && d.status === 'Not Applicable') continue;
+      if (!d || !d.path) m.push(`${t}: not uploaded`); else if (['Rejected', 'Expired'].includes(d.status) || (d.expiry_date && ymd(d.expiry_date) < today)) m.push(`${t} is ${d.status === 'Rejected' ? 'rejected' : 'expired'}`);
+    }
+    out[id] = m;
+  }
+  return out;
+}
 const S = {};
 S.list = async (qs) => {
   const w = ['d.deleted_at IS NULL', 'd.transporter_id IS NOT NULL']; const r = {};
@@ -26,9 +45,9 @@ S.list = async (qs) => {
   if (qs.transporter_id) { w.push('d.transporter_id = :tr'); r.tr = Number(qs.transporter_id); }
   const rows = await q(`SELECT d.*, t.name transporter_name, t.code transporter_code FROM drivers d LEFT JOIN transporters t ON t.id = d.transporter_id WHERE ${w.join(' AND ')} ORDER BY d.id DESC LIMIT 3000`, r);
   for (const x of rows) await require('./PartnerDriverSync').syncDriver(x.id);   // pick up documents uploaded in the Transporter app
-  const A = await C.assess(rows.map((x) => x.id));
+  const A = await C.assess(rows.map((x) => x.id)); const BL = await approvalBlockers(rows.map((x) => x.id));
   let all = rows.map((d) => { const a = A[d.id] || {}; const v = d.verification_status || 'Pending';
-    return { id: d.id, code: d.code, name: d.name, phone: d.phone, driver_type: d.driver_type || 'partner', employment_type: (require('./AppSync').DRIVER_TYPES[d.driver_type || 'partner'] || {}).employment_type || null, transporter_id: d.transporter_id, transporter_name: d.transporter_name, transporter_code: d.transporter_code, status: d.status, verification_status: v, activated: !!d.user_id && !['Under Review', 'Rejected', 'Suspended', 'Inactive'].includes(d.status), invite_status: d.user_id ? 'active' : 'pending', licence_status: a.licence_status, document_status: a.document_status, missing_documents: [...(a.licence_status === 'Verified' ? [] : ['Driving Licence']), ...(a.missing_documents || [])], reasons: a.reasons || [], activation_blockers: [...(d.driver_type === 'owner_operator' && !d.vehicle_id ? ['needs_vehicle'] : []), ...(d.driver_type === 'co_driver' && !d.main_driver_id ? ['needs_main_driver'] : []), ...(a.licence_status && !['Verified', 'Renewal Required'].includes(a.licence_status) ? ['licence_pending'] : []), ...((a.missing_documents || []).length || ['Expired', 'Rejected'].includes(a.document_status) ? ['documents_pending'] : []), ...(a.suspension ? ['suspended'] : [])], eligible: !!a.eligible, created_at: d.created_at }; });
+    return { id: d.id, code: d.code, name: d.name, phone: d.phone, driver_type: d.driver_type || 'partner', employment_type: (require('./AppSync').DRIVER_TYPES[d.driver_type || 'partner'] || {}).employment_type || null, transporter_id: d.transporter_id, transporter_name: d.transporter_name, transporter_code: d.transporter_code, status: d.status, verification_status: v, activated: !!d.user_id && !['Under Review', 'Rejected', 'Suspended', 'Inactive'].includes(d.status), invite_status: d.user_id ? 'active' : 'pending', licence_status: a.licence_status, document_status: a.document_status, approval_blockers: BL[d.id] || [], can_approve: !(BL[d.id] || []).length, missing_documents: [...(a.licence_status === 'Verified' ? [] : ['Driving Licence']), ...(a.missing_documents || [])], reasons: a.reasons || [], activation_blockers: [...(d.driver_type === 'owner_operator' && !d.vehicle_id ? ['needs_vehicle'] : []), ...(d.driver_type === 'co_driver' && !d.main_driver_id ? ['needs_main_driver'] : []), ...(a.licence_status && !['Verified', 'Renewal Required'].includes(a.licence_status) ? ['licence_pending'] : []), ...((a.missing_documents || []).length || ['Expired', 'Rejected'].includes(a.document_status) ? ['documents_pending'] : []), ...(a.suspension ? ['suspended'] : [])], eligible: !!a.eligible, created_at: d.created_at }; });
   const counts = {}; all.forEach((x) => { counts[x.verification_status] = (counts[x.verification_status] || 0) + 1; });
   if (qs.status) all = all.filter((x) => x.verification_status === qs.status);
   K.sortRows(all, qs, ['name', 'driver_type', 'transporter_name', 'verification_status', 'created_at'], 'created_at');
@@ -45,6 +64,7 @@ S.decide = async (id, action, body, user) => {
     await tell(d, 'Driver rejected', `${d.name} was not approved: ${reason}`, { decision: 'rejected', reason });
   } else {
     if (['Suspended'].includes(d.status)) bad('A suspended driver can only return through the reinstatement workflow.', 409);
+    const blockers = (await approvalBlockers([id]))[id] || []; if (blockers.length && d.verification_status !== 'Verified') bad('Cannot approve yet. Upload and verify: ' + blockers.join('; ') + '.', 422, { blockers });   // nothing is auto-verified until the files are really there
     // one-step approval: accept the pending licence and documents the admin is approving (rejected/expired ones still block)
     await K.run("UPDATE driver_licences SET status = 'Verified', verified_by = :u, verified_at = :n WHERE driver_id = :d AND is_current = :t AND status IN ('Pending', 'Under Review') AND deleted_at IS NULL", { u: user ? user.id : null, n: new Date(), d: id, t: true }).catch(() => {});
     await K.run("UPDATE driver_document_records SET status = 'Verified', verified_by = :u, verified_at = :n WHERE driver_id = :d AND is_current = :t AND status IN ('Uploaded', 'Under Review') AND deleted_at IS NULL", { u: user ? user.id : null, n: new Date(), d: id, t: true }).catch(() => {});

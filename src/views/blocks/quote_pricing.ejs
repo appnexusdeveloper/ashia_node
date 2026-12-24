@@ -1,49 +1,50 @@
 <%
   const QP = require('../services/QuotePricing');
-  const rows = await QP.list();
-  const fmt = (n, c) => Number(n || 0).toLocaleString('en-US') + ' ' + (c || 'XAF');
+  const perms = (typeof can !== 'undefined' && can) || { view: true, quote: true, send: true };
+  const rows = await QP.list(perms);
+  const fmt = (n, c) => Number(n || 0).toLocaleString('en-US') + ' ' + (c || '');
+  const PS = { PENDING_PRICING: ['Pending pricing', 'amber'], DRAFT: ['Draft saved', 'blue'], REVISION_DRAFT: ['Revision draft', 'blue'], SENT: ['Quotation sent', 'green'], NEGOTIATION: ['Customer responded', 'amber'], ACCEPTED: ['Accepted', 'green'], REJECTED: ['Rejected', 'red'], EXPIRED: ['Expired', 'red'] };
+  const QS = { 'Pending pricing': 'amber', 'Customer response': 'amber', Sent: 'blue', Accepted: 'green', Rejected: 'red', Expired: 'red' };
+  const dt = (v) => (v ? new Date(v).toLocaleDateString('en-GB') : '—');
+  const link = (r, a) => '/admin/pricing/quote-request/' + r.id + (a === 'revise' ? '?revise=1' : a === 'preview' ? '#preview' : a === 'view_sent' ? '#sent' : '');
 %>
 <div class="card" id="qp-card">
-  <div class="card-h"><h3><%= b['title'] %></h3><span class="muted"><%= rows.filter((r) => r.status !== 'Approved').length %> awaiting a price</span></div>
+  <div class="card-h"><h3><%= b['title'] %></h3><span class="muted"><%= rows.filter((r) => r.pricing_status === 'PENDING_PRICING' || r.pricing_status === 'DRAFT').length %> awaiting pricing</span></div>
   <div class="card-b" style="overflow:auto">
-    <% if (!rows.length) { %><div class="muted" style="padding:16px">No quote requests yet.</div><% } else { %>
+    <% if (!rows.length) { %><div class="muted" style="padding:16px">No quote requests yet. Customer bookings that need a manual price appear here as soon as they are submitted.</div><% } else { %>
     <table class="tbl" style="width:100%">
-      <thead><tr><th>Quote</th><th>Customer</th><th>Booking</th><th>Route</th><th>Cargo</th><th>Amount</th><th>Status</th><th></th></tr></thead>
+      <thead><tr><th>Booking ref</th><th>Customer</th><th>Route</th><th>Cargo</th><th>Booking date</th><th>Pricing status</th><th>Quotation amount</th><th>Quotation status</th><th>Action</th></tr></thead>
       <tbody>
-      <% for (const r of rows) { const sent = r.status === 'Approved'; const li = (c) => (r.line_items.find((x) => x.code === c) || {}).amount; %>
-        <tr>
-          <td><b><%= r.number %></b></td><td><%= r.customer || '—' %></td><td><%= r.booking_no || '—' %></td><td><%= r.route %></td>
+      <% for (const r of rows) { const ps = PS[r.pricing_status] || [r.pricing_status, 'blue']; const has = (a) => r.actions.includes(a); %>
+        <tr data-qp-row="<%= r.id %>">
+          <td><b><%= r.booking_no || r.number %></b><br><small class="muted"><%= r.official_number || 'No quotation no. yet' %></small></td>
+          <td><%= r.customer || '—' %></td>
+          <td><%= r.route %></td>
           <td><%= r.cargo ? (r.cargo.description || '') + (r.cargo.weight_kg ? ' · ' + r.cargo.weight_kg + ' kg' : '') : '—' %></td>
-          <td><%= r.amount > 0 ? fmt(r.amount, r.currency) : '—' %></td>
-          <td><span class="pill <%= sent ? 'green' : 'amber' %>"><%= sent ? 'Quoted' : 'Under Review' %></span></td>
-          <td><button type="button" class="btn primary" data-qp-open="<%= r.id %>"><%- sent ? 'Re-price' : (r.offer ? 'Reprice &amp; send' : 'Price &amp; send') %></button></td>
+          <td><%= dt(r.booking_date || r.created_at) %></td>
+          <td><span class="pill <%= ps[1] %>"><%= ps[0] %></span><div style="margin-top:4px;height:5px;width:90px;background:#e5ecf6;border-radius:3px" title="Pricing completion"><div style="height:5px;width:<%= r.completion %>%;background:#1765C0;border-radius:3px"></div></div><% if (r.revision_count > 1) { %><small class="muted">rev <%= r.current_revision || r.revision_count %></small><% } %></td>
+          <td><%= ['PENDING_PRICING', 'DRAFT'].includes(r.pricing_status) ? '—' : fmt(r.amount, r.currency) %></td>
+          <td><span class="pill <%= QS[r.quotation_status] || 'blue' %>"><%= r.quotation_status %></span></td>
+          <td style="white-space:nowrap">
+            <% if (has('price_send')) { %><a class="btn primary" href="<%= link(r, 'price_send') %>">Price &amp; Send</a><% } else if (r.pricing_status === 'PENDING_PRICING') { %><button class="btn" disabled title="You need the quote permission">Price &amp; Send</button><% } %>
+            <% if (has('continue_draft')) { %><a class="btn primary" href="<%= link(r, 'continue_draft') %>">Continue Draft</a><% } %>
+            <% if (has('preview')) { %><a class="btn" href="<%= link(r, 'preview') %>">Preview Quotation</a><% } %>
+            <% if (has('view_sent')) { %><a class="btn" href="<%= link(r, 'view_sent') %>">View Sent Quotation</a><% } %>
+            <% if (has('revise')) { %><a class="btn" href="<%= link(r, 'revise') %>">Revise Quotation</a><% } %>
+            <% if (r.booking_id) { %><a class="btn" href="/admin/bookings/booking-details/<%= r.booking_id %>">View Booking</a><% } %>
+          </td>
         </tr>
         <% if (r.revision) { %>
-        <tr style="background:#EAF1FA"><td colspan="8"><b>Customer requested a revision:</b> <span class="muted"><%= r.revision.at ? new Date(r.revision.at).toLocaleString('en-GB') : '' %></span><br><i>&ldquo;<%= r.revision.note %>&rdquo;</i></td></tr>
+        <tr style="background:#EAF1FA"><td colspan="9"><b>Customer requested a revision:</b> <span class="muted"><%= r.revision.at ? new Date(r.revision.at).toLocaleString('en-GB') : '' %></span><br><i>&ldquo;<%= r.revision.note %>&rdquo;</i></td></tr>
         <% } %>
         <% if (r.offer) { %>
-        <tr style="background:#FFF8E1"><td colspan="8">
+        <tr style="background:#FFF8E1"><td colspan="9">
           <b>Customer counter-offer:</b> <%= fmt(r.offer.amount, r.currency) %> <span class="muted">(current quote <%= fmt(r.amount, r.currency) %>)</span>
           <span class="muted"> · <%= r.offer.at ? new Date(r.offer.at).toLocaleString('en-GB') : '' %></span>
           <% if (r.offer.message) { %><br><i>&ldquo;<%= r.offer.message %>&rdquo;</i><% } %>
-          <span style="float:right"><button type="button" class="btn primary" data-qp-offer="accept" data-id="<%= r.id %>">Accept offer</button> <button type="button" class="btn" data-qp-open="<%= r.id %>">Reprice &amp; send</button> <button type="button" class="btn" data-qp-offer="reject" data-id="<%= r.id %>">Reject</button></span>
+          <span style="float:right"><button type="button" class="btn primary" data-qp-offer="accept" data-id="<%= r.id %>">Accept offer</button> <a class="btn" href="<%= link(r, 'revise') %>">Revise quotation</a> <button type="button" class="btn" data-qp-offer="reject" data-id="<%= r.id %>">Reject</button></span>
         </td></tr>
         <% } %>
-        <tr data-qp-form="<%= r.id %>" style="display:none"><td colspan="8">
-          <form data-qp data-id="<%= r.id %>" style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;padding:8px 0">
-            <label>Base freight<br><input name="base" type="number" min="1" step="1" required value="<%= li('base') || '' %>" style="width:120px"></label>
-            <label>Fuel<br><input name="fuel" type="number" min="0" step="1" value="<%= li('fuel') || 0 %>" style="width:100px"></label>
-            <label>Handling<br><input name="handling" type="number" min="0" step="1" value="<%= li('handling') || 0 %>" style="width:100px"></label>
-            <label>VAT rate (%)<br><input name="vat_rate" type="number" min="0" max="100" step="0.01" value="<%= r.default_vat_rate !== undefined ? r.default_vat_rate : QP.VAT %>" style="width:90px"></label>
-            <label>Valid (days)<br><input name="valid_days" type="number" min="1" max="90" value="7" style="width:80px"></label>
-            <label>Currency<br><select name="currency"><% for (const c of ['XAF', 'USD', 'EUR']) { %><option <%= (r.booking_currency || r.currency || 'XAF') === c ? 'selected' : '' %>><%= c %></option><% } %></select></label>
-            <label>Transit days<br><input name="transit_days" type="number" min="1" style="width:70px"></label>
-            <label>Express total (optional)<br><input name="express_amount" type="number" min="0" style="width:110px"></label>
-            <label>Economy total (optional)<br><input name="economy_amount" type="number" min="0" style="width:110px"></label>
-            <label>Note<br><input name="note" type="text" maxlength="255" style="width:200px"></label>
-            <button type="submit" class="btn primary">Send quote</button><span data-qp-msg class="muted"></span>
-          </form>
-        </td></tr>
       <% } %>
       </tbody>
     </table>
@@ -59,7 +60,6 @@
     if (t) return t.value || t.content || '';
     var m = document.cookie.match(/(?:^|; )XSRF-TOKEN=([^;]*)/); return m ? decodeURIComponent(m[1]) : '';
   };
-  card.querySelectorAll('[data-qp-open]').forEach(function (b) { b.addEventListener('click', function () { var r = card.querySelector('[data-qp-form="' + b.dataset.qpOpen + '"]'); r.style.display = r.style.display === 'none' ? '' : 'none'; }); });
   card.querySelectorAll('[data-qp-offer]').forEach(function (b) { b.addEventListener('click', async function () {
     var act = b.dataset.qpOffer; if (!confirm(act === 'accept' ? 'Accept the customer offer and send it as the new quote?' : 'Reject the offer? The current quoted price stands.')) return;
     b.disabled = true;
@@ -69,17 +69,6 @@
       if (!j || !res.ok) { alert((j && j.message) || 'Server error (' + res.status + ').'); b.disabled = false; return; }
       location.reload();
     } catch (x) { alert('Network error.'); b.disabled = false; }
-  }); });
-  card.querySelectorAll('form[data-qp]').forEach(function (f) { f.addEventListener('submit', async function (e) {
-    e.preventDefault(); var msg = f.querySelector('[data-qp-msg]'); msg.textContent = 'Sending...';
-    var body = {}; new FormData(f).forEach(function (v, k) { if (v !== '') body[k] = v; });
-    try {
-      var res = await fetch('/admin/quotes/' + f.dataset.id + '/price', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-TOKEN': tok(), Accept: 'application/json' }, body: JSON.stringify(body) });
-      var raw = await res.text(), j = {}; try { j = JSON.parse(raw); } catch (x) { j = null; }
-      if (!j) { msg.textContent = res.status === 419 ? 'Session expired - refresh the page and try again.' : res.status === 401 || res.redirected ? 'Please sign in again.' : 'Server error (' + res.status + '). Please try again.'; return; }
-      if (!res.ok) { msg.textContent = (j.errors && Object.keys(j.errors).length ? [].concat.apply([], Object.values(j.errors)).join(' ') : j.message) || 'Failed.'; return; }
-      msg.textContent = 'Sent: ' + j.amount + ' ' + j.currency; setTimeout(function () { location.reload(); }, 700);
-    } catch (x) { msg.textContent = 'Network error.'; }
   }); });
 })();
 </script>

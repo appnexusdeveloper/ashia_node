@@ -13,7 +13,7 @@
   <% for (const r of rows) { let d = {}; try { d = typeof r.data === 'object' ? (r.data || {}) : JSON.parse(r.data || '{}'); } catch (e) {} %>
     <tr><td><%= r.id %></td><td><%= r.customer %></td><td><%= String(r.kind).replace(/_/g, ' ') %></td>
       <td><%= Object.entries(d).map(([k, v]) => k.replace(/_/g, ' ') + ': ' + (typeof v === 'object' ? JSON.stringify(v) : v)).join(' · ') %></td>
-      <td><%= r.status || '-' %></td><td><%= new Date(r.created_at).toISOString().slice(0, 16).replace('T', ' ') %></td></tr>
+      <td><%= r.status || '-' %></td><td><span data-utc="<%= new Date(r.created_at).toISOString() %>"><%= new Date(r.created_at).toISOString().slice(0, 16).replace('T', ' ') %></span></td></tr>
   <% } %>
   </tbody></table></div>
 <% __output = end(__output) %>

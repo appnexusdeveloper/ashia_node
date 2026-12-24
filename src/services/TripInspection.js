@@ -46,8 +46,8 @@ function savePhotos(req, bookingId, types) {
 
 async function submit(transporterId, bookingId, req) {
   const o = await ownOffer(transporterId, bookingId); const b = req.body || {}; const SA = require('./SmartAlert');
-  const paid = ['PAID', 'FULLY_PAID'].includes(String(o.payment_status || '').toUpperCase());
-  if (!paid || !['CONFIRMED', 'VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED'].includes(o.booking_status)) throw err(409, 'The inspection opens once the booking is confirmed and paid.');
+  const paid = ['PAID', 'FULLY_PAID'].includes(String(o.payment_status || '').toUpperCase()) || o.acceptance_source === 'admin_bid';   // bid-assigned trips run without a customer-payment gate
+  if (!paid || !['CONFIRMED', 'TRANSPORTER_ASSIGNED', 'VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED'].includes(o.booking_status)) throw err(409, 'The inspection opens once the booking is confirmed and paid.');
   if (!o.vehicle_id) throw err(409, 'Assign a vehicle before the pre-trip inspection.');
   const cur = await latest(bookingId); if (cur && ['submitted', 'approved'].includes(cur.status)) return { inspection: view(cur), already: true };
   const e = {}; const checklist = J(b.checklist); const valid = new Set(template().groups.flatMap((g) => g.items.map((i) => i.id)));
@@ -64,7 +64,14 @@ async function submit(transporterId, bookingId, req) {
   return { inspection: view(await latest(bookingId)) };
 }
 
-async function forAdmin(bookingId) { const r = await latest(bookingId); return { template: template(), inspection: view(r), photos: r ? (J(r.photos) || []).map((p) => ({ type: p.type, name: p.name, path: p.path })) : [] }; }
+async function forAdmin(bookingId) { const r = await latest(bookingId); const url = (i) => `/admin/smart-alert-api/bookings/${bookingId}/inspection/photos/${i}`; const photos = r ? (J(r.photos) || []).map((p, i) => ({ index: i, type: p.type, name: p.name, size: p.size || null, url: url(i) })) : []; const v = view(r); if (v) v.photos = photos; return { template: template(), inspection: v, photos }; }
+
+/** Admin: the file of photo `index` of the latest inspection (the path comes from the stored record only, never from the request). */
+async function photoFile(bookingId, index) {
+  const r = await latest(bookingId); const p = r && (J(r.photos) || [])[Number(index)]; if (!p || !p.path) throw err(404, 'Photo not found.');
+  const root = path.resolve(ROOT()); const abs = path.resolve(root, p.path); if (!abs.startsWith(root + path.sep) || !fs.existsSync(abs)) throw err(404, 'Photo not found.');
+  const ext = path.extname(abs).slice(1).toLowerCase(); return { abs, name: p.name || path.basename(abs), mime: { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' }[ext] || 'application/octet-stream' };
+}
 
 async function review(bookingId, body, user) {
   const r = await latest(bookingId); if (!r) throw err(404, 'No inspection has been submitted for this booking.');
@@ -83,4 +90,4 @@ async function isApproved(bookingId) { try { const r = await latest(bookingId); 
 /** Does this dispatch's booking have a transporter inspection record at all (so the driver app's own inspection is replaced by it)? */
 async function existsFor(bookingId) { try { return !!(await latest(bookingId)); } catch (e) { return false; } }
 
-module.exports = { template, forPartner, submit, forAdmin, review, isApproved, existsFor };
+module.exports = { template, forPartner, submit, forAdmin, photoFile, review, isApproved, existsFor };

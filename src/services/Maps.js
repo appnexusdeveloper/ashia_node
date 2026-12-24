@@ -42,6 +42,11 @@ const Maps = {
     const cc = a.country_code ? a.country_code.toUpperCase() : null; const city = a.city || a.town || a.village || a.county || null;
     return { name: r.display_name, label: [city, a.state, a.country].filter(Boolean).join(', ') || r.display_name, city, country: cc, country_code: cc, state: a.state || a.state_district || a.region || null, postal_code: a.postcode || null, address_line: [a.house_number, a.road || a.pedestrian || a.suburb].filter(Boolean).join(' ') || null, building: a.building || a.amenity || a.shop || null, landmark: a.neighbourhood || a.suburb || null, lat: Number(lat), lng: Number(lon) };
   },
+  /** Driving distance in km between two coordinates (OSRM), or null. */
+  async routeKm(lat1, lng1, lat2, lng2) {
+    const r = await call('route', `${lat1},${lng1} -> ${lat2},${lng2}`, `${ROUTE()}/route/v1/driving/${lng1},${lat1};${lng2},${lat2}?overview=false`);
+    const m = r && r.routes && r.routes[0] && r.routes[0].distance; return m ? Math.round(m / 1000) : null;
+  },
   /** Driving distance in km between two place names, or null when it cannot be determined. */
   async distanceKm(from, to) {
     const a = await Maps.geocode(from); const b = a && await Maps.geocode(to);

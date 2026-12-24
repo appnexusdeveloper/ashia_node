@@ -118,6 +118,20 @@ v1.post('/customer/customs/:id/documents', authApi, wrap(FR.uploadCustomsDoc));
 v1.post('/customer/customs/:id/info-response', authApi, wrap(FR.customsInfoResponse));
 v1.get('/customer/deliveries', authApi, wrap(FR.listDeliveries));
 v1.get('/customer/deliveries/:id', authApi, wrap(FR.getDelivery));
+// The customer app can pass the BOOKING id where a shipment id is expected (e.g. from a booking notification / booking screen): /customer/shipments/86 for booking 86 answered 404.
+// If the customer has no shipment with that id, resolve it to the customer's shipment of the booking with that id (an own shipment with that id always wins). Applies to every /customer/shipments/:id/... route.
+v1.use('/customer/shipments', authApi, async (req, res, next) => {
+  try {
+    const m = /^\/(\d+)(?=\/|\?|$)/.exec(req.url); if (!m) return next();
+    const cu = await CA.customerOf(req.apiUser);
+    const own = await models.sequelize.query('SELECT id FROM shipments WHERE id = :i AND customer_id = :c AND deleted_at IS NULL', { replacements: { i: m[1], c: cu.id }, type: 'SELECT' });
+    if (!own.length) {
+      const bk = await models.sequelize.query('SELECT id FROM shipments WHERE booking_id = :i AND customer_id = :c AND deleted_at IS NULL ORDER BY id DESC LIMIT 1', { replacements: { i: m[1], c: cu.id }, type: 'SELECT' });
+      if (bk.length) req.url = req.url.replace(/^\/\d+/, '/' + bk[0].id);
+    }
+  } catch (e) { /* the route handler answers (403 / 404) as before */ }
+  next();
+});
 v1.post('/customer/shipments/:id/delivery-schedule', authApi, wrap(FR.scheduleDelivery));
 v1.post('/customer/shipments/:id/pickup-schedule', authApi, wrap(FR.schedulePickup));
 v1.get('/customer/payments/outstanding', authApi, wrap(FR.outstanding));
@@ -254,7 +268,7 @@ v1.patch('/customer/profile', authApi, wrap(CA.updateProfile));
 v1.get('/customer/dashboard', authApi, wrap(CA.dashboard));
 v1.get('/customer/bookings/history', authApi, wrap(CA.bookings));   // full booking history; filter with ?status=
 v1.post('/customer/quick-booking', authApi, wrap(CA.createBooking));
-v1.get('/mobile/app-info', (req, res) => ok(res, { name: 'ASHIA Logistics', api_version: 'v1', min_app_version: '1.0.0', maintenance: false, supported_languages: ['en', 'fr'], currency: 'XAF', support_email: 'support@ashialogistics.com' }));
+v1.get('/mobile/app-info', wrap(async (req, res) => { const sc = await require('../services/CrossBorderApp').supportContact(); ok(res, { name: 'ASHIA Logistics', api_version: 'v1', min_app_version: '1.0.0', maintenance: false, supported_languages: ['en', 'fr'], currency: 'XAF', support_email: sc.email || 'support@ashialogistics.com', support_phone: sc.phone }); }));
 v1.get('/customer/bookings', authApi, wrap(CA.bookings));
 v1.post('/customer/bookings', authApi, wrap(CA.createBooking));
 v1.get('/customer/bookings/drafts', authApi, wrap(BF.listDrafts)); // must precede /:id

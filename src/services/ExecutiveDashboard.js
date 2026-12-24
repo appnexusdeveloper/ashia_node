@@ -638,9 +638,9 @@ class ExecutiveDashboard {
     const when = (v) => (v ? (toDay(v) ? toDay(v).valueOf() : 0) : 0);
     const newest = (title, v) => stamp.set(title, Math.max(stamp.get(title) || 0, when(v)));
     // Action items first: things an admin has to approve / review.
-    const act = async (title, label, q, col, color, icon, link) => {
+    const act = async (title, label, q, col, color, icon, link, detail = null) => {
       const c = await q.count(); if (!(c > 0)) return;
-      const at = await q.max(col); newest(title, at);
+      const at = await q.max(col); newest(title, at); if (detail) { try { const top = await q.first('id', { order: col + ' DESC, id DESC' }); if (top) link = [link[0], link[1], detail + top.id]; } catch (e) { /* keep the list link */ } }
       out.push([title, `${c} ${label}`, at ? diffForHumans(at) : '', color, icon, link]);
     };
     const safe = async (fn) => { try { await fn(); } catch (e) { /* a missing table must never hide the other alerts */ } };
@@ -651,17 +651,18 @@ class ExecutiveDashboard {
       await safe(() => act('Transporter Payouts Pending', 'payout(s) waiting for approval.', new Q('transporter_payouts').where('status = ?', 'Pending'), 'created_at', 'blue', 'banknote', ['finance', 'transporter-payments']));
       await safe(() => act('Driver Payouts Pending', 'payout(s) waiting for approval.', new Q('driver_payouts').where('status = ?', 'Pending'), 'created_at', 'blue', 'banknote', ['finance', 'driver-payments']));
       // customer-app items an admin has to act on: price a quote, approve a parcel / warehouse booking, see new payments
-      await safe(() => act('Quote Requests Awaiting a Price', 'customer quote request(s) need pricing (Pricing → Quotation Approval).', new Q('quotations').whereIn('status', ['Pending', 'Under Review']).whereNull('deleted_at'), 'created_at', 'amber', 'file-clock', ['pricing', 'quotation-approval']));
-      await safe(() => act('Quotes Accepted by Customers', 'quote(s) accepted by the customer in the last 7 days; payment and booking approval may still be pending.', new Q('quotations').where('status = ?', 'Accepted').whereNull('deleted_at').where('updated_at >= ?', new Date(Date.now() - 7 * 864e5)), 'updated_at', 'green', 'circle-check', ['pricing', 'quotation-approval']));
+      await safe(() => act('Quote Requests Awaiting a Price', 'customer quote request(s) need pricing (Pricing → Quotation Approval).', new Q('quotations').whereIn('status', ['Pending', 'Under Review']).whereNull('deleted_at'), 'created_at', 'amber', 'file-clock', ['pricing', 'quotation-approval'], '/admin/pricing/quotation-approval/'));
+      await safe(() => act('Quotes Accepted by Customers', 'quote(s) accepted by the customer in the last 7 days; payment and booking approval may still be pending.', new Q('quotations').where('status = ?', 'Accepted').whereNull('deleted_at').where('updated_at >= ?', new Date(Date.now() - 7 * 864e5)), 'updated_at', 'green', 'circle-check', ['pricing', 'quotation-approval'], '/admin/pricing/quotation-approval/'));
+      await safe(() => act('Quotes Rejected or Expired', 'quotation(s) rejected by the customer or expired in the last 7 days; open Quotation Approval to issue a revised quotation.', new Q('quotations').whereIn('status', ['Declined', 'Expired']).whereNull('deleted_at').where('updated_at >= ?', new Date(Date.now() - 7 * 864e5)), 'updated_at', 'amber', 'file-x', ['pricing', 'quotation-approval'], '/admin/pricing/quotation-approval/'));
       const qLink = ['pricing', 'quotation-approval'];
-      await safe(() => act('Quotations Awaiting Approval', 'quotation(s) submitted and waiting for approval.', new Q('quotations').whereIn('workflow', ['Pending Approval', 'Under Review']).whereNull('deleted_at'), 'updated_at', 'amber', 'file-clock', qLink));
-      await safe(() => act('Approved Quotations to Send', 'approved quotation(s) not yet sent to the customer.', new Q('quotations').where('workflow = ?', 'Approved').whereNull('deleted_at'), 'updated_at', 'blue', 'send', qLink));
-      await safe(() => act('Quotations Accepted - Convert to Booking', 'customer-accepted quotation(s) waiting to be converted to a booking.', new Q('quotations').where('workflow = ?', 'Customer Accepted').whereNull('deleted_at'), 'updated_at', 'green', 'circle-check', qLink));
-      await safe(() => act('Quotations Declined by Customers', 'quotation(s) declined by the customer in the last 7 days.', new Q('quotations').where('workflow = ?', 'Customer Declined').whereNull('deleted_at').where('updated_at >= ?', new Date(Date.now() - 7 * 864e5)), 'updated_at', 'red', 'x-circle', qLink));
-      await safe(() => act('Parcel & Express Bookings to Approve', 'parcel booking(s) submitted and waiting for approval.', new Q('bookings').where('status = ?', 'Pending').where('service = ?', 'Parcel Express').whereNull('deleted_at'), 'created_at', 'blue', 'package', ['bookings', 'all-bookings']));
-      await safe(() => act('Warehousing Bookings to Approve', 'warehousing booking(s) submitted and waiting for approval.', new Q('bookings').where('status = ?', 'Pending').where('service = ?', 'Warehousing').whereNull('deleted_at'), 'created_at', 'blue', 'warehouse', ['bookings', 'all-bookings']));
+      await safe(() => act('Quotations Awaiting Approval', 'quotation(s) submitted and waiting for approval.', new Q('quotations').whereIn('workflow', ['Pending Approval', 'Under Review']).whereNull('deleted_at'), 'updated_at', 'amber', 'file-clock', qLink, '/admin/pricing/quotation-approval/'));
+      await safe(() => act('Approved Quotations to Send', 'approved quotation(s) not yet sent to the customer.', new Q('quotations').where('workflow = ?', 'Approved').whereNull('deleted_at'), 'updated_at', 'blue', 'send', qLink, '/admin/pricing/quotation-approval/'));
+      await safe(() => act('Quotations Accepted - Convert to Booking', 'customer-accepted quotation(s) waiting to be converted to a booking.', new Q('quotations').where('workflow = ?', 'Customer Accepted').whereNull('deleted_at'), 'updated_at', 'green', 'circle-check', qLink, '/admin/pricing/quotation-approval/'));
+      await safe(() => act('Quotations Declined by Customers', 'quotation(s) declined by the customer in the last 7 days.', new Q('quotations').where('workflow = ?', 'Customer Declined').whereNull('deleted_at').where('updated_at >= ?', new Date(Date.now() - 7 * 864e5)), 'updated_at', 'red', 'x-circle', qLink, '/admin/pricing/quotation-approval/'));
+      await safe(() => act('Parcel & Express Bookings to Approve', 'parcel booking(s) submitted and waiting for approval.', new Q('bookings').where('status = ?', 'Pending').where('service = ?', 'Parcel Express').whereNull('deleted_at'), 'created_at', 'blue', 'package', ['bookings', 'all-bookings'], '/admin/bookings/booking-details/'));
+      await safe(() => act('Warehousing Bookings to Approve', 'warehousing booking(s) submitted and waiting for approval.', new Q('bookings').where('status = ?', 'Pending').where('service = ?', 'Warehousing').whereNull('deleted_at'), 'created_at', 'blue', 'warehouse', ['bookings', 'all-bookings'], '/admin/bookings/booking-details/'));
       await safe(() => act('Customer Payments Received', 'payment(s) received in the last 24 hours.', new Q('payments').where('status = ?', 'Success').whereNull('deleted_at').where('created_at >= ?', new Date(Date.now() - 864e5)), 'created_at', 'green', 'banknote', ['payments', 'transactions']));
-      await safe(() => act('New Bookings Awaiting Review', 'new booking(s) submitted and waiting for review / approval.', new Q('bookings').whereIn('status', ['Pending', 'Submitted']).whereNull('deleted_at').where("service NOT IN ('Parcel Express', 'Warehousing')"), 'created_at', 'blue', 'package', ['bookings', 'all-bookings']));
+      await safe(() => act('New Bookings Awaiting Review', 'new booking(s) submitted and waiting for review / approval.', new Q('bookings').whereIn('status', ['Pending', 'Submitted']).whereNull('deleted_at').where("service NOT IN ('Parcel Express', 'Warehousing')"), 'created_at', 'blue', 'package', ['bookings', 'all-bookings'], '/admin/bookings/booking-details/'));
       await safe(() => act('Booking Modification Requests', 'booking modification request(s) need a decision.', new Q('booking_modifications').where('status = ?', 'Pending'), 'created_at', 'amber', 'repeat', ['bookings', 'booking-modification']));
       await safe(() => act('Booking Cancellation Requests', 'booking cancellation request(s) need a decision.', new Q('booking_cancellations').where('status = ?', 'Pending'), 'created_at', 'amber', 'repeat', ['bookings', 'booking-modification']));
       // CRM & Marketing action items
@@ -690,7 +691,7 @@ class ExecutiveDashboard {
     cnt = await pend().count();
     if (cnt > 0) {
       newest('Bookings Awaiting Approval', await pend().max('created_at'));
-      out.push(['Bookings Awaiting Approval', `${cnt} ` + (cnt === 1 ? 'booking needs' : 'bookings need') + ' review.', diffForHumans(await pend().max('created_at')), 'blue', 'info', ['bookings', 'all-bookings']]);
+      out.push(['Bookings Awaiting Approval', `${cnt} ` + (cnt === 1 ? 'booking needs' : 'bookings need') + ' review.', diffForHumans(await pend().max('created_at')), 'blue', 'info', ['bookings', 'all-bookings', '/admin/bookings/booking-details/' + ((await pend().first('id', { order: 'created_at DESC, id DESC' })) || {}).id]]);
     }
     const tq = new Q('transporters').where('status = ?', 'Active');
     if (this.country && !this.branchId) tq.where('country = ?', this.country);

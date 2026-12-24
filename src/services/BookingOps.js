@@ -64,6 +64,17 @@ const isApprover = (u, level = 1) => !!u && (level >= 2 ? C.APPROVAL.level2_role
 const canWrite = (u) => Access.can(u, 'bookings') && Access.canWrite(u);
 const needWrite = (c) => { const u = ctxOf(c).user; if (!canWrite(u)) throw err(403, 'You are not permitted to change bookings.'); return u; };
 const notify = async (customerId, type, title, body, data) => { try { await require('./Notifier').notify(customerId, type, title, body, data); } catch (e) { /* best effort */ } };
+/** "Shipment created" notice for the customer app: sent ONCE per shipment, whether it was created from the booking, from the Shipments module, automatically when the driver was assigned, or already existed when Admin pressed Create shipment. Carries the assigned transporter / driver / vehicle. */
+async function notifyShipmentCreated(bookingId, shipmentId, shipmentNumber) {
+  try {
+    const bk = await one('SELECT id, number, customer_id FROM bookings WHERE id = :id', { id: bookingId }); if (!bk || !bk.customer_id) return;
+    const sh = shipmentId ? { id: shipmentId, number: shipmentNumber } : await one('SELECT id, number FROM shipments WHERE booking_id = :b AND deleted_at IS NULL ORDER BY id DESC', { b: bookingId }); if (!sh) return;
+    const sent = await one("SELECT id FROM notifications WHERE customer_id = :c AND type = 'shipment' AND title = 'Shipment created' AND (CAST(data AS TEXT) LIKE :p1 OR CAST(data AS TEXT) LIKE :p2)", { c: bk.customer_id, p1: '%"shipment_id":' + sh.id + '%', p2: '%"shipment_id": ' + sh.id + '%' });
+    if (sent) return;
+    const extra = await require('./SmartAlert').assignmentData(bookingId).catch(() => ({}));
+    await notify(bk.customer_id, 'shipment', 'Shipment created', `Shipment ${sh.number || ''} was created for booking ${bk.number}.`.replace('  ', ' '), { booking_id: bookingId, shipment_id: sh.id, shipment_number: sh.number || null, status: 'SHIPMENT_CREATED', reference: bk.number, ...extra });
+  } catch (e) { /* best effort */ }
+}
 const weightKg = (w, unit) => r2(num(w) * ({ kg: 1, t: 1000, lb: 0.45359237 }[String(unit || 'kg').toLowerCase()] || 1));
 
 // ───────────── reference data
@@ -367,8 +378,22 @@ async function paymentSnapshot(t, b) {
 }
 /** Staff view of a booking's documents: staff uploads (booking_documents) plus the files the customer uploaded in the app (freight_documents, ids "f<id>"). */
 const FSTATUS = { approved: 'Verified', verified: 'Verified', accepted: 'Verified', rejected: 'Rejected', pending: 'Pending' };
+const DRIVER_ROOT = path.resolve(UPLOAD_ROOT, '..', 'driver');
+const DRIVER_DOC_LABEL = { loading_photo: 'Loading photo', arrival_photo: 'Arrival photo', loading_document: 'Loading document', seal: 'Seal', pod: 'Proof of delivery', unloading: 'Unloading record', unloading_photo: 'Unloading photo', delivery_photo: 'Delivery photo', cargo_discrepancy: 'Cargo discrepancy', inspection_photo: 'Pre-trip inspection photo' };
+const DRIVER_DOC_MIME = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' };
+/** What the driver captured on the trip (seal number, loading / arrival photos, loading documents, POD ...), shown with the booking's documents. Ids: d<record>-<n> (a file) and d<record>-s (a seal / container number, no file). */
+async function driverDocuments(id, t) {
+  const recs = await rows("SELECT r.id, r.kind, r.status, r.data, r.created_at, dv.name driver_name FROM driver_records r JOIN dispatches d ON d.id = r.dispatch_id JOIN shipments s ON s.id = d.shipment_id LEFT JOIN drivers dv ON dv.id = r.driver_id WHERE s.booking_id = :id AND r.kind NOT IN ('location','route_cache','notification','state','location_sharing','instructions_ack','readiness_ack','message') ORDER BY r.id DESC", { id }, t).catch(() => []);
+  const out = [];
+  for (const r of recs) {
+    const x = js(r.data) || {}; const label = DRIVER_DOC_LABEL[r.kind] || String(r.kind).replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()); const base = { doc_type: label, context: 'Driver app', status: 'Received', review_note: null, created_at: r.created_at, uploaded_by: r.driver_name ? `Driver ${r.driver_name}` : 'Driver', source: 'driver' };
+    (Array.isArray(x.files) ? x.files : []).forEach((f, i) => { const ext = String(f.path || f.name || '').split('.').pop().toLowerCase(); out.push({ ...base, id: `d${r.id}-${i}`, original_name: f.name || path.basename(String(f.path || label)), mime: f.mime || DRIVER_DOC_MIME[ext] || 'application/octet-stream', size: Number(f.size) || 0 }); });
+    if (x.seal_number || x.container_number) out.push({ ...base, id: `d${r.id}-s`, original_name: [x.seal_number && `Seal ${x.seal_number}`, x.container_number && `Container ${x.container_number}`].filter(Boolean).join(' · '), mime: 'text/plain', size: 0, no_file: true, seal_number: x.seal_number || null, container_number: x.container_number || null });
+  }
+  return out;
+}
 async function allDocuments(id, b, t) {
-  const own = await rows('SELECT d.id, d.doc_type, d.original_name, d.mime, d.size, d.context, d.status, d.review_note, d.created_at, u.name uploaded_by FROM booking_documents d LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.booking_id = :id ORDER BY d.id DESC', { id }, t);
+  const own = [...(await rows('SELECT d.id, d.doc_type, d.original_name, d.mime, d.size, d.context, d.status, d.review_note, d.created_at, u.name uploaded_by FROM booking_documents d LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.booking_id = :id ORDER BY d.id DESC', { id }, t)), ...(await driverDocuments(id, t))].sort((x, y) => new Date(y.created_at) - new Date(x.created_at));
   if (!(b && b.scope === 'international')) return own;
   const FD = require('../support/FreightConfig').DOCS;
   const cust = (await rows("SELECT d.id, d.doc_type, d.original_name, d.mime, d.size, d.status, d.reviewer_note, d.created_at FROM freight_documents d WHERE d.owner_type = 'booking' AND d.owner_id = :id AND d.deleted_at IS NULL ORDER BY d.id DESC", { id }, t))
@@ -386,7 +411,12 @@ function docChecklist(required, docs, bid) {
 S.get = async (id, c) => {
   const b = await one(`SELECT b.*, ${S.TYPE_SQL} booking_type_v, ${S.DATE_SQL} booking_date_v, ${S.MODE_SQL} transport_mode_v, ${S.LABEL_SQL} service_label, c.code customer_code, c.name customer_name, c.phone customer_phone, c.city customer_city, c.kyc_status customer_kyc, u.name created_by_name ${BASE} WHERE b.id = :id AND b.deleted_at IS NULL`, { id });
   if (!b) throw err(404, 'Booking not found.');
-  try { await require('./SmartAlert').healAssignment(id); } catch (e) { /* never block the page */ }   // self-heal: copy a smart-alert assignment onto the booking if an older version never did (no dependency on a one-off migration)
+  try { await require('./SmartAlert').healAssignment(id); } catch (e) { /* never block the page */ }
+  try { await require('./SmartAlert').syncShipmentEta(id); } catch (e) { /* ETA follows the accepted quotation */ }
+  try { await require('./TripControl').catchUp(id); } catch (e) { /* the page never waits on the trip sync */ }   // trip moved by the driver app but not yet written to the booking / shipment / history   // self-heal: copy a smart-alert assignment onto the booking if an older version never did (no dependency on a one-off migration)
+  if (['Approved', 'Confirmed', 'Shipment Created', 'Picked Up', 'In Transit', 'Delivered', 'Completed'].includes(normStatus(b.status)) && (!b.approval_status || /^not.?submitted$/i.test(String(b.approval_status)))) {   // a booking the smart flow approved (quotation accepted) must not read "Not Submitted"
+    await run("UPDATE bookings SET approval_status = 'Approved', approved_at = COALESCE(approved_at, :n) WHERE id = :id", { n: now(), id }).catch(() => {}); b.approval_status = 'Approved';
+  }
   b.status = normStatus(b.status); b.booking_type = b.booking_type_v; b.booking_date = b.booking_date_v; b.transport_mode = b.transport_mode_v; b.booking_type_label = b.service_label && require('./FreightAdminSync').isFreight(b) ? b.service_label : b.booking_type; if (!b.service_type && require('./FreightAdminSync').isFreight(b)) b.service_type = b.service_label; delete b.transport_mode_v; delete b.booking_type_v; delete b.booking_date_v;
   { const FS0 = require('./FreightAdminSync'); b.freight_info = await FS0.syncDetails(b);
     if (b.freight_info) {   // everything the customer app sent, plus the 4 (category-dependent) required documents with their upload status
@@ -424,7 +454,7 @@ S.get = async (id, c) => {
     pricing: await (async () => { const pl = await rows('SELECT * FROM booking_pricing WHERE booking_id = :id ORDER BY version DESC', { id }); const q = pl.some((p) => p.quotation_id) ? await one('SELECT lines FROM quotations WHERE id = :q', { q: pl.find((p) => p.quotation_id).quotation_id }) : null; const li = q ? (js(q.lines) || {}).line_items || [] : []; return pl.map((p) => ({ ...p, line_items: p.quotation_id && p.is_current ? li : undefined })); })(), documents: docsAll,
     services: await rows('SELECT code, name, amount, currency, rule, note FROM booking_services WHERE booking_id = :id ORDER BY id', { id }).catch(() => []),
     required_documents: docChecklist(a.required, docsAll, id), missing: a.missing, payment: ps,
-    history: (await rows("SELECT * FROM booking_status_history WHERE booking_id = :id AND kind <> 'edit' ORDER BY id DESC", { id })), shipment,
+    history: (await rows("SELECT * FROM booking_status_history WHERE booking_id = :id AND kind <> 'edit' ORDER BY created_at DESC, id DESC", { id })), shipment,
     modifications: (await rows('SELECT m.*, u.name requested_by_name, d.name decided_by_name FROM booking_modifications m LEFT JOIN users u ON u.id = m.requested_by LEFT JOIN users d ON d.id = m.decided_by WHERE m.booking_id = :id ORDER BY m.id DESC', { id })).map((m) => ({ ...m, old_values: js(m.old_values), new_values: js(m.new_values) })),
     cancellations: await rows('SELECT x.*, u.name requested_by_name FROM booking_cancellations x LEFT JOIN users u ON u.id = x.requested_by WHERE x.booking_id = :id ORDER BY x.id DESC', { id }),
     approvals: await rows('SELECT * FROM booking_approvals WHERE booking_id = :id ORDER BY id DESC', { id }), reviews: await rows('SELECT r.*, u.name created_by_name FROM booking_reviews r LEFT JOIN users u ON u.id = r.created_by WHERE r.booking_id = :id ORDER BY r.id DESC', { id }),
@@ -437,8 +467,11 @@ S.get = async (id, c) => {
       remark: w, upload: w && !['Cancelled', 'Closed'].includes(st), verifyDocs: w && isApprover(user), close: w && ['Rejected', 'Shipment Created'].includes(st), decideChange: isApprover(user),
     },
     delivery_record: await (async () => { const r = await one("SELECT r.data, r.created_at FROM driver_records r JOIN dispatches d ON d.id = r.dispatch_id JOIN shipments s ON s.id = d.shipment_id WHERE s.booking_id = :id AND r.kind = 'unloading' ORDER BY r.id DESC LIMIT 1", { id }).catch(() => null); if (!r) return null; let x = {}; try { x = typeof r.data === 'string' ? JSON.parse(r.data) : r.data || {}; } catch (e) { x = {}; } return { delivered_quantity: x.delivered_quantity != null ? Number(x.delivered_quantity) : null, condition: x.condition || null, recorded_at: r.created_at }; })(),   // what the driver recorded at unloading
-    trip_stage: await (async () => { const o = smartFlow ? await one('SELECT booking_status FROM booking_offers WHERE booking_id = :id', { id }) : null; const L = { VEHICLE_ASSIGNED: 'Vehicle assigned', DRIVER_ASSIGNED: 'Driver assigned', PICKED_UP: 'Picked up', IN_TRANSIT: 'In transit', DELIVERED: 'Delivered, POD pending validation', COMPLETED: 'Completed' }; if (o && o.booking_status === 'IN_TRANSIT') { const ds = await one("SELECT r.status FROM driver_records r JOIN dispatches d ON d.id = r.dispatch_id JOIN shipments s ON s.id = d.shipment_id WHERE s.booking_id = :id AND r.kind = 'state' ORDER BY r.id DESC LIMIT 1", { id }).catch(() => null); if (ds && ds.status === 'at_delivery') return 'At delivery'; }   // the driver reached the delivery point (the offer has no such step)
-    return o && L[o.booking_status] ? L[o.booking_status] : null; })(),   // separate from bookings.status, which stays Confirmed
+    trip_stage: await (async () => {   // ONE trip stage (TripControl): the same wording the shipment, the apps and the history use
+      const o = smartFlow ? await one('SELECT booking_status FROM booking_offers WHERE booking_id = :id', { id }) : null; if (!o) return null;
+      const L = { VEHICLE_ASSIGNED: 'Vehicle assigned', DRIVER_ASSIGNED: 'Driver assigned', PICKED_UP: 'Picked up', IN_TRANSIT: 'In transit', DELIVERED: 'Delivered, POD pending validation', COMPLETED: 'Completed' };
+      try { const TC = require('./TripControl'); const s = await TC.stageOf(id); if (s.stage === 'delivered') return s.pod_status === 'pending' ? 'Delivered, POD pending validation' : 'Delivered'; if (s.stage === 'completed') return 'Completed'; if (TC.KEY.indexOf(s.stage) >= TC.KEY.indexOf('assigned')) return s.on_hold ? `${s.stage_label} (on hold)` : s.stage_label; } catch (e) { /* fall back to the offer */ }
+      return L[o.booking_status] || null; })(),   // separate from bookings.status
     approval_level: level, level2_required: level >= 2, ...(await (async () => { const g = await require('./Wallets').gate(id); return { payment_required: g.required, balance_due: g.balance_due, on_credit: g.on_credit, payment_gate_reason: g.blocked ? g.reason : null, payment_gate_enforced: require('./Wallets').enforced() }; })()),
   };
   // one wording for a delivered booking: the lifecycle status stays as is, the label shown to staff follows the trip
@@ -704,7 +737,7 @@ S.createShipment = async (id, b, c) => {
   await require('./Wallets').assertPaid(id);
   const Ship = require('./ShipmentOps'); const cur = await mustBook(id); const existing = await one('SELECT id, number, status FROM shipments WHERE booking_id = :id AND deleted_at IS NULL', { id });
   if (existing) { // never a second shipment: just reconcile the booking state
-    if (cur.status === 'Confirmed') await sq.transaction(async (t) => move(t, await mustBook(id, t), 'Shipment Created', c, { action: 'Linked to existing shipment', remarks: existing.number })); return { id, shipment: existing, already: true };
+    if (cur.status === 'Confirmed') await sq.transaction(async (t) => move(t, await mustBook(id, t), 'Shipment Created', c, { action: 'Linked to existing shipment', remarks: existing.number })); await notifyShipmentCreated(id, existing.id, existing.number); return { id, shipment: existing, already: true };
   }
   if (cur.status !== 'Confirmed') throw err(409, `A shipment can only be created from a confirmed booking (this one is ${cur.status}).`);
   const d = await S.get(id, c); const a = d.addresses; const g = d.cargo || {}; const tr = d.transport || {}; const lastPrice = d.pricing.find((p) => p.is_current) || {};
@@ -719,7 +752,7 @@ S.createShipment = async (id, b, c) => {
   if (cur.source === 'marketplace') { await run('UPDATE marketplace_loads SET shipment_id = :s, updated_at = :n WHERE booking_id = :b', { s: sh.id, n: now(), b: id }); await run('UPDATE marketplace_awards SET shipment_id = :s, updated_at = :n WHERE booking_id = :b AND active_flag = 1', { s: sh.id, n: now(), b: id }); }   // keep the marketplace load/award pointing at the shipment
   await run('UPDATE shipments SET value = :v WHERE id = :id', { v: num(lastPrice.total), id: sh.id });
   await sq.transaction(async (t) => { const nb = await mustBook(id, t); if (nb.status === 'Confirmed') await move(t, nb, 'Shipment Created', c, { action: 'Shipment created', remarks: sh.number }); });   // ShipmentOps.create may already have moved it (linkShipment)
-  await notify(cur.customer_id, 'shipment', 'Shipment created', `Shipment ${sh.number} was created for booking ${cur.number}.`, { booking_id: id, shipment_id: sh.id });
+  await notifyShipmentCreated(id, sh.id, sh.number);
   return { id, shipment: sh };
 };
 /** Called by ShipmentOps.create inside its transaction when a shipment is created for this booking from the Shipments module:
@@ -728,6 +761,7 @@ S.linkShipment = async (t, bookingId, shipmentNumber, c) => {
   let cur = await mustBook(bookingId, t);
   if (cur.status === 'Approved') { const patch = {}; if (!cur.booking_reference) patch.booking_reference = await genRef(t, cur); cur = await move(t, cur, 'Confirmed', c, { action: 'Booking confirmed (shipment created)', remarks: shipmentNumber, patch }); }
   if (cur.status === 'Confirmed') await move(t, cur, 'Shipment Created', c, { action: 'Shipment created', remarks: shipmentNumber });
+  setImmediate(() => notifyShipmentCreated(bookingId, null, shipmentNumber));   // after the transaction commits
   setImmediate(() => { try { require('./CrossBorderFlow').afterShipmentCreated(bookingId, shipmentNumber).catch((e) => console.error('[xb] plan failed:', e.message)); } catch (e) { /* cross-border optional */ } });   // cross-border: legs, filings, consignment note
 };
 S.shipments = async (id) => { await mustBook(id); return rows('SELECT id, number, status, origin, destination, transporter_id, vehicle_id, driver_id, created_at FROM shipments WHERE booking_id = :id AND deleted_at IS NULL', { id }); };
@@ -770,6 +804,13 @@ const verifyDocumentCore = async (id, docId, b, c) => {
   return sq.transaction(async (t) => { const d = await one('SELECT * FROM booking_documents WHERE id = :d AND booking_id = :b', { d: docId, b: id }, t); if (!d) throw err(404, 'Document not found.'); await run('UPDATE booking_documents SET status = :s, review_note = :n, reviewed_by = :u, reviewed_at = :at, updated_at = :at WHERE id = :d', { s: b.status, n: str(b.note), u: user.id, at: now(), d: docId }, t); await hist(t, id, c, { kind: 'document', action: `Document ${b.status.toLowerCase()}`, remarks: `${d.doc_type}${b.note ? ': ' + b.note : ''}` }); return { id: docId, status: b.status, label: d.doc_type }; });
 };
 S.documentFile = async (id, docId) => {
+  const dm = /^d(\d+)-(\d+)$/.exec(String(docId));
+  if (dm) {   // a file the driver uploaded on the trip (photo / loading document / POD)
+    const r = await one("SELECT r.data FROM driver_records r JOIN dispatches d ON d.id = r.dispatch_id JOIN shipments s ON s.id = d.shipment_id WHERE r.id = :r AND s.booking_id = :b", { r: dm[1], b: id }); if (!r) throw err(404, 'Document not found.');
+    const f = (((js(r.data) || {}).files) || [])[Number(dm[2])]; if (!f || !f.path) throw err(404, 'Document not found.');
+    const abs = path.resolve(DRIVER_ROOT, String(f.path)); if (!abs.startsWith(DRIVER_ROOT + path.sep) || !fs.existsSync(abs)) throw err(404, 'Document file is missing.');
+    const ext = path.extname(abs).slice(1).toLowerCase(); return { file: abs, name: f.name || path.basename(abs), mime: f.mime || DRIVER_DOC_MIME[ext] || 'application/octet-stream' };
+  }
   if (/^f\d+$/.test(String(docId))) {   // customer-app upload
     const d = await one("SELECT d.* FROM freight_documents d JOIN bookings b ON b.id = d.owner_id WHERE d.id = :d AND d.owner_type = 'booking' AND d.owner_id = :b AND d.deleted_at IS NULL AND b.deleted_at IS NULL", { d: String(docId).slice(1), b: id }); if (!d) throw err(404, 'Document not found.');
     const abs = require('../controllers/Api/CustomerDocumentController').resolveFile(d.file_path); if (!fs.existsSync(abs)) throw err(404, 'Document file is missing.'); return { file: abs, name: d.original_name, mime: d.mime };
@@ -793,7 +834,7 @@ S.createInvoice = async (id, b, c) => {
   await hist(null, id, c, { kind: 'payment', action: 'Invoice created', remarks: `Invoice ${r.number} created by ${user.name}.` });
   return { id, number: bk.number, invoice: r.number };
 };
-S.history = async (id) => { await mustBook(id); return rows('SELECT * FROM booking_status_history WHERE booking_id = :id ORDER BY id DESC', { id }); };
+S.history = async (id) => { await mustBook(id); return rows('SELECT * FROM booking_status_history WHERE booking_id = :id ORDER BY created_at DESC, id DESC', { id }); };
 
 // ───────────── modification requests
 const fieldsOf = async (t, id, b) => {

@@ -18,8 +18,11 @@ async function mkTransporter(tag, loc, extra = {}) {
     { c: `SA${n}${tag}`.slice(0, 20), n: `SA ${tag} ${n}`, s: extra.status || 'Active', bl: loc ? loc.lat : null, bo: loc ? loc.lng : null, ll: extra.live === false || !loc ? null : loc.lat, lo: extra.live === false || !loc ? null : loc.lng, at: extra.live === false ? null : now, now });
   T[tag] = (await Q('SELECT id FROM transporters WHERE code = :c', { c: `SA${n}${tag}`.slice(0, 20) }))[0].id;
 }
+const setBidding = (v) => R("DELETE FROM smart_alert_settings WHERE name = 'bidding_required'").then(() => R("INSERT INTO smart_alert_settings (name, value, created_at, updated_at) VALUES ('bidding_required', :v, :n, :n)", { v, n: new Date() }));
+test.after(async () => { await R("DELETE FROM smart_alert_settings WHERE name = 'bidding_required'"); });   // back to the default (bidding on) for the other suites
 test.before(async () => {
   await sequelize.authenticate(); const now = new Date();
+  await setBidding('0');   // this suite covers the LEGACY approval-time alert flow; tests/api/bidding.test.js covers the quotation -> bid flow
   await R("INSERT INTO customers (code, name, email, status, created_at, updated_at) VALUES (:c,'SA Cust',:e,'Active',:n,:n)", { c: `SC${n}`, e: `sa${n}@example.com`, n: now }).catch(async () => {});
   cid = (await Q('SELECT id FROM customers ORDER BY id DESC LIMIT 1'))[0].id;
   await R("INSERT INTO bookings (number, customer_id, service, origin, destination, pickup_date, amount, status, created_at, updated_at) VALUES (:n,:c,'Goods','Bareilly','Mumbai','2027-03-01',0,'Approved',:t,:t)", { n: `SA-${n}`, c: cid, t: now });

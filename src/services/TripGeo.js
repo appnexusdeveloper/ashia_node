@@ -101,6 +101,7 @@ async function process(dispatchId, pings) {
   const clean = pings.map((p) => ({ lat: num(p.lat != null ? p.lat : p.latitude), lng: num(p.lng != null ? p.lng : p.longitude), accuracy: num(p.accuracy), speed: num(p.speed), heading: num(p.heading), is_mock: p.is_mock === true || p.is_mock === 1 || p.is_mock === 'true', at: new Date(p.captured_at || p.device_time || p.recorded_at || p.timestamp || Date.now()) }))
     .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lng) && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180 && !Number.isNaN(p.at.getTime())).sort((x, y) => x.at - y.at);
   const n = new Date(); const depots = ctx.transporter_id ? await q('SELECT * FROM partner_depots WHERE transporter_id = :t AND deleted_at IS NULL AND COALESCE(admin_status, \'Unverified\') <> \'Disabled\'', { t: ctx.transporter_id }) : []; const cor = await corridor(ctx.booking_id);
+  let delRadiusM = 0; try { delRadiusM = Number((await require('./SmartAlert').settings()).arrival_radius_km) * 1000 || 0; } catch (e) { delRadiusM = 0; }
   for (const p of clean) {
     if (p.at.getTime() > Date.now() + 5 * 60000) continue;   // future timestamp: clock error
     const dup = (await q('SELECT id FROM trip_pings WHERE dispatch_id = :d AND captured_at = :c AND lat = :la AND lng = :ln', { d: dispatchId, c: p.at, la: p.lat, ln: p.lng }))[0]; if (dup) continue;
@@ -110,6 +111,11 @@ async function process(dispatchId, pings) {
     const recent = await q('SELECT lat, lng, captured_at FROM trip_pings WHERE dispatch_id = :d AND is_mock = :f AND (accuracy IS NULL OR accuracy <= :a) AND captured_at <= :c ORDER BY captured_at DESC LIMIT :k', { d: dispatchId, f: false, a: CFG.ACCURACY_M, c: p.at, k: CFG.CONFIRM_PINGS });
     const base = { transporter_id: ctx.transporter_id, vehicle_id: ctx.vehicle_id, driver_id: ctx.driver_id, booking_id: ctx.booking_id, dispatch_id: dispatchId, lat: p.lat, lng: p.lng, occurred_at: p.at };
     const who = `${ctx.plate || 'A vehicle'} (${ctx.driver_name})`;
+    if (cor && delRadiusM > 0) {   // reached the delivery point: tell the transporter once (the app can now confirm delivery); a new prompt if the truck leaves and comes back
+      const inside = meters(p.lat, p.lng, cor.b.lat, cor.b.lng) <= delRadiusM; const last = await lastEvent("dispatch_id = :d AND event IN ('at_delivery','left_delivery')", { d: dispatchId }); const was = last && last.event === 'at_delivery';
+      if (inside && !was && !(offer && ['DELIVERED', 'COMPLETED'].includes(offer.booking_status))) { await raise({ ...base, event: 'at_delivery', title: 'Truck reached the delivery point', body: `${who} has reached the delivery point${ctx.booking_id ? ' for booking #' + ctx.booking_id : ''}. You can now confirm the delivery in the app.` }); out.events++; }
+      else if (!inside && was) await run("INSERT INTO geofence_events (transporter_id, vehicle_id, driver_id, event, lat, lng, occurred_at, booking_id, dispatch_id, created_at, updated_at) VALUES (:t,:v,:d,'left_delivery',:la,:ln,:at,:b,:di,:n,:n)", { t: ctx.transporter_id, v: ctx.vehicle_id, d: ctx.driver_id, la: p.lat, ln: p.lng, at: p.at, b: ctx.booking_id, di: dispatchId, n });
+    }
     if (recent.length >= CFG.CONFIRM_PINGS) {
       for (const dep of depots) {
         const ins = recent.map((r) => meters(num(r.lat), num(r.lng), num(dep.lat), num(dep.lng)) <= Number(dep.radius_m)); const last = await lastEvent('depot_id = :dp AND dispatch_id = :d AND event IN (\'enter\',\'exit\')', { dp: dep.id, d: dispatchId });

@@ -13,8 +13,11 @@
   <ul style="margin:0;padding-left:18px;font-weight:500"><% for (const m of [...new Set(errors.all())]) { %><li><%= m %></li><% } %></ul></div>
   <button type="button" aria-label="Dismiss" onclick="this.parentNode.remove()" style="background:none;border:0;cursor:pointer;font-size:18px;line-height:1;color:inherit">&times;</button>
 </div><% } %>
+            <script src="/shared/local-time.js"></script>
             <%- yieldContent('content') %>
         </main>
+        <script src="/shared/new-booking-alert.js" defer></script>
+        <script src="/shared/live-notifications.js" defer></script>
     </div>
 </div>
 <% __output = end(__output) %>

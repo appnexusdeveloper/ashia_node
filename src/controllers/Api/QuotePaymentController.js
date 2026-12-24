@@ -26,10 +26,18 @@ const today = () => new Date().toISOString().slice(0, 10);
 const plusDays = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
 const pageOf = (req) => { const per = Math.min(100, Math.max(1, parseInt(req.query.per_page, 10) || 20)); const pg = Math.max(1, parseInt(req.query.page, 10) || 1); return { per, pg, off: (pg - 1) * per }; };
 const parseJ = (v) => { if (v && typeof v === 'object') return v; try { return v ? JSON.parse(v) : null; } catch (e) { return null; } };
-const validAt = (v) => { const d = v instanceof Date ? v.toISOString().slice(0, 10) : String(v || '').slice(0, 10); return d ? `${d}T23:59:59+01:00` : null; };   // expiry = end of that day in Chad (WAT, +01:00)
+const validAt = (v, cur) => require('../../support/Zone').endOfDay(v, cur);   // expiry = end of that day in the booking market's zone (INR: +05:30, XAF: +01:00), so every app shows the same day
 const balanced = (items, total) => { const a = Array.isArray(items) ? items : []; if (!a.length) return []; const sum = a.reduce((t, x) => t + num(x.amount), 0); return Math.round(sum) === Math.round(total) ? a : [...a, { code: 'adjustment', label: 'Adjustment', amount: Math.round(total) - Math.round(sum) }]; };   // old quotes: the breakdown always adds up to the total
-const quoteView = (r) => { const [origin, destination] = String(r.route || '').split(' → '); const ln = parseJ(r.lines) || {};
-  return { id: r.id, number: r.number, service: r.service, route: r.route, origin: origin || null, destination: destination || null, cargo: ln.cargo || null, amount: num(r.amount), currency: r.currency || 'XAF', valid_until: validAt(r.valid_until), valid_until_date: String(r.valid_until instanceof Date ? r.valid_until.toISOString() : r.valid_until || '').slice(0, 10), status: r.status === 'Approved' ? 'Quoted' : r.status === 'Pending' ? 'Under Review' : r.status, booking_id: r.booking_id || null, booking_no: r.booking_no || null, expired: r.status === 'Approved' && String(r.valid_until) < today(), requires_quote: !(num(r.amount) > 0), line_items: balanced(ln.line_items, num(r.amount)), status_label: r.status === 'Approved' ? (String(r.valid_until) < today() ? 'Expired' : 'Quoted') : r.status === 'Pending' ? 'Under Review' : r.status, created_at: r.created_at }; };
+/** Tax is returned ONCE: in taxes[] when the quote has them, so line_items carries no tax line (a client summing both would count it twice). Legacy quotes without taxes[] keep the tax line. */
+const itemsOnce = (ln, total) => {
+  const items = Array.isArray(ln.line_items) ? ln.line_items : []; const hasTaxes = Array.isArray(ln.taxes) && ln.taxes.length > 0; if (!hasTaxes) return balanced(items, total);
+  const taxLines = items.filter((x) => x.code === 'tax'); const rest = items.filter((x) => x.code !== 'tax'); const taxSum = taxLines.length ? taxLines.reduce((t, x) => t + num(x.amount), 0) : ln.taxes.reduce((t, x) => t + num(x.amount), 0);
+  return balanced(rest, total - taxSum);
+};
+const quoteView = (r) => { const [origin, destination] = String(r.route || '').split(' → '); const ln = parseJ(r.lines) || {}; const priced = num(r.amount) > 0;
+  const cur0 = r.currency || null; const pricing = priced ? { subtotal: ln.subtotal === undefined ? null : num(ln.subtotal), discount: ln.discount ? num(ln.discount) : 0, discount_label: ln.discount ? (ln.discount_label || 'Discount') : null, taxes: Array.isArray(ln.taxes) ? ln.taxes : [], tax_total: ln.tax_total === undefined ? null : num(ln.tax_total), rounding: ln.rounding === undefined ? 0 : num(ln.rounding), currency_symbol: ln.currency_symbol || null, terms: r.terms || null } : { subtotal: null, discount: 0, discount_label: null, taxes: [], tax_total: null, rounding: null, currency_symbol: null, terms: null };
+  return { ...pricing, quotation_number: priced ? (r.official_number || null) : null, revision: priced && Number(r.current_revision) > 0 ? Number(r.current_revision) : null, pricing_under_review: !priced && !['Declined', 'Rejected', 'Accepted'].includes(r.status), pricing_message: priced ? null : 'Your booking request was received. Pricing is under review; your quotation will appear here once it is ready.', response_reason: r.response_reason || null,
+    id: r.id, number: r.number, service: r.service, route: r.route, origin: origin || null, destination: destination || null, cargo: ln.cargo || null, amount: num(r.amount), currency: cur0 || 'XAF', valid_until: validAt(r.valid_until, cur0), valid_until_date: String(r.valid_until instanceof Date ? r.valid_until.toISOString() : r.valid_until || '').slice(0, 10), status: r.status === 'Approved' ? 'Quoted' : r.status === 'Pending' ? 'Under Review' : r.status, booking_id: r.booking_id || null, booking_no: r.booking_no || null, expired: r.status === 'Approved' && String(r.valid_until) < today(), requires_quote: !(num(r.amount) > 0), line_items: itemsOnce(ln, num(r.amount)), status_label: r.status === 'Approved' ? (String(r.valid_until) < today() ? 'Expired' : 'Quoted') : r.status === 'Pending' ? 'Under Review' : r.status, created_at: r.created_at }; };
 
 async function myQuote(req, c) {
   const r = await one("SELECT q.*, b.number booking_no FROM quotations q LEFT JOIN bookings b ON b.id = q.booking_id WHERE q.id=:i AND q.customer_id=:c AND q.deleted_at IS NULL AND (q.workflow IS NULL OR q.workflow IN ('Sent to Customer','Customer Accepted','Customer Declined','Expired','Converted to Booking'))", { i: idOf(req), c: c.id });
@@ -45,9 +53,9 @@ async function myBooking(req, c) {
   return r;
 }
 /** A booking whose price is not fixed gets a quote request, linked to the booking and waiting for staff to price it. */
-async function createBookingQuote(c, booking, x, svc) {
+async function createBookingQuote(c, booking, x, svc, extra) {
   const t = new Date(); const number = code('QT'); const cur = booking.currency || 'XAF';
-  const lines = JSON.stringify({ cargo: { description: x.cargo.description, category: x.cargo.category || null, weight_kg: x.cargo.weight_kg, quantity: x.cargo.quantity || null }, origin: x.route.origin, destination: x.route.destination, pickup_date: x.schedule && x.schedule.pickup_date });
+  const lines = JSON.stringify({ cargo: { description: x.cargo.description, category: x.cargo.category || null, weight_kg: x.cargo.weight_kg, quantity: x.cargo.quantity || null }, origin: x.route.origin, destination: x.route.destination, pickup_date: x.schedule && x.schedule.pickup_date, ...(extra || {}) });
   await sequelize.query('INSERT INTO quotations (number, customer_id, service, route, amount, margin, valid_until, status, booking_id, currency, lines, created_at, updated_at) VALUES (:n,:c,:s,:r,0,0,:v,:st,:b,:cur,:l,:t,:t)',
     { replacements: { st: 'Under Review', n: number, c: c.id, s: svc.name.slice(0, 30), r: `${x.route.origin} → ${x.route.destination}`.slice(0, 120), v: plusDays(14), b: booking.id, cur, l: lines, t } });
   const row = await one('SELECT * FROM quotations WHERE number=:n', { n: number });
@@ -77,7 +85,8 @@ async function changeRequest(res, booking, type, reason, extra = {}, afterCheck 
 }
 
 const METHODS = [
-  { id: 'mobile_money', name: 'Mobile Money', sub_label: 'Airtel / Moov', icon: 'phone' },
+  { id: 'mobile_money', name: 'Mobile Money', sub_label: 'Airtel / Moov', icon: 'phone', currencies: ['XAF', 'XOF'] },   // central-African operators: not valid for an INR booking
+  { id: 'upi', name: 'UPI', sub_label: 'Google Pay / PhonePe / Paytm', icon: 'phone', currencies: ['INR'] },
   { id: 'card', name: 'Credit / Debit Card', sub_label: 'Visa / Mastercard', icon: 'credit-card' },
   { id: 'bank_transfer', name: 'Bank Transfer', sub_label: 'Direct bank deposit', icon: 'bank' },
 ].map((m) => ({ ...m, code: m.id, label: m.name, is_enabled: true }));
@@ -108,7 +117,7 @@ const payView = (r) => ({ id: r.id, number: r.number, invoice_id: r.invoice_id, 
 /** Options the customer can compare: the quoted price (Standard) plus alternatives staff added in lines.options [{label, amount, transit_days, inclusions}]. */
 function quoteChoices(r) {
   let lines = {}; try { lines = typeof r.lines === 'object' && r.lines ? r.lines : JSON.parse(r.lines || '{}'); } catch (e) { lines = {}; }
-  const cur = r.currency || 'XAF'; const valid = validAt(r.valid_until);
+  const cur = r.currency || 'XAF'; const valid = validAt(r.valid_until, cur);
   const inc = balanced(lines.line_items, num(r.amount)).filter((x) => num(x.amount) > 0).map((x) => x.label);
   const out = [{ id: 'standard', label: lines.label || 'Standard', amount: num(r.amount), currency: cur, transit_days: lines.transit_days || null, validity: valid, recommended: true, inclusions: inc }];
   (Array.isArray(lines.options) ? lines.options : []).forEach((o, i) => { if (num(o.amount) > 0) out.push({ id: String(o.id || (o.label || `option_${i + 1}`)).toLowerCase().replace(/[^a-z0-9]+/g, '_'), label: o.label || `Option ${i + 2}`, amount: num(o.amount), currency: cur, transit_days: o.transit_days || null, validity: valid, recommended: false, inclusions: Array.isArray(o.inclusions) ? o.inclusions : [] }); });
@@ -138,6 +147,7 @@ module.exports = { validAt,
   }),
 
   listQuotes: wrap(async (req, res, c) => {
+    await require('../../services/QuoteWorkflow').expireDue();
     const p = pageOf(req); const w = ['q.customer_id=:c', 'q.deleted_at IS NULL', "(q.workflow IS NULL OR q.workflow IN ('Sent to Customer','Customer Accepted','Customer Declined','Expired','Converted to Booking'))"]; const r = { c: c.id };
     if (req.query.status) { w.push('q.status=:s'); const st = str(req.query.status); r.s = st === 'Quoted' ? 'Approved' : st === 'Under Review' ? 'Under Review' : st; }
     const [{ n }] = await q(`SELECT COUNT(*) n FROM quotations q WHERE ${w.join(' AND ')}`, r);
@@ -146,6 +156,7 @@ module.exports = { validAt,
   }),
 
   getQuote: wrap(async (req, res, c) => {
+    await require('../../services/QuoteWorkflow').expireDue();
     const r = await myQuote(req, c);
     const bk = r.booking_id ? await one('SELECT service FROM bookings WHERE id=:i', { i: r.booking_id }) : null;
     const quoteOnly = !!bk && ['Project & Heavy Lift', 'Specialised & Hazardous', 'Bulk Cargo'].includes(bk.service);
@@ -167,7 +178,9 @@ module.exports = { validAt,
   }),
 
   acceptQuote: wrap(async (req, res, c) => {
+    const QW = require('../../services/QuoteWorkflow'); await QW.expireDue();
     const r = await myQuote(req, c);
+    try { QW.assertCurrent(r, req.body && req.body.revision); } catch (e) { throw new ApiError(409, e.message, e.errors || {}, e.code || 'CONFLICT'); }
     const pick = req.body && (req.body.option_id || req.body.option);   // the customer chose one of the options: that price becomes the quote price
     if (pick && r.status === 'Approved') { const o = quoteChoices(r).find((x) => x.id === String(pick)); if (!o) throw new ApiError(422, 'Unknown option.', { option_id: ['Unknown option.'] }); if (o.amount !== num(r.amount)) {
       // keep the breakdown adding up to the chosen price: Standard lines + one line for the difference of the chosen option
@@ -178,7 +191,10 @@ module.exports = { validAt,
     } }
     if (r.status !== 'Approved') throw conflict(r.status === 'Pending' || r.status === 'Under Review' ? 'This quote has not been priced yet.' : `This quote is already ${r.status.toLowerCase()}.`);
     if (String(r.valid_until) < today()) throw conflict('This quote has expired; request a new one.');
-    await setQuote(r.id, 'Accepted');
+    // compare-and-set: two taps / two devices accept once
+    const won = await sequelize.query("UPDATE quotations SET status='Accepted', updated_at=:t WHERE id=:i AND status='Approved' RETURNING id", { replacements: { t: new Date(), i: r.id }, type: 'SELECT' });
+    if (!won.length) throw conflict('This quote is already accepted or no longer open.');
+    const accepted = await QW.onAccepted(r, c);   // acceptance time + revision recorded; admin sees it in the quote history and dashboard
     // For the legacy customer-freight flow, accepting the priced quote is the customer's explicit
     // confirmation. Only then activate its linked shipment; the newer Bookings & Requests flow has
     // its own confirm and shipment actions.
@@ -197,23 +213,27 @@ module.exports = { validAt,
           await sequelize.query("UPDATE booking_pricing SET freight=:a, total=:a, currency=:cu, source='quote', updated_at=:t WHERE booking_id=:i AND is_current=:y", { transaction: tx, replacements: { a: r.amount, cu: cur, t, i: bk.id, y: true } });
           if (!(await one('SELECT id FROM invoices WHERE booking_id=:b AND deleted_at IS NULL', { b: bk.id }))) await sequelize.query('INSERT INTO invoices (number, customer_id, booking_id, issued_on, due_on, amount, paid, created_at, updated_at) VALUES (:n,:c,:b,:d,:due,:a,0,:t,:t)', { transaction: tx, replacements: { n: code('INV'), c: c.id, b: bk.id, d: today(), due: plusDays(7), a: r.amount, t } });
         });
+        await require('../../services/FreightAdminSync').applyQuotePrice({ ...r, currency: cur }, null, true).catch((e) => console.error('[quote] booking pricing sync failed:', e.message));   // itemised price on the booking (admin Pricing & Charges)
         require('../../services/Notifier').notify(c.id, 'booking', 'Quote accepted', `Quote ${r.number} was accepted. Booking ${bk.number} is approved; pay the invoice to confirm it.`, { booking_id: bk.id, quote_id: r.id }).catch(() => {});
       }
     }
     if (r.booking_id) {
       const FS = require('../../services/FreightAdminSync');
       await FS.applyQuotePrice({ ...r, status: 'Accepted' }).catch(() => {});   // keep the booking price in step if the customer picked another option
-      await FS.logEvent(r.booking_id, 'Quote accepted', `Quote ${r.number} accepted by the customer: ${num(r.amount)} ${r.currency || 'XAF'}.`, { id: (req.apiUser && req.apiUser.id) || null, name: c.name || 'Customer', role: 'customer', kind: 'quote' }).catch(() => {});
+      await FS.logEvent(r.booking_id, 'Quote accepted', `Quote ${r.number} accepted by the customer: ${num(r.amount)} ${r.currency || 'XAF'}.`, { id: null, name: c.name || 'Customer', role: 'customer', kind: 'quote' }).catch((e) => console.error('[quote] booking timeline entry failed:', e.message));
       await FS.raiseInvoiceIfReady(r.booking_id);   // international air/sea: invoice once the booking is also approved
     }
-    ok(res, quoteView({ ...r, status: 'Accepted' }), 'Quote accepted.');
+    ok(res, { ...quoteView({ ...r, status: 'Accepted' }), accepted_at: accepted.accepted_at, accepted_revision: accepted.revision }, 'Quote accepted.');
   }),
 
   declineQuote: wrap(async (req, res, c) => {
-    const r = await myQuote(req, c);
+    const QW = require('../../services/QuoteWorkflow'); await QW.expireDue();
+    let r = await myQuote(req, c);
+    try { QW.assertCurrent(r, req.body && req.body.revision); } catch (e) { throw new ApiError(409, e.message, e.errors || {}, e.code || 'CONFLICT'); }
     if (['Accepted', 'Declined', 'Rejected'].includes(r.status)) throw conflict(`This quote is already ${r.status.toLowerCase()}.`);
-    await setQuote(r.id, 'Declined'); if (str((req.body || {}).reason)) await event(r.id, 'decline', null, str(req.body.reason).slice(0, 255));
-    ok(res, quoteView({ ...r, status: 'Declined' }), 'Quote declined.');
+    await setQuote(r.id, 'Declined'); const why = str((req.body || {}).reason); if (why) await event(r.id, 'decline', null, why.slice(0, 255));
+    await QW.onDeclined(r, why);
+    ok(res, quoteView({ ...r, status: 'Declined', response_reason: why || null }), 'Quote declined.');
   }),
 
   revisionQuote: wrap(async (req, res, c) => {
@@ -237,6 +257,7 @@ module.exports = { validAt,
   cancelBooking: wrap(async (req, res, c) => {
     const reason = str((req.body || {}).reason); if (!reason) throw E('reason', 'A reason is required.');
     const bk = await myBooking(req, c);
+    { const SAc = require('../../services/SmartAlert'); const off = await one('SELECT transporter_id, booking_status, customer_status FROM booking_offers WHERE booking_id=:b', { b: bk.id }).catch(() => null); if (SAc.isAssignedOffer(off)) throw conflict(SAc.CANCEL_LOCKED_TEXT); }   // enforced here too, not only hidden in the app
     await changeRequest(res, bk, 'Cancellation', reason, {}, async () => {   // also raise it in the admin cancellation workflow (approve / reject / refund)
       try { const Bk = require('../../services/BookingOps'); await Bk.requestCancellation(bk.id, { reason: 'Customer Requested', description: reason.slice(0, 1000) }, { user: { id: null, name: c.name || 'Customer', role: 'super_admin' }, system: true }); }
       catch (e) { if (e && e.status && e.status < 500) throw new ApiError(e.status, e.message, e.errors || {}); throw e; }
@@ -274,9 +295,12 @@ module.exports = { validAt,
   // ── payments ───────────────────────────────────────────────────────────────────────
   /** The list of methods (array, unchanged) with the gateway mode in headers-free form: use GET /payments/mode for the object, or the `mode` field on every method. */
   async methods(req, res) {
-    const mode = PM.mode(); const data = METHODS.map((m) => ({ ...m, mode, sandbox: mode === 'test', collects: m.id === 'mobile_money' ? ['phone', 'operator'] : [] }));
+    // only the methods valid for the currency being paid: ?currency=INR, or the currency of ?booking_id= / ?invoice_id= (no hint = all, as before)
+    let want = String(req.query.currency || '').trim().toUpperCase();
+    if (!want && req.apiUser && (req.query.booking_id || req.query.invoice_id)) { try { const cu = await customerOf(req.apiUser); if (req.query.booking_id) { const bk = await one('SELECT currency FROM bookings WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: parseInt(req.query.booking_id, 10) || 0, c: cu.id }); want = String((bk && bk.currency) || '').toUpperCase(); } else { want = String((await invCurrency(parseInt(req.query.invoice_id, 10) || 0)) || '').toUpperCase(); } } catch (e) { want = ''; } }
+    const mode = PM.mode(); const data = METHODS.filter((m) => !want || !m.currencies || m.currencies.includes(want)).map((m) => ({ ...m, mode, sandbox: mode === 'test', collects: m.id === 'mobile_money' ? ['phone', 'operator'] : [] }));
     let wallet = { id: 'wallet', code: 'wallet', name: 'Wallet', label: 'Wallet', sub_label: 'Sign in to see your balance', icon: 'wallet', is_enabled: false, reason: 'Sign in to use your wallet.', balance: null, mode, sandbox: mode === 'test', collects: [] };
-    if (req.apiUser) { try { const cu = await customerOf(req.apiUser); const w = await require('../../services/Wallets').get('customer', cu.id); const bal = num(w.balance); const formatted = new Intl.NumberFormat('en').format(bal); wallet = { ...wallet, balance: bal, currency: w.currency || 'XAF', test_money: mode === 'test', sub_label: `Balance ${formatted} ${w.currency || 'XAF'}${mode === 'test' ? ' (test money)' : ''}`, is_enabled: bal > 0, reason: bal > 0 ? null : 'Your wallet balance is too low.' }; } catch (e) { wallet = { ...wallet, reason: 'Wallet is available to customer accounts only.', sub_label: 'Customers only' }; } }
+    if (req.apiUser) { try { const cu = await customerOf(req.apiUser); const w = await require('../../services/Wallets').get('customer', cu.id); const bal = num(w.balance); const wcur = String(w.currency || 'XAF').toUpperCase(); if (want && wcur !== want) { let conv = false; try { conv = (await require('../../services/Currencies').convert(1, want, wcur)) > 0; } catch (e) { conv = false; } if (!conv) { res.set('X-Payment-Mode', mode); return ok(res, data); } } /* an XAF wallet cannot pay an INR booking unless a rate is configured */ const formatted = new Intl.NumberFormat('en').format(bal); wallet = { ...wallet, balance: bal, currency: w.currency || 'XAF', test_money: mode === 'test', sub_label: `Balance ${formatted} ${w.currency || 'XAF'}${mode === 'test' ? ' (test money)' : ''}`, is_enabled: bal > 0, reason: bal > 0 ? null : 'Your wallet balance is too low.' }; } catch (e) { wallet = { ...wallet, reason: 'Wallet is available to customer accounts only.', sub_label: 'Customers only' }; } }
     res.set('X-Payment-Mode', mode); ok(res, [...data, wallet]);
   },
   mode(req, res) { const mode = PM.mode(); const pl = PM.providersFor(req.query.country); ok(res, { mode, sandbox: mode === 'test', operators: pl ? pl.map((x) => x.split('_')[0]) : PM.OPERATORS, checkout: 'none', note: mode === 'test' ? 'Test mode: no real money moves; payments settle immediately.' : 'Live mode.' }); },
@@ -299,14 +323,15 @@ module.exports = { validAt,
     }
     if (!inv) throw new ApiError(404, 'Invoice not found.');
     if (!METHOD_LABEL[b.method]) throw E('method', `The method must be one of: ${[...METHODS.map((m) => m.id), 'wallet'].join(', ')}.`);
+    { const mm = METHODS.find((m) => m.id === b.method); if (mm && mm.currencies) { const ic = String(await invCurrency(inv.id)).toUpperCase(); if (!mm.currencies.includes(ic)) throw E('method', `${mm.name} cannot be used to pay in ${ic}. Choose another method.`); } }
     // a payment is only created on an explicit confirm: the customer must have chosen the method and ticked "I accept the terms" (set PAYMENT_REQUIRE_TERMS=0 to switch this off)
     if (process.env.PAYMENT_REQUIRE_TERMS !== '0' && !(b.terms_accepted === true || b.terms_accepted === 'true' || b.terms_accepted === 1 || b.terms_accepted === '1')) throw E('terms_accepted', 'Accept the terms and confirm to pay. No payment was created.');
     const balance = num(inv.amount) - num(inv.paid);
-    if (balance <= 0) throw conflict('This invoice is already fully paid.');
+    if (balance <= 0) throw new ApiError(409, 'This invoice is already fully paid.', { payment_status: ['paid'], balance_due: ['0'] }, 'ALREADY_PAID');   // the app treats ALREADY_PAID as success and refreshes GET /customer/bookings/{id}
     const amount = b.amount === undefined ? balance : Number(b.amount);
     if (!(amount > 0)) throw E('amount', 'The amount must be a positive number.');
     if (amount > balance) throw E('amount', `The amount cannot exceed the outstanding balance (${balance}).`);
-    if (await one("SELECT id FROM payments WHERE invoice_id=:i AND status='Pending' AND deleted_at IS NULL", { i: inv.id })) throw conflict('A payment for this invoice is already awaiting confirmation.');
+    if (await one("SELECT id FROM payments WHERE invoice_id=:i AND status='Pending' AND deleted_at IS NULL", { i: inv.id })) throw new ApiError(409, 'A payment for this invoice is already awaiting confirmation.', { payment_status: ['payment_pending'] }, 'PAYMENT_PENDING');
     if (b.method === 'wallet') {
       const Wl = require('../../services/Wallets'); const number = code('PAY'); const w = await Wl.get('customer', c.id);
       let debit = amount; let fx = null;
@@ -319,7 +344,8 @@ module.exports = { validAt,
       const row = await one('SELECT * FROM payments WHERE number=:n', { n: number }); const after = await Wl.get('customer', c.id); await notifyPayment(c, inv, row, true);
       return ok(res, { ...(await payFull(row)), status: 'succeeded', payment_status: 'Paid', fx_conversion: fx, mode: PM.mode(), test_payment: PM.mode() === 'test', test_money: PM.mode() === 'test', checkout_url: null, wallet_balance: num(after.balance), receipt_url: `/api/v1/customer/payments/${row.id}/receipt` }, PM.mode() === 'test' ? 'Paid from wallet (test money).' : 'Paid from wallet.', 201);
     }
-    const fake = FAKE_PAYMENTS(); let payer = null;
+    // Test mode settles card / mobile money immediately. A bank transfer is NEVER auto-paid: it stays Pending until the back office verifies the deposit (Payments > mark Success).
+    const fake = FAKE_PAYMENTS() && b.method !== 'bank_transfer'; let payer = null;
     if (b.method === 'mobile_money') {   // no hosted gateway page exists, so the payer number and operator are collected here
       const fe = {}; const op = str(b.operator).toLowerCase(); const ph = str(b.phone).replace(/[\s-]/g, '');
       if (b.phone !== undefined || b.operator !== undefined || process.env.PAYMENT_REQUIRE_PAYER === '1') {

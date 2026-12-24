@@ -19,7 +19,7 @@ F.fixOf = async (driverId, vehicleId) => {
   if (driverId) {
     const [r] = await q("SELECT data, created_at FROM driver_records WHERE driver_id = :d AND kind = 'location' ORDER BY id DESC LIMIT 1", { d: driverId });
     const x = r ? J(r.data) : null;
-    if (x && x.lat !== undefined && x.lng !== undefined) { const at = new Date(x.recorded_at || x.device_time || x.timestamp || r.created_at); return { lat: Number(x.lat), lng: Number(x.lng), heading: num(x.heading), speed: num(x.speed), accuracy: num(x.accuracy), at: Number.isNaN(at.getTime()) || at.getTime() > Date.now() + 60000 ? new Date(r.created_at) : at }; }
+    if (x && x.lat !== undefined && x.lng !== undefined) { const at = new Date(x.recorded_at || x.device_time || x.timestamp || r.created_at); return { lat: Number(x.lat), lng: Number(x.lng), heading: num(x.heading), speed: num(x.speed), accuracy: num(x.accuracy), set_by_admin: !!x.admin_set, label: x.admin_set ? (x.label || null) : null, at: Number.isNaN(at.getTime()) || at.getTime() > Date.now() + 60000 ? new Date(r.created_at) : at }; }
   }
   if (vehicleId) { const [g] = await q('SELECT last_latitude, last_longitude, last_speed, last_seen_at FROM driver_gps_devices WHERE vehicle_id = :v AND deleted_at IS NULL AND last_latitude IS NOT NULL ORDER BY last_seen_at DESC LIMIT 1', { v: vehicleId }); if (g) return { lat: Number(g.last_latitude), lng: Number(g.last_longitude), heading: null, speed: num(g.last_speed), accuracy: null, at: new Date(g.last_seen_at) }; }
   return null;
@@ -37,11 +37,11 @@ F.positions = async (transporterId, tripOf = {}) => {
       const [r] = await q("SELECT data, created_at FROM driver_records WHERE driver_id = :d AND kind = 'location' ORDER BY id DESC LIMIT 1", { d: d.id });
       if (!r) continue; const x = J(r.data); if (x.lat === undefined || x.lng === undefined) continue;
       const at = new Date(x.recorded_at || x.device_time || x.timestamp || r.created_at); const when = Number.isNaN(at.getTime()) ? new Date(r.created_at) : at;
-      if (!best || when > best.at) { best = { lat: Number(x.lat), lng: Number(x.lng), heading: num(x.heading), speed: num(x.speed), at: when }; driver = d; }
+      if (!best || when > best.at) { best = { lat: Number(x.lat), lng: Number(x.lng), heading: num(x.heading), speed: num(x.speed), at: when, admin: !!x.admin_set, label: x.label || null }; driver = d; }
     }
     {   // the trip tracker's own pings (trip_pings) are the freshest source for a vehicle on a trip
       const [tp] = await q('SELECT p.lat, p.lng, p.speed, p.heading, p.captured_at, p.driver_id FROM trip_pings p JOIN dispatches d ON d.id = p.dispatch_id WHERE d.vehicle_id = :v AND p.is_mock = :f ORDER BY p.captured_at DESC LIMIT 1', { v: v.id, f: false }).catch(() => []);
-      if (tp) { const at = new Date(tp.captured_at); if (!Number.isNaN(at.getTime()) && (!best || at > best.at)) { best = { lat: Number(tp.lat), lng: Number(tp.lng), heading: num(tp.heading), speed: num(tp.speed), at }; const d = drivers.find((x) => String(x.id) === String(tp.driver_id)); if (d) driver = d; } }
+      if (tp) { const at = new Date(tp.captured_at); if (!Number.isNaN(at.getTime()) && (!best || at > best.at)) { best = { lat: Number(tp.lat), lng: Number(tp.lng), heading: num(tp.heading), speed: num(tp.speed), at, admin: false }; const d = drivers.find((x) => String(x.id) === String(tp.driver_id)); if (d) driver = d; } }
     }
     if (!best) { const [g] = await q('SELECT last_latitude, last_longitude, last_speed, last_seen_at FROM driver_gps_devices WHERE vehicle_id = :v AND deleted_at IS NULL AND last_latitude IS NOT NULL ORDER BY last_seen_at DESC LIMIT 1', { v: v.id }); if (g) best = { lat: Number(g.last_latitude), lng: Number(g.last_longitude), heading: null, speed: num(g.last_speed), at: new Date(g.last_seen_at) }; }
     if (!driver && drivers[0]) driver = drivers[0];
@@ -51,7 +51,7 @@ F.positions = async (transporterId, tripOf = {}) => {
       const [old] = await q('SELECT lat, lng FROM trip_pings p JOIN dispatches d ON d.id = p.dispatch_id WHERE d.vehicle_id = :v AND p.captured_at <= :a AND p.captured_at >= :b ORDER BY p.captured_at DESC LIMIT 1', { v: v.id, a: new Date(best.at.getTime() - IDLE_MS), b: new Date(best.at.getTime() - 2 * IDLE_MS) }).catch(() => []);
       if (old && meters(best.lat, best.lng, Number(old.lat), Number(old.lng)) > 100) state = 'moving';
     }
-    out.push({ vehicle_id: v.id, plate: v.plate, lat: best ? best.lat : null, lng: best ? best.lng : null, heading: best ? best.heading : null, speed: best ? best.speed : null, state, updated_at: best ? iso(best.at) : null, driver: driver ? { id: driver.id, name: driver.name, phone: driver.phone } : null, trip_id: tripOf[v.id] || null });
+    out.push({ vehicle_id: v.id, plate: v.plate, lat: best ? best.lat : null, lng: best ? best.lng : null, heading: best ? best.heading : null, speed: best ? best.speed : null, state, updated_at: best ? iso(best.at) : null, set_by_admin: !!(best && best.admin), position_source: best ? (best.admin ? 'admin' : 'gps') : null, position_label: best && best.admin ? best.label : null, driver: driver ? { id: driver.id, name: driver.name, phone: driver.phone } : null, trip_id: tripOf[v.id] || null });
   }
   // enrich with the active trip: booking, next checkpoint, ETA (straight line x 1.3, estimate) and accuracy
   try {
@@ -61,7 +61,7 @@ F.positions = async (transporterId, tripOf = {}) => {
       o.booking_id = t ? Number(t.booking_id) : null; o.next_checkpoint = null; o.eta = null; if (t && !o.trip_id) o.trip_id = Number(t.dispatch_id);
       const [pg] = t ? await q('SELECT accuracy FROM trip_pings WHERE dispatch_id = :d ORDER BY captured_at DESC LIMIT 1', { d: t.dispatch_id }) : [null]; o.accuracy = pg && pg.accuracy != null ? Number(pg.accuracy) : null;
       if (!t || !t.booking_id) continue;
-      const beforePickup = ['CONFIRMED', 'VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED'].includes(t.booking_status);
+      const beforePickup = ['CONFIRMED', 'TRANSPORTER_ASSIGNED', 'VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED'].includes(t.booking_status);
       o.next_checkpoint = beforePickup ? { kind: 'pickup', name: t.origin } : { kind: 'delivery', name: t.destination };
       const pts = await GP.bookingPoints(t.booking_id).catch(() => null); const target = pts && (beforePickup ? pts.pickup_point : pts.delivery_point);
       if (target && o.lat != null) o.eta = GP.eta({ lat: o.lat, lng: o.lng }, target, o.speed);
@@ -104,12 +104,22 @@ const liveBase = async (bookingId, opts = {}) => {
   if (!d || !d.vehicle_id) return none;
   const all = await F.positions(d.transporter_id).catch(() => []); const v = all.find((x) => String(x.vehicle_id) === String(d.vehicle_id)); if (!v || v.lat == null) return { ...none, tracking: 'waiting_for_signal', trip_id: Number(d.id) };
   const age = v.updated_at ? Math.max(0, Math.round((Date.now() - new Date(v.updated_at).getTime()) / 1000)) : null; const live = v.state !== 'offline';
-  const base = { ...none, trip_id: Number(d.id), live, state: v.state, tracking: live ? 'live' : 'signal_lost', updated_at: v.updated_at, age_seconds: age, eta: v.eta || null, next_checkpoint: v.next_checkpoint || null };
+  const base = { ...none, trip_id: Number(d.id), live, state: v.state, tracking: live ? 'live' : 'signal_lost', updated_at: v.updated_at, age_seconds: age, set_by_admin: !!v.set_by_admin, position_source: v.position_source || null, position_label: v.position_label || null, position_note: v.set_by_admin ? 'Position set by Admin (not live GPS).' : null, eta: v.eta || null, next_checkpoint: v.next_checkpoint || null };
   const fix = { lat: v.lat, lng: v.lng, heading: v.heading, speed: v.speed, accuracy: v.accuracy == null ? null : v.accuracy };
   if (live) Object.assign(base, fix); else base.last_known = { lat: v.lat, lng: v.lng, at: v.updated_at };
   if (!opts.customer) { base.vehicle = { id: v.vehicle_id, plate: v.plate }; base.driver = v.driver ? { id: v.driver.id, name: v.driver.name, phone: v.driver.phone } : null; }
   return base;
 };
+/** Is the trip's truck at the delivery point? { checked:false } when the booking has no delivery coordinates (cannot be verified); else { checked:true, ok, distance_m, radius_m }. radiusKm 0 = check is off. */
+F.deliveryCheck = async (bookingId, radiusKm) => {
+  const rk = Number(radiusKm); if (!(rk > 0)) return { checked: false };
+  const b = await liveBase(bookingId, {}).catch(() => null); const de = b && b.delivery; if (!de || de.lat == null || de.lng == null) return { checked: false };
+  const pos = b.lat != null ? { lat: b.lat, lng: b.lng } : (b.last_known || null); const radius_m = Math.round(rk * 1000);
+  if (!pos) return { checked: true, ok: false, no_position: true, radius_m };
+  const m = meters(Number(pos.lat), Number(pos.lng), Number(de.lat), Number(de.lng)); return { checked: true, ok: m <= radius_m, distance_m: Math.round(m), radius_m };
+};
+const deliveryMsg = (c) => (c.no_position ? 'Your truck has not reported a location yet. The delivery can be confirmed only once the driver reaches the delivery point.' : `The driver is still about ${(c.distance_m / 1000).toFixed(1)} km from the delivery point. Delivery can be marked only after the driver reaches the delivery address (within ${(c.radius_m / 1000).toFixed(1)} km).`);
+F.deliveryMessage = deliveryMsg;
 /** Admin control tower: latest position of every transporter's vehicles, with the active trip's pickup/delivery pins. */
 F.allPositions = async () => {
   const ts = await q('SELECT DISTINCT t.id, t.name FROM transporters t JOIN vehicles v ON v.transporter_id = t.id WHERE v.deleted_at IS NULL').catch(() => []);
@@ -268,9 +278,20 @@ F.backfill = async (max = 15) => {
   return rows.length;
 };
 
+/** A genuine device ping (not one pinned to an Admin-set spot) supersedes the position Admin set by hand: the shipment's "last position" text and the stored Admin position follow the live GPS again. Never throws. */
+F.liveResumed = async (dispatchId, x) => {
+  try {
+    if (!dispatchId || x.admin_set || x.pinned_by_admin_demo || !Number.isFinite(Number(x.lat)) || !Number.isFinite(Number(x.lng))) return;
+    const sq = sequelize; const [d] = await sq.query('SELECT shipment_id FROM dispatches WHERE id = :i', { replacements: { i: dispatchId }, type: 'SELECT' }); if (!d || !d.shipment_id) return;
+    await sq.query('UPDATE shipments SET current_location = :l, last_tracked_at = :n WHERE id = :s', { replacements: { l: `${Number(x.lat).toFixed(5)}, ${Number(x.lng).toFixed(5)}`, n: new Date(), s: d.shipment_id } });
+    await sq.query('UPDATE trip_state SET pos_lat = NULL, pos_lng = NULL, pos_label = NULL, pos_set_at = NULL, pos_set_by = NULL WHERE shipment_id = :s AND pos_lat IS NOT NULL', { replacements: { s: d.shipment_id } }).catch(() => {});
+  } catch (e) { /* best effort */ }
+};
 /** Run geofence checks whenever the Driver app stores a location (single ping or batch). */
 F.init = () => {
   const R = models.DriverRecord; if (!R || R.__geoHook) return; R.__geoHook = true;
-  R.addHook('afterCreate', (r) => { if (r.kind !== 'location') return; const x = J(r.data); if (x.lat === undefined || x.lng === undefined) return; if (r.dispatch_id) require('./TripGeo').process(r.dispatch_id, [x]).catch((e) => console.warn('[geofence]', e.message)); });   // TripGeo: 2-ping confirm, accuracy filter, mock filter, off-route / stopped alerts
+  // Demo / QA: while an admin is driving a trip by hand (Live map > Manual trip control), the phone's own GPS pings for that trip are replaced by the demo position so every app shows the same truck spot
+  R.addHook('beforeCreate', (r) => { try { if (r.kind !== 'location' || !r.dispatch_id) return; const x = J(r.data); if (x.simulated) return; const p = require('./DemoDrive').pinned(r.dispatch_id); if (p) r.data = { ...x, lat: p.lat, lng: p.lng, speed: p.speed, ...(p.heading != null ? { heading: p.heading } : {}), ...(p.admin_set ? { admin_set: true, label: p.label } : {}), accuracy: 8, simulated: true, pinned_by_admin_demo: true }; } catch (e) { /* never block a ping */ } });
+  R.addHook('afterCreate', (r) => { if (r.kind !== 'location') return; const x = J(r.data); if (x.lat === undefined || x.lng === undefined) return; if (r.dispatch_id) F.liveResumed(r.dispatch_id, x); if (r.dispatch_id) require('./TripGeo').process(r.dispatch_id, [x]).catch((e) => console.warn('[geofence]', e.message)); });   // TripGeo: 2-ping confirm, accuracy filter, mock filter, off-route / stopped alerts
 };
 module.exports = F;

@@ -68,7 +68,9 @@ module.exports = {
 
   async shipmentEta(req, res) {
     const c = await cust(req); const s = (await q('SELECT id, number, status, eta FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: parseInt(req.params.id, 10) || 0, c: c.id }))[0];
-    if (!s) throw new ApiError(404, 'Shipment not found.'); ok(res, { shipment_id: s.id, number: s.number, status: s.status, eta: s.eta });
+    if (!s) throw new ApiError(404, 'Shipment not found.');
+    const full = await q('SELECT * FROM shipments WHERE id=:i', { i: s.id }).then((r) => r[0]); const t = await require('./CustomerAppController').timeline(full).catch(() => ({}));   // same figures as the milestones screen: ETA from the latest position, the trip's stage
+    ok(res, { shipment_id: s.id, number: s.number, status: s.status, eta: s.eta, eta_at: t.eta_at || null, eta_basis: t.eta_basis || null, distance_km: t.distance_km == null ? null : t.distance_km, route_eta: t.route_eta || null, stage: t.stage || null, stage_label: t.stage_label || null, on_hold: !!t.on_hold, hold_reason: t.hold_reason || null, location_updated_at: t.location_updated_at || null, position_source: t.driver_location ? t.driver_location.position_source : null, set_by_admin: !!(t.driver_location && t.driver_location.set_by_admin), driver_location: t.driver_location || null, steps: t.steps || null });
   },
   async shipmentShare(req, res) {
     const c = await cust(req); const s = (await q('SELECT number FROM shipments WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: parseInt(req.params.id, 10) || 0, c: c.id }))[0];
@@ -76,7 +78,14 @@ module.exports = {
   },
   async shipmentException(req, res) { ok(res, { exception: null }); },
 
-  quoteTerms(req, res) { ok(res, { validity_days: 7, payment_terms: 'Payment on acceptance', cancellation: 'Free cancellation up to 24h before pickup', currency: 'XAF' }); },
+  /** Terms of the customer's own quotation: validity, currency and text come from the quotation itself (no demo values). */
+  async quoteTerms(req, res) {
+    const { customerOf } = require('./CustomerAppController'); const { sequelize } = require('../../models'); const c = await customerOf(req.apiUser);
+    const [r] = await sequelize.query('SELECT id, number, official_number, amount, currency, valid_until, terms FROM quotations WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { replacements: { i: parseInt(req.params.id, 10) || 0, c: c.id }, type: 'SELECT' });
+    if (!r) throw new (require('../../utils/apiResponse').ApiError)(404, 'Quote not found.');
+    const priced = Number(r.amount) > 0; const vu = r.valid_until instanceof Date ? r.valid_until.toISOString().slice(0, 10) : String(r.valid_until || '').slice(0, 10);
+    ok(res, { quotation_number: priced ? (r.official_number || null) : null, priced, validity_days: priced && vu ? Math.max(0, Math.ceil((new Date(`${vu}T23:59:59Z`) - Date.now()) / 86400000)) : null, valid_until: priced ? vu : null, payment_terms: 'Payment on acceptance', cancellation: 'Free cancellation up to 24h before pickup', currency: priced ? r.currency : null, terms: priced ? (r.terms || require('../../services/QuoteWorkflow').DEFAULT_TERMS) : null });
+  },
 
   passwordValidate(req, res) {
     const p = String((req.body || {}).password || ''); const issues = [];

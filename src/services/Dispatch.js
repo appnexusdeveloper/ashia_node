@@ -140,7 +140,7 @@ D.completeForBooking = (bookingId, c) => tx(async (t) => {
     await audit(t, j.id, 'Resources Released', c || {}, { detail: `Trip ended: ${freed.join(' and ') || 'nothing'} released.` });
   }
   return { jobs: jobs.map((j) => j.id), freed };
-});
+}).then(async (r) => { await require('./SmartAlert').healDriverStatuses(); return r; });   // same driver + vehicle rule as every other release (other open trips are respected)
 /** Idempotent: every approved booking's shipment that has no dispatch job yet becomes a pending request. */
 D.ensureRequests = (c) => tx(async (t) => {
   const list = await rows(`${REQ_SELECT} WHERE s.deleted_at IS NULL AND b.deleted_at IS NULL AND b.status IN ${ELIGIBLE_B} AND COALESCE(b.approval_status,'') <> 'Rejected' AND s.status IN ${ELIGIBLE_S}
@@ -168,7 +168,12 @@ async function requestIssues(j, t) {
   if (!s) issues.push('Shipment is missing or deleted.'); else if (!['Created', 'Confirmed', 'Pending', 'Pending Pickup', 'Picked Up', 'On Hold'].includes(s.status) && !DEPARTED.includes(j.status)) issues.push(`Shipment is ${s.status}.`);
   const b = j.booking_id ? await one('SELECT status FROM bookings WHERE id = :id AND deleted_at IS NULL', { id: j.booking_id }, t) : null;
   if (!b || !['Approved', 'Confirmed', 'Shipment Created'].includes(b.status)) issues.push(`Booking is ${b ? b.status : 'missing'}, not approved.`);
-  if (!s || !String(s.cargo_description || '').trim()) issues.push('Cargo description is missing.');
+  let cargoText = s && String(s.cargo_description || '').trim();
+  if (s && !cargoText) {   // the description lives on the booking (cargo details), not always on the shipment row: use it, and copy it to the shipment
+    const bc = await one('SELECT COALESCE((SELECT cd.description FROM booking_cargo_details cd WHERE cd.booking_id = :b), (SELECT bk.cargo_description FROM bookings bk WHERE bk.id = :b)) d', { b: j.booking_id || 0 }, t).catch(() => null);
+    cargoText = bc && String(bc.d || '').trim(); if (cargoText) await run('UPDATE shipments SET cargo_description = :d, updated_at = :n WHERE id = :id AND (cargo_description IS NULL OR cargo_description = \'\')', { d: cargoText.slice(0, 255), n: now(), id: j.shipment_id }, t).catch(() => {});
+  }
+  if (!cargoText) issues.push('Cargo description is missing.');
   if (!(Number(j.cargo_weight_kg) > 0)) issues.push('Cargo weight is missing.');
   if (!String(j.pickup_location || '').trim() || !String(j.destination || '').trim()) issues.push('Pickup or destination is missing.');
   if (!j.pickup_date) issues.push('Pickup date is missing.');
@@ -181,7 +186,11 @@ async function requestIssues(j, t) {
 const winOf = async (j, t) => {
   const sc = await one('SELECT planned_dispatch_at, expected_arrival_at FROM dispatch_schedules WHERE job_id = :id AND active = :tr', { id: j.id, tr: true }, t);
   if (sc) return { start: toD(sc.planned_dispatch_at), end: toD(sc.expected_arrival_at) };
-  const pd = ymd(j.pickup_date) || ymd(now()); return { start: toD(pd + 'T00:00:00Z'), end: toD((ymd(j.expected_delivery_date) || pd) + 'T23:59:59Z') };
+  // no schedule yet: the pickup day in the booking market's zone (its pickup time when known), not midnight UTC (which reads 05:30 for an Indian 08:00 pickup)
+  const Z = require('../support/Zone'); const pd = ymd(j.pickup_date) || ymd(now());
+  const bk = j.booking_id ? await one("SELECT b.currency, (SELECT a.scheduled_time FROM booking_addresses a WHERE a.booking_id = b.id AND a.type = 'Pickup' LIMIT 1) pickup_time FROM bookings b WHERE b.id = :b", { b: j.booking_id }, t).catch(() => null) : null;
+  const cur = bk && bk.currency; const tm = bk && /^\d{1,2}:\d\d/.test(String(bk.pickup_time || '')) ? String(bk.pickup_time).slice(0, 5).padStart(5, '0') : '00:00';
+  const ed = ymd(j.expected_delivery_date) || pd; return { start: Z.parseLocal(`${pd} ${tm}`, cur) || toD(pd + 'T00:00:00Z'), end: Z.parseLocal(`${ed} 23:59:59`, cur) || toD(ed + 'T23:59:59Z') };
 };
 async function conflicts(t, kind, refId, start, end, exJob) {
   const buf = BUF_H() * 36e5; const out = [];
@@ -360,11 +369,11 @@ const OFFER_SQL = `SELECT j.id, j.number, j.status, j.acceptance_status, j.offer
   (SELECT sq.amount FROM smart_quotations sq WHERE sq.booking_id = j.booking_id AND sq.transporter_id = j.transporter_id AND sq.status NOT IN ('WITHDRAWN','REJECTED','EXPIRED') ORDER BY sq.id DESC LIMIT 1) quote_amount,
   (SELECT sq.currency FROM smart_quotations sq WHERE sq.booking_id = j.booking_id AND sq.transporter_id = j.transporter_id AND sq.status NOT IN ('WITHDRAWN','REJECTED','EXPIRED') ORDER BY sq.id DESC LIMIT 1) quote_currency,
   (SELECT sq.eta_days FROM smart_quotations sq WHERE sq.booking_id = j.booking_id AND sq.transporter_id = j.transporter_id AND sq.status NOT IN ('WITHDRAWN','REJECTED','EXPIRED') ORDER BY sq.id DESC LIMIT 1) eta_days,
-  b.currency booking_currency, (SELECT cd.description FROM booking_cargo_details cd WHERE cd.booking_id = j.booking_id) cargo_description, (SELECT cd.category FROM booking_cargo_details cd WHERE cd.booking_id = j.booking_id) cargo_detail_category,
+  b.currency booking_currency, (SELECT a.address FROM booking_addresses a WHERE a.booking_id = j.booking_id AND a.type = 'Delivery' LIMIT 1) delivery_address, (SELECT a.address FROM booking_addresses a WHERE a.booking_id = j.booking_id AND a.type = 'Pickup' LIMIT 1) pickup_address, (SELECT cd.description FROM booking_cargo_details cd WHERE cd.booking_id = j.booking_id) cargo_description, (SELECT cd.category FROM booking_cargo_details cd WHERE cd.booking_id = j.booking_id) cargo_detail_category,
   (SELECT v.plate FROM vehicles v WHERE v.id = j.vehicle_id) vehicle_plate, (SELECT dr.name FROM drivers dr WHERE dr.id = j.driver_id) driver_name FROM dispatch_jobs j LEFT JOIN shipments s ON s.id = j.shipment_id LEFT JOIN bookings b ON b.id = j.booking_id`;
 const offerView = (r) => ({ id: `DJ-${r.id}`, dispatch_id: r.id, source: 'dispatch', job_number: r.number, load_number: r.booking_number || r.number, booking_number: r.booking_number || null, booking_id: r.booking_id == null ? null : Number(r.booking_id), smart_booking: r.smart_status != null, smart_status: r.smart_status || null, shipment_number: r.shipment_number || null,
   status: r.acceptance_status === AWAIT ? 'awarded' : r.acceptance_status === 'rejected' ? 'rejected' : 'accepted', offer_status: r.acceptance_status || 'accepted', acceptance_label: r.acceptance_status === AWAIT ? 'Awaiting transporter acceptance' : null,
-  origin: r.pickup_location, destination: r.destination, route: r.route || [r.pickup_location, r.destination].filter(Boolean).join(' → '), cargo: r.cargo_description || r.cargo_detail_category || r.cargo_category, cargo_category: r.cargo_detail_category || r.cargo_category, eta_days: r.eta_days == null ? null : Number(r.eta_days), awarded_at: iso(toD(r.offered_at)), vehicle_plate: r.vehicle_plate || null, driver_name: r.driver_name || null, weight_kg: r.cargo_weight_kg == null ? null : Number(r.cargo_weight_kg), weight_t: r.cargo_weight_kg == null ? null : Number(r.cargo_weight_kg) / 1000,
+  origin: r.pickup_location, destination: r.destination, pickup_address: r.pickup_address || null, delivery_address: r.delivery_address || null, cargo_description: r.cargo_description || null, route: r.route || [r.pickup_location, r.destination].filter(Boolean).join(' → '), cargo: r.cargo_description || r.cargo_detail_category || r.cargo_category, cargo_category: r.cargo_detail_category || r.cargo_category, eta_days: r.eta_days == null ? null : Number(r.eta_days), awarded_at: iso(toD(r.offered_at)), vehicle_plate: r.vehicle_plate || null, driver_name: r.driver_name || null, weight_kg: r.cargo_weight_kg == null ? null : Number(r.cargo_weight_kg), weight_t: r.cargo_weight_kg == null ? null : Number(r.cargo_weight_kg) / 1000,
   pickup_date: r.pickup_date, agreed_price: Number(r.rate) > 0 ? Number(r.rate) : (r.quote_amount == null ? null : Number(r.quote_amount)), rate: Number(r.rate) > 0 ? Number(r.rate) : (r.quote_amount == null ? null : Number(r.quote_amount)), currency: (Number(r.rate) > 0 ? r.offer_currency : null) || r.quote_currency || r.booking_currency || r.offer_currency || null, offered_at: iso(toD(r.offered_at)), expires_at: iso(toD(r.offer_expires_at)), rejection_reason: r.rejection_reason || null,
   vehicle_id: r.vehicle_id, driver_id: r.driver_id, dispatch_status: r.status });
 /** Dispatch jobs offered to (or accepted by) a transporter, shaped like partner jobs. Legacy rows (no acceptance status) are not listed here. */
@@ -524,7 +533,7 @@ D.checklist = async (id, t) => {
   const smart = !!(j.shipment_id && await one('SELECT o.id FROM booking_offers o JOIN shipments s ON s.booking_id = o.booking_id WHERE s.id = :s', { s: j.shipment_id }, t));   // smart-alert trip: planned and tracked through the booking, not the older schedule/document flow
   const r = await requestIssues(j, t); const bk = j.booking_id ? await one('SELECT status FROM bookings WHERE id = :id', { id: j.booking_id }, t) : null;
   add('booking', 'Booking is approved', bk && ['Approved', 'Confirmed', 'Shipment Created'].includes(bk.status), bk ? bk.status : 'No booking');
-  const sh = await one('SELECT status FROM shipments WHERE id = :id AND deleted_at IS NULL', { id: j.shipment_id }, t); add('shipment', 'Shipment is valid', sh && !['Draft', 'Cancelled', 'Delivered', 'Returned', 'Failed'].includes(sh.status), sh ? sh.status : 'Missing');
+  const sh = await one('SELECT status FROM shipments WHERE id = :id AND deleted_at IS NULL', { id: j.shipment_id }, t); add('shipment', 'Shipment is valid', sh && !['Draft', 'Cancelled', 'Delivered', 'Returned', 'Failed'].includes(sh.status), sh ? `Shipment status: ${sh.status}` : 'Shipment is missing');
   const tr = j.transporter_id ? await one('SELECT * FROM transporters WHERE id = :id', { id: j.transporter_id }, t) : null; const tk = tr ? await transporterCheck(t, tr, j, win) : null;
   add('transporter', 'Transporter is assigned', !!tr, tr ? tr.name : 'Not assigned'); add('transporter_ok', 'Transporter eligibility is valid', tk && tk.eligible, tk ? tk.reasons.join(' ') || 'KYC, contract, service area OK' : 'Not assigned');
   const v = j.vehicle_id ? await one('SELECT * FROM vehicles WHERE id = :id', { id: j.vehicle_id }, t) : null; const vk = v ? await vehicleCheck(t, v, j, win) : null;
@@ -537,7 +546,7 @@ D.checklist = async (id, t) => {
   add('details', 'Pickup and delivery details exist', j.pickup_location && j.destination && j.pickup_date && Number(j.cargo_weight_kg) > 0 && (smart || !detIssues.length), detIssues.length ? detIssues.join(' ') + (smart ? ' (does not block a smart-alert trip)' : '') : 'Complete');
   const docs = await one('SELECT COUNT(*) n FROM shipment_documents WHERE shipment_id = :id', { id: j.shipment_id }, t); add('documents', 'Required cargo documents exist', Number(docs.n) > 0 || smart, smart && !Number(docs.n) ? 'Not required for smart-alert trips' : `${docs.n} document(s)`);
   const cfs = (v || d) ? (await scheduleConflicts(t, j, win)).filter((x) => /already allocated|on the road|maintenance|Maintenance/.test(x) && !(smart && /on the road/.test(x))) : [];   // smart-alert trips are the live trip of this vehicle/driver: an older-flow shipment on the road is not a conflict add('operational', 'Operational requirements are satisfied (no conflicts)', !cfs.length, cfs.join(' ') || 'No conflicts');
-  return { job_id: id, ok: items.every((x) => x.ok), items };
+  return { job_id: id, ok: items.every((x) => x.ok), smart, items };   // smart = smart-alert trip: the server lets Admin approve it with failed checks (see decide), so the screen must too
 };
 D.submitApproval = (id, b, c) => tx(async (t) => {
   const j = await mustJob(id, t); needAccepted(j, 'submit it for approval'); if (!['Scheduled', 'Changes Requested'].includes(j.status)) throw err(409, `Only a fully allocated and scheduled job can be submitted (this one is ${j.status}).`);
@@ -551,6 +560,7 @@ async function decide(id, decision, b, c, file) {
   return tx(async (t) => {
     const j = await mustJob(id, t); if (decision === 'Approved') needAccepted(j, 'approve it'); if (j.status !== 'Pending Approval') throw err(409, `This job is ${j.status}, not awaiting approval.`);
     const ck = await D.checklist(id, t); const smart = !!(j.shipment_id && await one('SELECT o.id FROM booking_offers o JOIN shipments s ON s.booking_id = o.booking_id WHERE s.id = :s', { s: j.shipment_id }, t)); if (decision === 'Approved' && !ck.ok && !smart) throw err(422, 'Approval checklist failed: ' + ck.items.filter((x) => !x.ok).map((x) => x.label).join('; '), { checklist: ck.items.filter((x) => !x.ok) });
+    if (decision === 'Approved' && !ck.ok && smart && String(b.remarks || '').trim().length < 5) throw err(422, 'Some checks failed (' + ck.items.filter((x) => !x.ok).map((x) => x.label).join('; ') + '). To approve this smart-alert trip anyway, enter remarks (at least 5 characters) explaining why. The same override then applies to the release.', { remarks: 'Required to approve with failed checks.' });
     let docPath = null; if (file) { const docId = await Ship.addDocument(j.shipment_id, 'Other Supporting Document', file, c); docPath = String((docId && docId.id) || docId || ''); }
     await run('INSERT INTO dispatch_approvals (job_id, decision, remarks, reason, description, checklist, document_path, decided_by, decided_by_name, created_at, updated_at) VALUES (:j,:d,:r,:re,:de,:ck,:dp,:u,:un,:at,:at)', { j: id, d: decision, r: b.remarks || null, re: b.reason || null, de: b.description || null, ck: JSON.stringify(ck.items), dp: docPath, u: uid(c), un: ctxOf(c).user.name, at: now() }, t);
     if (decision === 'Approved') { await setStatus(t, j, 'Approved', c, b.remarks || 'Approved'); notifyAfter(t, j, 'Dispatch approved', `Dispatch ${j.number} has been approved.`); }
@@ -569,7 +579,13 @@ D.release = (id, b, c) => tx(async (t) => {
   const miss = ['confirm_transporter', 'confirm_vehicle', 'confirm_driver', 'confirm_pickup', 'confirm_documents'].filter((k) => !(b[k] === true || b[k] === 'true' || b[k] === 1 || b[k] === '1' || b[k] === 'on')); if (miss.length) throw err(422, 'Confirm the transporter, vehicle, driver, pickup schedule and documents before release.', Object.fromEntries(miss.map((k) => [k, 'Confirmation required.'])));
   const nDocs = Number((await one('SELECT COUNT(*) n FROM shipment_documents WHERE shipment_id = :id', { id: j.shipment_id }, t)).n); const override = String(b.documents_override_reason || '').trim();
   if (!nDocs && override.length < 3) throw err(422, 'No cargo documents are uploaded for this job. Upload them, or give a reason to release without them.', { documents_override_reason: 'Reason required when no cargo documents exist.' });
-  const ck = await D.checklist(id, t); if (!ck.ok) throw err(422, 'Pre-release checks failed: ' + ck.items.filter((x) => !x.ok).map((x) => x.label).join('; '), { checklist: ck.items.filter((x) => !x.ok) });
+  const ck = await D.checklist(id, t);
+  if (!ck.ok) {   // ONE rule with the approval: a failed check blocks release too, unless Admin approved this (smart-alert) trip with remarks that overrode exactly those checks
+    const bad = ck.items.filter((x) => !x.ok); const ap = await one("SELECT remarks, checklist FROM dispatch_approvals WHERE job_id = :j AND decision = 'Approved' ORDER BY id DESC", { j: id }, t);
+    let was = []; try { was = ap && ap.checklist ? (typeof ap.checklist === 'string' ? JSON.parse(ap.checklist) : ap.checklist).filter((x) => !x.ok).map((x) => x.key) : []; } catch (e) { was = []; }
+    const overridden = ck.smart && ap && String(ap.remarks || '').trim().length >= 5 && bad.every((x) => was.includes(x.key));
+    if (!overridden) throw err(422, 'Pre-release checks failed: ' + bad.map((x) => `${x.label} (${x.detail})`).join('; ') + '. Fix them, or approve the dispatch again with remarks that explain the override.', { checklist: bad });
+  }
   const ref = genRef(j); await run('UPDATE dispatch_jobs SET dispatch_reference = :r, released_at = :at, released_by = :u, updated_at = :at WHERE id = :id', { r: ref, at: now(), u: uid(c), id }, t); j.dispatch_reference = ref;
   await setStatus(t, j, 'Ready for Dispatch', c, `Released as ${ref}`); await audit(t, id, 'Dispatch Released', c, { detail: `Released with reference ${ref}${!nDocs ? '; no cargo documents, override reason: ' + override.slice(0, 200) : ''}` });
   await Ship.audit(t, j.shipment_id, 'Shipment Updated', c, { desc: `Dispatch ${ref} released (not yet departed)` }); return { id, status: j.status, dispatch_reference: ref };

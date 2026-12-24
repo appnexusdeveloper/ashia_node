@@ -132,20 +132,23 @@ async function bookingView(b) {
   const docs = await q("SELECT id, doc_type, original_name, size, status, created_at FROM freight_documents WHERE owner_type='booking' AND owner_id=:i AND deleted_at IS NULL ORDER BY id", { i: b.id });
   const need = d.category ? F.requiredDocs({ scope: b.scope, mode: b.mode, trade_type: b.trade_type, category: d.category }) : [];
   const have = new Set(docs.map((x) => x.doc_type));
-  const quotes = await q('SELECT id, number, amount, currency, status, valid_until, lines, terms FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
+  await require('../../services/QuoteWorkflow').expireDue();
+  const quotes = await q('SELECT id, number, official_number, current_revision, amount, currency, status, valid_until, lines, terms FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
   const FS = require('../../services/FreightAdminSync');
-  const quote = await one('SELECT id, number, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
+  const quote = await one('SELECT id, number, official_number, current_revision, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
+  const sentQuote = !!quote && Number(quote.amount) > 0;
   const cs = FS.stageFields(b, quote); const ed = await editability(b);
   return {
     customer_status: cs.customer_status, customer_status_key: cs.customer_status_key, customer_status_text: cs.customer_status_text, payment_required: cs.payment_required,
-    quotation_id: quote ? quote.id : null, quotation_number: quote ? quote.number : null, quotation_status: quote ? quote.status : null, quotation_status_text: quote ? FS.quoteLabel(quote.status) : null,
+    pricing_under_review: !!quote && !sentQuote && !['Rejected', 'Cancelled'].includes(b.status), pricing_message: quote && !sentQuote && !['Rejected', 'Cancelled'].includes(b.status) ? 'Your booking request was received. Pricing is under review; your quotation will appear here once it is ready.' : null,
+    quotation_id: quote ? quote.id : null, quotation_number: sentQuote ? (quote.official_number || null) : null, quotation_revision: sentQuote && Number(quote.current_revision) > 0 ? Number(quote.current_revision) : null, quotation_request_ref: quote ? quote.number : null, quotation_status: quote ? quote.status : null, quotation_status_text: quote ? FS.quoteLabel(quote.status) : null,
     quoted_amount: quote && Number(quote.amount) > 0 ? Number(quote.amount) : null, payment_status: b.payment_status || 'Unpaid', approval_status: b.approval_status || 'Not Submitted',
     editable: ed.editable, edit_rule: EDIT_RULE, edit_blocked_reason: ed.reason,
     category: d.category ? { code: d.category, label: (F.CATEGORIES[d.category] || {}).label || d.category } : null, category_label: d.category ? ((F.CATEGORIES[d.category] || {}).label || d.category) : null,
     id: b.id, number: b.number, service: b.service, scope: b.scope, mode: b.mode, trade_type: b.trade_type, origin: b.origin, destination: b.destination, pickup_date: b.pickup_date,
     cargo_description: b.cargo_description, weight_kg: b.weight_kg, status: b.status, amount: Number(b.amount || 0), currency: (quote && Number(quote.amount) > 0 && quote.currency) || b.currency || 'XAF', ...infoReq, details: { ...d, category_label: d.category ? ((F.CATEGORIES[d.category] || {}).label || d.category) : undefined }, documents: docs.map((x) => ({ ...x, label: F.DOCS[x.doc_type] || x.doc_type, type: x.doc_type })),
     required_documents: F.docList(need).map((r) => ({ ...r, uploaded: have.has(r.id) })), missing_documents: need.filter((r) => !have.has(r)),
-    quotations: quotes.map((x) => ({ ...x, amount: Number(x.amount), lines: parse(x.lines) })), created_at: b.created_at,
+    quotations: quotes.map((x) => { const sent = Number(x.amount) > 0; const ln = parse(x.lines) || {}; return { ...x, quotation_number: sent ? (x.official_number || null) : null, amount: Number(x.amount), lines: sent ? ln : { cargo: ln.cargo || null }, subtotal: sent && ln.subtotal !== undefined ? Number(ln.subtotal) : null, tax_total: sent && ln.tax_total !== undefined ? Number(ln.tax_total) : null, rounding: sent && ln.rounding !== undefined ? Number(ln.rounding) : null, taxes: sent && Array.isArray(ln.taxes) ? ln.taxes : [] }; }), created_at: b.created_at,
   };
 }
 async function insertDocs(c, owner, id, type, files) {

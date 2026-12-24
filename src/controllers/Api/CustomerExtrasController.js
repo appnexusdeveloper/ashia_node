@@ -103,6 +103,7 @@ module.exports = {
     else if (s && DISPATCHED.includes(s.status)) { tier = 'dispatched'; rate = pct('CANCELLATION_FEE_PERCENT_DISPATCHED', 25); }
     else if (['Confirmed', 'Shipment Created'].includes(b.status) || s) { tier = 'confirmed'; rate = pct('CANCELLATION_FEE_PERCENT_CONFIRMED', 10); }
     const open = await one("SELECT id, change_type, status FROM booking_changes WHERE booking_id=:b AND status='Requested' AND deleted_at IS NULL ORDER BY id DESC", { b: b.id });
+    if (can) { const SAc = require('../../services/SmartAlert'); const off = await one('SELECT transporter_id, booking_status, customer_status FROM booking_offers WHERE booking_id=:b', { b: b.id }).catch(() => null); if (SAc.isAssignedOffer(off)) { can = false; tier = 'assigned'; rate = 0; reason = SAc.CANCEL_LOCKED_TEXT; } }   // transporter assigned: cancellation is no longer offered to the customer
     if (open && can) { can = false; reason = `There is already an open ${open.change_type.toLowerCase()} request. Withdraw it first.`; }
     const cur = b.currency || 'XAF'; const f = /^(XAF|XOF)$/.test(cur) ? 1 : 100;
     const paid = Number((await one('SELECT COALESCE(SUM(paid), 0) p FROM invoices WHERE (booking_id=:b OR shipment_id IN (SELECT id FROM shipments WHERE booking_id=:b)) AND deleted_at IS NULL', { b: b.id }).catch(() => ({ p: 0 }))).p) || 0;

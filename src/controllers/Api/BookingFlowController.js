@@ -676,12 +676,15 @@ module.exports = { localize,
     const RPS = require('../../services/RoadPricing'); const snapId = String((req.body || {}).price_snapshot_id || '').trim(); let snap = null;
     if (snapId) { const chk = await RPS.check(snapId, c.id); if (chk.error) throw new ApiError(409, chk.message, { price_snapshot_id: [chk.message] }, chk.error); snap = chk.snapshot; }
     if (snap) await RPS.ensureSchema().catch((e) => console.error('[road-pricing] ensureSchema failed:', e.message));
+    // Pricing-first workflow: the price the app showed was an ESTIMATE. Submitting never makes it the final price or raises an invoice: the booking becomes a quote request
+    // (PENDING_PRICING) that admin prices in Pricing > Quotation Approval; the estimate is kept as a reference for the admin only.
+    if (snap && !snap.price_on_request) { manual = true; p = { manual: true, total: 0, freight: 0, addons: [], currency: snap.currency || (p && p.currency) || null, tariff_id: null }; }
     const submitted = await sequelize.transaction(async (tx) => {
       const created = await persistBooking(tx, c.id, x, p, svc);
       if (xb && xb.corridor_id) await sequelize.query('UPDATE bookings SET corridor_id=:c, incoterm=:i, customs_responsibility=:r, hs_code=:h, declared_value=:v, declared_currency=:u, consignee_tax_id=NULL, consignee_tax_id_enc=:t, import_permit_ref=:p, xb_border_post_pref=:bp WHERE id=:id', { transaction: tx, replacements: { c: xb.corridor_id, i: xb.incoterm || null, r: xb.customs_responsibility || null, h: xb.hs_code || null, v: xb.declared_value || null, u: xb.declared_currency || null, t: require('../../services/CrossBorderExtra').encTax(xb.consignee_tax_id), p: xb.import_permit_ref || null, bp: xb.border_post_id || null, id: created.id } });
-      if (snap && !snap.price_on_request && Number(snap.total) > 0) { await sequelize.query('UPDATE bookings SET amount=:a, currency=:cu, price_snapshot_id=:s WHERE id=:i', { transaction: tx, replacements: { a: Number(snap.total), cu: snap.currency, s: snap.reference, i: created.id } }); created.amount = Number(snap.total); created.currency = snap.currency; }
+      if (snap && !snap.price_on_request && Number(snap.total) > 0) { await sequelize.query('UPDATE bookings SET currency=:cu, price_snapshot_id=:s WHERE id=:i', { transaction: tx, replacements: { cu: snap.currency, s: snap.reference, i: created.id } }); created.currency = snap.currency; }   // amount stays 0 until a quotation is sent and accepted
       else if (snap) await sequelize.query('UPDATE bookings SET price_snapshot_id=:s WHERE id=:i', { transaction: tx, replacements: { s: snap.reference, i: created.id } });
-      if (snap && !snap.price_on_request && Number(snap.total) > 0) { await RPS.safely(tx, 'saveBookingPricing', (sp) => RPS.saveBookingPricing(sp, created.id, snap)); await RPS.safely(tx, 'saveBookingExtras', (sp) => RPS.saveBookingExtras(sp, created.id, snap)); }   // Admin's pricing step and history show the locked price
+      if (snap && !snap.price_on_request && Number(snap.total) > 0) { await RPS.safely(tx, 'saveBookingExtras', (sp) => RPS.saveBookingExtras(sp, created.id, snap)); }   // chosen services / vehicle / addresses only; no locked price (admin prices it)
       if (snap) { const lk = await RPS.lock(snap.reference, created.id, c.id, tx); if (lk.error) throw new ApiError(409, lk.message, { price_snapshot_id: [lk.message] }, lk.error); }
       const invoice = !manual ? await require('../../services/FreightAdminSync').raiseInvoiceForPriced(created.id, tx) : null;
       return { created, invoice };
@@ -691,7 +694,7 @@ module.exports = { localize,
     require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
     require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
     let quote = null;
-    if (manual) { quote = await require('./QuotePaymentController').createBookingQuote(c, created, x, svc); require('../../services/Notifier').notify(c.id, 'quote', 'Quote requested', `Your quote request ${quote.number} for booking ${created.number} is under review.`, { booking_id: created.id, quote_id: quote.id }).catch(() => {}); }
+    if (manual) { quote = await require('./QuotePaymentController').createBookingQuote(c, created, x, svc, snap ? { estimate_ref: snap.reference } : null); require('../../services/Notifier').notify(c.id, 'quote', 'Quote requested', `Booking ${created.number} was received. Pricing is under review; your quotation will be sent soon.`, { booking_id: created.id, quote_id: quote.id }).catch(() => {}); }
     const { created: _invoiceCreated, ...invoiceResponse } = invoice || {};
     ok(res, { ...created, ...(invoice ? { payment_status: 'unpaid', invoice: invoiceResponse } : {}), requires_quote: manual, is_estimate: true, quote_id: quote ? quote.id : null, quote }, manual ? 'Booking submitted. A quote request was created and is under review.' : 'Booking submitted for approval.', 201);
   }),
