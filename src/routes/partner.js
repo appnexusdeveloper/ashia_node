@@ -75,6 +75,16 @@ module.exports = (authApi, limit) => {
   sec('get', '/partner/smart/bookings/:id/route-plan', sm((q, t) => SA.routePlan(t, q.params.id)));
   sec('put', '/partner/smart/bookings/:id/assignment', sm((q, t) => SA.changeAssignment(t, q.params.id, q.body || {})));
   sec('post', '/partner/smart/bookings/:id/trip', sm((q, t) => SA.advanceTrip(q.params.id, (q.body || {}).status, t, q.body || {})));
+  // Customer-selected assignments, earnings and withdrawals (balances come from the marketplace ledger).
+  const money = (fn) => async (req, res) => { try { ok(res, await fn(req, await tid(req))); } catch (e) { if (e.status && !(e instanceof ApiError)) throw new ApiError(e.status, e.message, e.errors || {}); throw e; } };
+  const bookingNo = (q) => { if (!/^\d+$/.test(q.params.id)) throw new ApiError(404, 'Booking not found.'); return q.params.id; };
+  const ER = () => require('../services/Earnings');
+  sec('post', '/partner/smart/bookings/:id/confirm', money((q, t) => require('../services/Bidding').confirmAssignment(t, bookingNo(q))));
+  sec('post', '/partner/smart/bookings/:id/reject', money((q, t) => require('../services/Bidding').rejectAssignment(t, bookingNo(q), (q.body || {}).reason)));
+  sec('get', '/partner/earnings', money(async (q, t) => ({ ...(await ER().wallet(t)), bookings: await ER().bookingEarnings(t) })));
+  sec('get', '/partner/earnings/transactions', money((q, t) => ER().transactions(t)));
+  sec('get', '/partner/withdrawals', money((q, t) => ER().withdrawals(t)));
+  sec('post', '/partner/withdrawals', money((q, t) => ER().requestWithdrawal(t, q.body || {}, q.get('Idempotency-Key'))));
   const WC = require('../controllers/Api/WalletController');
   sec('get', '/partner/wallet', WC.partner.show); sec('get', '/partner/wallet/transactions', WC.partner.transactions); sec('post', '/partner/wallet/test-topup', WC.partner.topup);
   // 1-2 app content

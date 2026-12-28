@@ -135,7 +135,7 @@ module.exports = {
     const pr = await one("SELECT data FROM customer_records WHERE customer_id=:c AND kind='profile_personal' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1", { c: c.id }).catch(() => null);
     let pd = {}; try { pd = (pr && (typeof pr.data === 'string' ? JSON.parse(pr.data) : pr.data)) || {}; } catch (e) { /* ignore */ }
     let photo = null; try { const d = ph && (typeof ph.data === 'string' ? JSON.parse(ph.data) : ph.data); photo = (d && (d.photo_url || d.url)) || null; } catch (e) { /* ignore */ }
-    ok(res, { id: c.id, code: c.code, name: c.name, phone: c.phone, city: c.city, country_code: require('../../support/CurrencyRule').userCountry(req.apiUser), kyc_status: c.kyc_status, status: c.status, email: req.apiUser.email, locale: req.apiUser.locale, photo_url: photo, id_number: pd.id_number || null, national_id: pd.id_number || null, alt_phone: (cp && cp.alt_phone) || null, alt_phone_verified: !!(cp && cp.alt_phone_verified) });
+    ok(res, { id: c.id, code: c.code, name: c.name, phone: c.phone, city: c.city, country_code: require('../../support/CurrencyRule').userCountry(req.apiUser), kyc_status: c.kyc_status, status: c.status, email: /@phone\.ashia\.local$/.test(req.apiUser.email || '') ? null : req.apiUser.email, locale: req.apiUser.locale, photo_url: photo, id_number: pd.id_number || null, national_id: pd.id_number || null, alt_phone: (cp && cp.alt_phone) || null, alt_phone_verified: !!(cp && cp.alt_phone_verified) });
   }),
 
   updateProfile: wrap(async (req, res, c) => {
@@ -258,9 +258,10 @@ module.exports = {
     if (b.addons !== undefined && !Array.isArray(b.addons)) throw new ApiError(422, 'The given data was invalid.', { addons: ['The addons field must be an array.'] });
     const addons = Array.isArray(b.addons) ? b.addons : [];
     const decided = require('../../support/CurrencyRule').decide({ scope: b.scope, currency: b.currency, origin: route.origin, destination: route.destination, originCountry: route.pickup_country, destinationCountry: route.delivery_country });
-    const price = await BF.localize(await BF.price(route.origin, route.destination, vehicleClass, addons), decided.currency);
-    if (!(Number.isFinite(price.total) && price.total > 0)) throw new ApiError(422, 'The configured tariff must produce a total greater than zero.', { route: ['No positive active tariff is configured for this route and vehicle class.'] });
-    try { await require('../../services/CustomerMgmt').assertCanBook(c.id, price.total); }
+    const Bd = require('../../services/Bidding'); const direct = await Bd.usesCustomerSelection(service, false);
+    const price = direct ? { manual: true, total: 0, freight: 0, addons: [], currency: decided.currency, tariff_id: null } : await BF.localize(await BF.price(route.origin, route.destination, vehicleClass, addons), decided.currency);
+    if (!direct && !(Number.isFinite(price.total) && price.total > 0)) throw new ApiError(422, 'The configured tariff must produce a total greater than zero.', { route: ['No positive active tariff is configured for this route and vehicle class.'] });
+    try { if (!direct) await require('../../services/CustomerMgmt').assertCanBook(c.id, price.total); }
     catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; }
     const x = {
       route, cargo: { description: s(b.cargo_description), category: s(b.cargo_category), weight_kg: weight, quantity, nature: null, special_handling: [], packages: [] },
@@ -269,16 +270,17 @@ module.exports = {
     };
     const submitted = await sequelize.transaction(async (tx) => {
       const created = await BF.persistBooking(tx, c.id, x, price, service);
-      const invoice = await require('../../services/FreightAdminSync').raiseInvoiceForPriced(created.id, tx);
+      const invoice = direct ? null : await require('../../services/FreightAdminSync').raiseInvoiceForPriced(created.id, tx);
       return { created, invoice };
     });
     const { created, invoice } = submitted;
     if (invoice && invoice.created) await require('../../services/Notifier').notify(c.id, 'booking', 'Invoice ready', `Booking ${created.number}: invoice ${invoice.number} is ready for ${invoice.amount} ${invoice.currency}.`, { booking_id: created.id, invoice_id: invoice.id, invoice_number: invoice.number, screen: 'payment' });
     require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
-    require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
+    require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', direct ? `Booking ${created.number} was submitted. We are contacting nearby transporters.` : `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
+    if (direct) await Bd.autoPublish(created.id);
     const row = await one('SELECT id, number, service, origin, destination, pickup_date, amount, currency, status FROM bookings WHERE id=:id AND customer_id=:c', { id: created.id, c: c.id });
     const { created: _invoiceCreated, ...invoiceResponse } = invoice || {};
-    ok(res, { ...money(row), ...(invoice ? { payment_status: 'unpaid', invoice: invoiceResponse } : {}) }, 'Booking submitted for approval.', 201);
+    ok(res, { ...money(row), ...(invoice ? { payment_status: 'unpaid', invoice: invoiceResponse } : {}) }, direct ? 'Booking submitted. Searching for transporters.' : 'Booking submitted for approval.', 201);
   }),
 
   booking: wrap(async (req, res, c) => {

@@ -63,17 +63,18 @@ async function twoFactorChallenge(user) {
 module.exports = {
   twoFactorRequired, twoFactorChallenge,
   // ── auth extras ────────────────────────────────────────────────────────────────────
-  me: async (req, res) => { const u = req.apiUser; ok(res, { ...H.publicUser(u), account_type: u.account_type || u.role, email_verified: !!u.email_verified_at }); },
+  me: async (req, res) => { const u = req.apiUser; ok(res, { ...H.publicUser(u), account_type: u.account_type || u.role, email_verified: !!u.email_verified_at, has_password: !!u.password }); },
 
   async changePassword(req, res) {
     const b = req.body || {}; const u = req.apiUser; const errs = {};
-    if (!b.current_password) errs.current_password = ['The current password is required.'];
+    const first = !u.password;   // phone sign-up: there is no password yet, so none to confirm
+    if (!first && !b.current_password) errs.current_password = ['The current password is required.'];
     const minPw = Math.max(8, Number(await require('../../services/SystemSettings').get('validation.min_password_length')) || 8);   // System Settings > Validation Rules (never below 8)
     if (String(b.password || '').length < minPw) errs.password = [`The password must be at least ${minPw} characters.`];
-    else if (b.password === b.current_password) errs.password = ['The new password must differ from the current one.'];
+    else if (!first && b.password === b.current_password) errs.password = ['The new password must differ from the current one.'];
     if (b.password_confirmation !== undefined && b.password_confirmation !== b.password) errs.password_confirmation = ['The password confirmation does not match.'];
     if (Object.keys(errs).length) throw multi(errs);
-    if (!(await u.checkPassword(b.current_password))) throw E('current_password', 'The current password is incorrect.');
+    if (!first && !(await u.checkPassword(b.current_password))) throw E('current_password', 'The current password is incorrect.');
     await u.update({ password: b.password });
     await run('UPDATE api_refresh_tokens SET revoked_at=:n WHERE user_id=:u AND revoked_at IS NULL', { n: new Date(), u: u.id });   // sign out every device
     ok(res, {}, 'Password changed. Please sign in again on your other devices.');

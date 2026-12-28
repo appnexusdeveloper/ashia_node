@@ -205,6 +205,11 @@ v1.get('/search/suggestions', wrap(GAP.suggestions));
 v1.get('/customer/bookings/:id/offer', authApi, wrap(async (req, res) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); ok(res, await require('../services/SmartAlert').customerOffer(req.params.id, c.id)); }));
 v1.post('/customer/bookings/:id/offer/accept', authApi, wrap(async (req, res) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); ok(res, await require('../services/SmartAlert').customerRespond(req.params.id, c.id, true)); }));
 v1.post('/customer/bookings/:id/offer/reject', authApi, wrap(async (req, res) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); ok(res, await require('../services/SmartAlert').customerRespond(req.params.id, c.id, false)); }));
+// Customer compares transporter quotations and selects one.
+const custId = async (req) => (await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser)).id;
+const bidCall = (fn) => wrap(async (req, res) => { if (!/^\d+$/.test(req.params.id)) throw new ApiError(404, 'Booking not found.'); try { ok(res, await fn(req, await custId(req), require('../services/Bidding'))); } catch (e) { if (e.status && !(e instanceof ApiError)) throw new ApiError(e.status, e.message, e.errors || {}); throw e; } });
+v1.get('/customer/bookings/:id/transporter-quotes', authApi, bidCall((req, c, B) => B.customerQuotes(req.params.id, c, req.query.sort)));
+v1.post('/customer/bookings/:id/transporter-quotes/:qid/select', authApi, bidCall((req, c, B) => B.customerSelect(req.params.id, c, Number(req.params.qid), { user: { id: null, name: req.apiUser.name || 'Customer', role: 'customer' }, ip: req.ip })));
 v1.get('/customer/bookings/:id/payment-status', authApi, wrap(async (req, res) => { const c = await require('../controllers/Api/CustomerAppController').customerOf(req.apiUser); ok(res, await require('../services/SmartAlert').paymentStatus(req.params.id, c.id)); }));
 v1.get('/customer/bookings/recent', authApi, wrap(GAP.recentBookings));
 v1.get('/customer/booking-drafts', authApi, wrap(GAP.draftList));

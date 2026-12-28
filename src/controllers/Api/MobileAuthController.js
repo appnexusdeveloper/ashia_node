@@ -23,7 +23,9 @@ function validate(rules) {
   if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
 }
 
-const publicUser = (u) => ({ country_code: require('../../support/CurrencyRule').userCountry(u), id: u.id, name: u.name, phone: u.phone || null, email: u.email || null, role: u.role, partner_id: u.partner_id == null ? null : u.partner_id, partner_status: u.partner_status || null, locale: u.locale || 'en', phone_verified: !!u.phone_verified_at });
+// A customer who signed up by phone has only an internal placeholder address: show it as "no e-mail".
+const customerEmail = (u) => (u.role === 'individual' && /@phone\.ashia\.local$/.test(u.email || '') ? null : u.email || null);
+const publicUser = (u) => ({ country_code: require('../../support/CurrencyRule').userCountry(u), id: u.id, name: u.name, phone: u.phone || null, email: customerEmail(u), role: u.role, partner_id: u.partner_id == null ? null : u.partner_id, partner_status: u.partner_status || null, locale: u.locale || 'en', phone_verified: !!u.phone_verified_at });
 
 async function findByLogin(login) {
   const l = str(login);

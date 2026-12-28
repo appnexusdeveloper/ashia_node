@@ -3,6 +3,7 @@
  * Sign in with Firebase phone OTP (driver / partner / customer apps). The app sends the SMS and the code through Firebase and posts the
  * resulting ID token here; the phone number is read from the verified token, never from the body. Password login stays as the second option.
  *   POST /api/v1/{driver|partner|customer}/auth/firebase/login   { id_token, device_id, platform }
+ *   Customer only: no account + { name, accept_terms: true, locale?, country_code? } creates an individual account (no email or password).
  *   POST /api/v1/auth/firebase/verify-phone                      { id_token } -> { phone, verified, phone_proof_token }  (register / reset-password send the proof)
  */
 const models = require('../../models');
@@ -19,6 +20,7 @@ const KINDS = {
   customer: (u) => ['individual', 'company'].includes(u.role) && !['transporter', 'fleet_owner', 'driver'].includes(u.account_type),
 };
 const notFound = () => new ApiError(404, 'No account found for this phone number.', { phone: ['No account found for this phone number.'] }, 'ACCOUNT_NOT_FOUND');
+const phoneInUse = () => new ApiError(409, 'This phone number is already used by another account.', { phone: ['This phone number is already used by another account.'] }, 'PHONE_IN_USE');
 const tokenOf = (req) => (req.body || {}).id_token;
 
 async function stampVerified(user) {
@@ -35,14 +37,43 @@ async function activateDriverByPhone(phone) {
   return { user, driver: d, fresh: true };
 }
 
+/** Quick sign-up: the phone comes from the verified Firebase token only; email and password are added later from the profile. */
+async function signUpCustomer(phone, b, req) {
+  const name = String(b.name).trim(); const country = String(b.country_code || '').trim().toUpperCase(); const errs = {};
+  if (name.length < 2 || name.length > 190) errs.name = ['The name must be between 2 and 190 characters.'];
+  if (country && !/^[A-Z]{2}$/.test(country)) errs.country_code = ['The country code must be a 2-letter ISO code (e.g. CM).'];
+  if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
+  const lang = String(b.locale || req.get('Accept-Language') || '').slice(0, 2).toLowerCase();
+  let user;
+  try {   // the placeholder e-mail is unique per phone, so two simultaneous requests cannot create two accounts
+    user = await models.AppUser.create({ name, phone, email: `${phone.replace('+', '')}@phone.ashia.local`, password: null, role: 'individual', account_type: 'individual', is_active: true, partner_status: 'pending', country: country || null, locale: lang === 'fr' ? 'fr' : 'en' });
+  } catch (e) {
+    if (e.name !== 'SequelizeUniqueConstraintError') throw e;
+    const other = await findByLogin(phone); if (other && KINDS.customer(other)) return other;
+    throw phoneInUse();
+  }
+  // Same back-office registration request as password sign-up; neither step may fail the sign-up itself.
+  try { await require('../../services/CustomerMgmt').createRequest({ customer_type: 'Individual', name, email: null, phone, country: country || null, user_id: user.id, source: 'Customer App' }); } catch (e) { console.warn('[signup] registration request not logged:', e.message); }
+  try {
+    const c = await require('./CustomerAppController').customerOf(user); const t = new Date();
+    for (const type of ['terms', 'privacy']) await sequelize.query('INSERT INTO customer_consents (customer_id, type, version, accepted, created_at, updated_at) VALUES (:c,:ty,NULL,:a,:t,:t)', { replacements: { c: c.id, ty: type, a: true, t } });
+  } catch (e) { console.warn('[signup] consent not recorded:', e.message); }
+  return user;
+}
+
 const login = (kind) => async (req, res) => {
   const b = req.body || {};
   if (!b.id_token) throw new ApiError(422, 'The given data was invalid.', { id_token: ['The id_token field is required.'] });
   const { phone } = await FP.verifyIdToken(b.id_token);
   FP.rateLimitPhone(phone);
   let user = await findByLogin(phone); let fresh = false; let driver = null;
+  const taken = !!user;
   if (user && !KINDS[kind](user)) user = null;   // a phone that belongs to another app's account is "not found" here
   if (!user && kind === 'driver') { const a = await activateDriverByPhone(phone); if (a) { user = a.user; driver = a.driver; fresh = true; } }
+  if (!user && kind === 'customer' && String(b.name || '').trim() && b.accept_terms === true) {
+    if (taken) throw phoneInUse();
+    user = await signUpCustomer(phone, b, req);
+  }
   if (!user) throw notFound();
   await stampVerified(user);
   const tokens = await issueTokens(user, req);

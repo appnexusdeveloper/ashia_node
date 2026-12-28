@@ -311,6 +311,8 @@ module.exports = { validAt,
     else if (b.booking_id) {
       const bk = await one('SELECT * FROM bookings WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: parseInt(b.booking_id, 10) || 0, c: c.id });
       if (!bk) throw new ApiError(404, 'Booking not found.');
+      const off = await one('SELECT o.partner_confirmed_at FROM booking_offers o JOIN booking_commissions c ON c.booking_id = o.booking_id AND c.status = :s WHERE o.booking_id = :b', { b: bk.id, s: 'ACTIVE' });
+      if (off && !off.partner_confirmed_at) throw conflict('Your transporter has not confirmed yet. You can pay as soon as they do.');
       inv = await one('SELECT * FROM invoices WHERE booking_id=:b AND customer_id=:c AND deleted_at IS NULL ORDER BY id DESC', { b: bk.id, c: c.id });
       if (!inv) {   // raise the invoice on demand (e.g. booking approved from the admin portal)
         const acc = require('../../services/Wallets').enforced() && await one("SELECT id FROM quotations WHERE booking_id=:b AND status='Accepted' AND deleted_at IS NULL", { b: bk.id });
