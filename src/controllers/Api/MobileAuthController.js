@@ -36,7 +36,11 @@ async function findByLogin(login) {
   const c = new Set([d]);
   for (let k = 1; k <= 3; k++) if (d.length - k >= 8 && d.slice(0, k) === d.slice(k, 2 * k)) c.add(d.slice(k));   // app sent the country code twice (e.g. +91 + 91XXXXXXXXXX)
   const list = [...c]; list.push(...list.map((x) => '+' + x));
-  return either({ phone: { [require('sequelize').Op.in]: list } });
+  const hit = await either({ phone: { [require('sequelize').Op.in]: list } });
+  if (hit) return hit;
+  // Stored numbers are E.164: a login typed without the country code is read as the default country's.
+  const PN = require('../../services/PhoneNumbers'); const e164 = PN.toE164(l, require('../../support/CurrencyRule').defaultCountry());
+  return e164 ? either({ phone: e164 }) : null;
 }
 
 const REFRESH_GRACE = new Map(); const REFRESH_GRACE_MS = Number(process.env.API_REFRESH_GRACE_SECONDS || 30) * 1000;
@@ -90,7 +94,8 @@ const C = {
     });
     if (b.phone_proof_token && normPhone(require('../../services/FirebasePhone').checkProof(b.phone_proof_token)) !== phone) throw new ApiError(422, 'The phone verification does not match this phone number.', { phone_proof_token: ['The phone verification does not match this phone number.'] });
     const dup = {};
-    if (await models.AppUser.findOne({ where: { phone } }) || await models.User.findOne({ where: { phone } })) dup.phone = ['The phone has already been taken.'];
+    const PN = require('../../services/PhoneNumbers');
+    if ((await PN.match('app_accounts', phone)).sure.length || await models.User.findOne({ where: { phone } })) dup.phone = ['The phone has already been taken.'];
     if (email && (await models.AppUser.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), email) }) || await models.User.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), email) }))) dup.email = ['The email has already been taken.'];
     if (Object.keys(dup).length) throw new ApiError(422, 'The given data was invalid.', dup);
     const user = await models.AppUser.create({

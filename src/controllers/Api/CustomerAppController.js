@@ -18,10 +18,18 @@ const money = (r) => ({ ...r, amount: r.amount === undefined ? undefined : num(r
 async function customerOf(user) {
   if (!['individual', 'company'].includes(user.account_type) && !['individual', 'company'].includes(user.role)) throw new ApiError(403, 'This endpoint is for customer accounts only.', {}, 'FORBIDDEN');
   let c = await one('SELECT * FROM customers WHERE user_id=:u AND deleted_at IS NULL', { u: user.id });
+  if (!c && user.phone && user.phone_verified_at) {   // link the one unlinked record with this verified number instead of creating a second
+    const PN = require('../../services/PhoneNumbers'); const e164 = PN.toE164(user.phone, user.country);
+    const m = e164 ? await PN.match('customers', e164, 'deleted_at IS NULL') : { sure: [] };
+    if (m.sure.length === 1 && !m.sure[0].user_id && m.sure[0].customer_type !== 'Corporate') {
+      await sequelize.query('UPDATE customers SET user_id=:u, updated_at=:t WHERE id=:i AND user_id IS NULL', { replacements: { u: user.id, t: new Date(), i: m.sure[0].id } });
+      c = await one('SELECT * FROM customers WHERE user_id=:u AND deleted_at IS NULL', { u: user.id });
+    }
+  }
   if (!c) {
     const n = new Date();
     await sequelize.query('INSERT INTO customers (code, name, phone, kyc_status, status, user_id, created_at, updated_at) VALUES (:c,:n,:p,:k,:s,:u,:t,:t)',
-      { replacements: { c: `CA-${String(user.id).padStart(5, '0')}`, n: user.name, p: user.phone || null, k: 'Pending', s: 'Active', u: user.id, t: n } });
+      { replacements: { c: `CA-${String(user.id).padStart(5, '0')}`, n: user.name, p: require('../../services/PhoneNumbers').store(user.phone, user.country) || null, k: 'Pending', s: 'Active', u: user.id, t: n } });
     c = await one('SELECT * FROM customers WHERE user_id=:u', { u: user.id });
   }
   return c;
@@ -142,7 +150,7 @@ module.exports = {
     const b = req.body || {}; const errs = {}; const set = {};
     if (b.name !== undefined) { const v = String(b.name).trim(); if (v.length < 2) errs.name = ['The name must be at least 2 characters.']; else set.name = v; }
     if (b.city !== undefined) set.city = String(b.city).trim().slice(0, 80) || null;
-    if (b.phone !== undefined) { const v = String(b.phone).replace(/[^\d+]/g, ''); if (!/^\+?\d{8,15}$/.test(v)) errs.phone = ['A valid phone number is required.']; else set.phone = v; }
+    if (b.phone !== undefined) { const v = String(b.phone).replace(/[^\d+]/g, ''); if (!/^\+?\d{8,15}$/.test(v)) errs.phone = ['A valid phone number is required.']; else set.phone = require('../../services/PhoneNumbers').store(v, c.country); }
     let nid; if (b.national_id !== undefined || b.id_number !== undefined) nid = String(b.national_id !== undefined ? b.national_id : b.id_number).trim().slice(0, 60) || null;
     const rawAlt = b.alt_phone !== undefined ? b.alt_phone : b.alternate_phone; let alt;
     if (rawAlt !== undefined) {

@@ -160,7 +160,7 @@ async function convertLead(id, b, u) {
     if (!cid && (b.to_customer || b.to_customer === undefined) && !b.opportunity_only) {
       const d = await one(`SELECT id FROM customers WHERE deleted_at IS NULL AND ((:e <> '' AND LOWER(email) = :e) OR (:p <> '' AND ${PHONE_SQL('phone')} = :p)) LIMIT 1`, { e: (lead.email || '').toLowerCase(), p: normPhone(lead.phone) }, t);
       if (d) cid = d.id; else {
-        const code = num('CU'); await x('INSERT INTO customers (code, name, phone, email, city, country, address, customer_type, registration_source, status, kyc_status, created_at, updated_at) VALUES (:c,:n,:p,:e,:ci,:co,:a,:ty,\'CRM\',\'Active\',\'Pending\',:t,:t)', { c: code.slice(0, 20), n: lead.company || lead.contact_name, p: lead.phone, e: lead.email, ci: lead.city, co: lead.country, a: lead.address, ty: lead.company ? 'Corporate' : 'Individual', t: nowTs() }, t);
+        const code = num('CU'); await x('INSERT INTO customers (code, name, phone, email, city, country, address, customer_type, registration_source, status, kyc_status, created_at, updated_at) VALUES (:c,:n,:p,:e,:ci,:co,:a,:ty,\'CRM\',\'Active\',\'Pending\',:t,:t)', { c: code.slice(0, 20), n: lead.company || lead.contact_name, p: require('./PhoneNumbers').store(lead.phone, lead.country), e: lead.email, ci: lead.city, co: lead.country, a: lead.address, ty: lead.company ? 'Corporate' : 'Individual', t: nowTs() }, t);
         cid = (await one('SELECT id FROM customers WHERE code = :c', { c: code.slice(0, 20) }, t)).id; created = true;
       }
     }

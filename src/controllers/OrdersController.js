@@ -114,7 +114,7 @@ const staff = {
   }),
   businessCustomer: guard('business', async (req, res) => {
     const b = req.body || {}; const name = str(b.business_name || b.name); if (name.length < 2) throw E({ business_name: ['The business name is required.'] });
-    const code = `BC-${Date.now().toString(36).toUpperCase()}`; await run("INSERT INTO customers (code, name, phone, city, kyc_status, status, created_at, updated_at) VALUES (:c,:n,:p,:ci,'Pending','Active',:t,:t)", { c: code, n: name.slice(0, 120), p: str(b.phone) || null, ci: str(b.city) || null, t: new Date() });
+    const code = `BC-${Date.now().toString(36).toUpperCase()}`; await run("INSERT INTO customers (code, name, phone, city, kyc_status, status, created_at, updated_at) VALUES (:c,:n,:p,:ci,'Pending','Active',:t,:t)", { c: code, n: name.slice(0, 120), p: require('../services/PhoneNumbers').store(str(b.phone), b.country) || null, ci: str(b.city) || null, t: new Date() });
     const cust = await one('SELECT id FROM customers WHERE code=:c', { c: code }); try { const prof = await X.saveProfile(cust.id, { ...b, business_name: name }); res.status(201); return { customer_id: cust.id, profile: prof }; }
     catch (e) { await run('DELETE FROM customers WHERE id=:i', { i: cust.id }); throw e; }
   }),
@@ -148,7 +148,7 @@ const staff = {
   listProfiles: guard('business', async (req) => { const p = paging(req); const w = ['p.deleted_at IS NULL']; const r = {}; if (str(req.query.category)) { w.push('p.category=:c'); r.c = str(req.query.category); } const rows = await q(`SELECT p.*, c.code FROM business_profiles p JOIN customers c ON c.id=p.customer_id WHERE ${w.join(' AND ')} ORDER BY p.id DESC LIMIT ${p.per} OFFSET ${p.off}`, r); return { items: rows, categories: C.BUSINESS_TYPES }; }),
   createTransport: guard('business', async (req, res) => {
     let cid = parseInt(req.body.customer_id, 10); const walk = !cid && req.body.category === 'cash';
-    if (walk) { const code = `WI-${Date.now().toString(36).toUpperCase()}`; await run("INSERT INTO customers (code, name, phone, kyc_status, status, created_at, updated_at) VALUES (:c,:n,:p,'Pending','Active',:t,:t)", { c: code, n: str(req.body.walk_in_name).slice(0, 120) || 'Walk-in customer', p: str(req.body.walk_in_phone) || null, t: new Date() }); cid = (await one('SELECT id FROM customers WHERE code=:c', { c: code })).id; }
+    if (walk) { const code = `WI-${Date.now().toString(36).toUpperCase()}`; await run("INSERT INTO customers (code, name, phone, kyc_status, status, created_at, updated_at) VALUES (:c,:n,:p,'Pending','Active',:t,:t)", { c: code, n: str(req.body.walk_in_name).slice(0, 120) || 'Walk-in customer', p: require('../services/PhoneNumbers').store(str(req.body.walk_in_phone)) || null, t: new Date() }); cid = (await one('SELECT id FROM customers WHERE code=:c', { c: code })).id; }
     else if (!cid || !(await one('SELECT id FROM customers WHERE id=:i AND deleted_at IS NULL', { i: cid }))) throw E({ customer_id: ['A valid customer is required.'] });
     res.status(201); return X.createTransport(cid, req.body, req.user.id, { walkIn: walk });
   }),

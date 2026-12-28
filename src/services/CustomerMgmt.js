@@ -103,7 +103,7 @@ async function findDuplicates({ email, phone, reg_no, tax_id, id_doc_number, use
   const found = new Map(); const add = (r, why) => { if (r && r.id !== exclude_customer) { const f = found.get(r.id) || { ...r, reasons: [] }; f.reasons.push(why); found.set(r.id, f); } };
   const cols = 'SELECT c.id, c.code, c.name, c.customer_type, c.email, c.phone, c.status FROM customers c';
   if (lc(email)) for (const r of await rows(`${cols} WHERE c.deleted_at IS NULL AND LOWER(c.email) = :v`, { v: lc(email) }, t)) add(r, 'Same email');
-  const ph = str(phone) ? String(phone).replace(/[\s-]/g, '') : null;
+  const ph = str(phone) ? require('./PhoneNumbers').clean(require('./PhoneNumbers').store(phone)) : null;
   if (ph) for (const r of await rows(`${cols} WHERE c.deleted_at IS NULL AND REPLACE(REPLACE(c.phone, ' ', ''), '-', '') = :v`, { v: ph }, t)) add(r, 'Same phone');
   if (str(reg_no)) for (const r of await rows(`${cols} JOIN corporate_customers k ON k.customer_id = c.id WHERE c.deleted_at IS NULL AND k.deleted_at IS NULL AND LOWER(k.reg_no) = :v`, { v: lc(reg_no) }, t)) add(r, 'Same registration number');
   if (str(tax_id)) {
@@ -129,13 +129,13 @@ function validateRequest(b) {
 async function createRequest(b, c) {
   b = b || {}; validateRequest(b);
   const email = lc(b.email); const open = ['Pending', 'Under Review', 'Info Required'];
-  const dup = await one(`SELECT ref FROM customer_requests WHERE deleted_at IS NULL AND status IN ('Pending','Under Review','Info Required') AND ((:e IS NOT NULL AND LOWER(email) = :e) OR (:p IS NOT NULL AND phone = :p) OR (:r IS NOT NULL AND LOWER(reg_no) = :r))`, { e: email, p: str(b.phone), r: lc(b.reg_no) });
+  const dup = await one(`SELECT ref FROM customer_requests WHERE deleted_at IS NULL AND status IN ('Pending','Under Review','Info Required') AND ((:e IS NOT NULL AND LOWER(email) = :e) OR (:p IS NOT NULL AND phone = :p) OR (:r IS NOT NULL AND LOWER(reg_no) = :r))`, { e: email, p: require('./PhoneNumbers').store(str(b.phone), b.country), r: lc(b.reg_no) });
   if (dup) throw err(409, `An open registration request (${dup.ref}) already exists for these details.`, { email: 'Duplicate open request.' });
   const id = await sq.transaction(async (t) => {
     const ref = await nextRef('customer_requests', 'REQ', t);
     await run(`INSERT INTO customer_requests (ref, customer_type, name, email, phone, country, address, reg_no, tax_id, contact_person, business_category, website, services, documents, original_data, source, user_id, kyc_status, status, created_at, updated_at)
       VALUES (:ref,:ty,:n,:e,:p,:co,:ad,:rn,:tx,:cp,:bc,:w,:sv,:dc,:od,:src,:u,'Not Submitted','Pending',:t,:t)`,
-    { ref, ty: b.customer_type, n: str(b.name, 190), e: email, p: str(b.phone, 40), co: str(b.country, 60), ad: str(b.address), rn: str(b.reg_no, 60), tx: str(b.tax_id, 60), cp: str(b.contact_person, 120), bc: str(b.business_category, 80), w: str(b.website, 190),
+    { ref, ty: b.customer_type, n: str(b.name, 190), e: email, p: require('./PhoneNumbers').store(str(b.phone, 40), b.country), co: str(b.country, 60), ad: str(b.address), rn: str(b.reg_no, 60), tx: str(b.tax_id, 60), cp: str(b.contact_person, 120), bc: str(b.business_category, 80), w: str(b.website, 190),
       sv: jstr([].concat(b.services || []).map(String)), dc: jstr(b.documents || []), od: jstr(b), src: str(b.source, 30) || (c && c.user ? 'Portal' : 'Customer App'), u: b.user_id || null, t: now() }, t);
     const r = await one('SELECT id FROM customer_requests WHERE ref = :r', { r: ref }, t);
     await audit(t, { entity: 'request', entity_id: r.id, action: 'Request received', to: 'Pending' }, c || {});
@@ -250,7 +250,7 @@ async function createCustomer(b, c, forcedType) {
     const code = await nextCode(t); const status = b.status || 'Active';
     await run(`INSERT INTO customers (code, name, phone, email, city, country, state, address, customer_type, registration_source, category, account_manager, kyc_status, status, created_at, updated_at)
       VALUES (:c,:n,:p,:e,:ci,:co,:st,:ad,:ty,:src,:cat,:am,'Not Submitted',:s,:t,:t)`,
-    { c: code, n: name.slice(0, 255), p: str(b.phone, 40), e: lc(b.email), ci: str(b.city, 80), co: str(b.country, 60), st: str(b.state, 80), ad: str(b.address), ty: type, src: str(b.registration_source, 30) || 'Portal', cat: str(b.category, 40), am: str(b.account_manager, 120), s: status, t: now() }, t);
+    { c: code, n: name.slice(0, 255), p: require('./PhoneNumbers').store(str(b.phone, 40), b.country), e: lc(b.email), ci: str(b.city, 80), co: str(b.country, 60), st: str(b.state, 80), ad: str(b.address), ty: type, src: str(b.registration_source, 30) || 'Portal', cat: str(b.category, 40), am: str(b.account_manager, 120), s: status, t: now() }, t);
     const cid = (await one('SELECT id FROM customers WHERE code = :c', { c: code }, t)).id;
     if (type === 'Individual') {
       await run(`INSERT INTO individual_customers (customer_id, first_name, middle_name, last_name, dob, alt_phone, nationality, id_doc_type, id_doc_number, tax_id, postal_code, created_at, updated_at) VALUES (:i,:f,:m,:l,:d,:a,:na,:dt,:dn,:tx,:pc,:t,:t)`,
@@ -275,7 +275,7 @@ async function updateCustomer(id, b, c, forcedType) {
     const dups = await findDuplicates({ email: b.email, phone: b.phone, reg_no: cu.customer_type === 'Corporate' ? b.reg_no : null, tax_id: b.tax_id, id_doc_number: b.id_doc_number, exclude_customer: cu.id }, t);
     if (dups.length) throw err(409, `Another customer already uses these details: ${dups[0].code} ${dups[0].name} (${dups[0].reasons.join(', ')}).`, { duplicates: dups });
     const set = {}; const m = { phone: 40, email: 190, city: 80, country: 60, state: 80, address: 255, category: 40, account_manager: 120 };
-    for (const [k, n] of Object.entries(m)) if (b[k] !== undefined) set[k] = k === 'email' ? lc(b[k]) : str(b[k], n);
+    for (const [k, n] of Object.entries(m)) if (b[k] !== undefined) set[k] = k === 'email' ? lc(b[k]) : k === 'phone' ? require('./PhoneNumbers').store(str(b[k], n), b.country || cu.country) : str(b[k], n);
     const prof = cu.customer_type === 'Individual' ? await one('SELECT * FROM individual_customers WHERE customer_id = :i', { i: cu.id }, t) : await one('SELECT * FROM corporate_customers WHERE customer_id = :i', { i: cu.id }, t);
     const keys = cu.customer_type === 'Individual' ? IND : CORP; const ps = {};
     for (const k of keys) if (b[k] !== undefined) ps[k] = k === 'dob' || k === 'reg_date' ? ymd(b[k]) : (k === 'annual_volume' ? (b[k] === '' ? null : num(b[k])) : str(b[k], 190));

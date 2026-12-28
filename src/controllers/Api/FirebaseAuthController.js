@@ -21,6 +21,8 @@ const KINDS = {
 };
 const notFound = () => new ApiError(404, 'No account found for this phone number.', { phone: ['No account found for this phone number.'] }, 'ACCOUNT_NOT_FOUND');
 const phoneInUse = () => new ApiError(409, 'This phone number is already used by another account.', { phone: ['This phone number is already used by another account.'] }, 'PHONE_IN_USE');
+const needsReview = () => new ApiError(409, 'This phone number matches an existing customer record. Please contact support to link it.', { phone: ['This phone number matches an existing record.'] }, 'PHONE_NEEDS_REVIEW');
+const PN = require('../../services/PhoneNumbers');
 const tokenOf = (req) => (req.body || {}).id_token;
 
 async function stampVerified(user) {
@@ -46,7 +48,7 @@ async function signUpCustomer(phone, b, req) {
   const lang = String(b.locale || req.get('Accept-Language') || '').slice(0, 2).toLowerCase();
   let user;
   try {   // the placeholder e-mail is unique per phone, so two simultaneous requests cannot create two accounts
-    user = await models.AppUser.create({ name, phone, email: `${phone.replace('+', '')}@phone.ashia.local`, password: null, role: 'individual', account_type: 'individual', is_active: true, partner_status: 'pending', country: country || null, locale: lang === 'fr' ? 'fr' : 'en' });
+    user = await models.AppUser.create({ name, phone, email: `${phone.replace('+', '')}@phone.ashia.local`, password: null, phone_verified_at: new Date(), role: 'individual', account_type: 'individual', is_active: true, partner_status: 'pending', country: country || null, locale: lang === 'fr' ? 'fr' : 'en' });
   } catch (e) {
     if (e.name !== 'SequelizeUniqueConstraintError') throw e;
     const other = await findByLogin(phone); if (other && KINDS.customer(other)) return other;
@@ -66,12 +68,24 @@ const login = (kind) => async (req, res) => {
   if (!b.id_token) throw new ApiError(422, 'The given data was invalid.', { id_token: ['The id_token field is required.'] });
   const { phone } = await FP.verifyIdToken(b.id_token);
   FP.rateLimitPhone(phone);
-  let user = await findByLogin(phone); let fresh = false; let driver = null;
+  let user = null; let fresh = false; let driver = null; let unsure = false;
+  if (kind === 'customer') {   // also finds accounts whose number was saved in an older format
+    const m = await PN.match('app_accounts', phone);
+    const hit = m.sure.find(KINDS.customer); if (hit) user = await models.AppUser.findByPk(hit.id);
+    unsure = m.unsure.some(KINDS.customer);
+    if (!user && m.sure.length) user = await models.AppUser.findByPk(m.sure[0].id);
+  }
+  if (!user && !unsure) user = await findByLogin(phone);
   const taken = !!user;
   if (user && !KINDS[kind](user)) user = null;   // a phone that belongs to another app's account is "not found" here
   if (!user && kind === 'driver') { const a = await activateDriverByPhone(phone); if (a) { user = a.user; driver = a.driver; fresh = true; } }
   if (!user && kind === 'customer' && String(b.name || '').trim() && b.accept_terms === true) {
     if (taken) throw phoneInUse();
+    if (unsure) throw needsReview();
+    // A customer record the back office already holds is linked to the new login, never copied.
+    const existing = await PN.match('customers', phone, 'deleted_at IS NULL');
+    const free = existing.sure.filter((c) => !c.user_id);
+    if (existing.unsure.length || (existing.sure.length && (existing.sure.length > 1 || !free.length || free[0].customer_type === 'Corporate'))) throw needsReview();
     user = await signUpCustomer(phone, b, req);
   }
   if (!user) throw notFound();
