@@ -33,7 +33,9 @@ async function send({ to, subject, text, html }) {
   } catch (e) { await OpsLog.message('Email', to, subject, 'Failed', e.message); throw e; }
   await OpsLog.message('Email', to, subject, 'Sent');
   if (config.mail.default === 'log') {
-    const body = info.message ? info.message.toString() : JSON.stringify({ to, subject, text });
+    // Message bodies hold codes and links: they are written to the log in local development only.
+    const local = ['local', 'development', 'testing', 'test'].includes(String(config.app.env).toLowerCase()) && process.env.NODE_ENV !== 'production' && !process.env.RENDER;
+    const body = !local ? JSON.stringify({ to, subject, body: '[not logged]' }) : info.message ? info.message.toString() : JSON.stringify({ to, subject, text });
     try {
       fs.mkdirSync(config.paths.logs, { recursive: true });
       fs.appendFileSync(path.join(config.paths.logs, 'mail.log'), `[${new Date().toISOString()}] mail.${'INFO'}: ${body}\n`);

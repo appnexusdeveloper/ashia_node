@@ -27,7 +27,7 @@ const C = require('./MobileAuthController');
 const AC = require('./CustomerAccountController');
 const M = require('../../support/DriverReference');
 
-const { createOtp, checkOtp, issueTokens, devOtp, normPhone, validPhone, str } = C.helpers;
+const { assertSms, createOtp, checkOtp, issueTokens, devOtp, normPhone, validPhone, str } = C.helpers;
 const E = (field, msg) => new ApiError(422, 'The given data was invalid.', { [field]: [msg] });
 const J = (v) => { if (v == null) return {}; if (typeof v === 'object') return v; try { return JSON.parse(v); } catch (e) { return {}; } };
 const out = (r) => r && ({ id: r.id, kind: r.kind, status: r.status, ref: r.ref, dispatch_id: r.dispatch_id, ...J(r.data), created_at: r.created_at, updated_at: r.updated_at });
@@ -352,6 +352,7 @@ const H = {
     if (d.user_id) throw new ApiError(409, 'This driver account is already activated. Please log in.');
     let u = await models.AppUser.findOne({ where: { phone } });
     if (u && u.account_type !== 'driver') throw new ApiError(409, 'This phone number belongs to another account type.');
+    assertSms();
     if (!u) u = await models.AppUser.create({ name: d.name, phone, email: `${phone.replace('+', '')}@phone.ashia.local`, password: crypto.randomBytes(12).toString('hex'), role: 'driver', is_active: true, partner_status: 'pending', account_type: 'driver' });
     // the driver is NOT linked to the account (activated) here: that happens only after the code is verified (driverOf links by phone for a verified, signed-in user)
     await sequelize.query("UPDATE partner_records SET status = 'active', updated_at = :n WHERE kind = 'driver_invite' AND scope = 'driver' AND ref_id = :i", { replacements: { n: new Date(), i: d.id } }).catch(() => {});   // transporter's invite: Pending -> Active
@@ -389,10 +390,10 @@ const H = {
     const u = await models.AppUser.findOne({ where: { phone: old, account_type: 'driver' } }); if (!u) throw new ApiError(404, 'Account not found.');
     if (await models.AppUser.findOne({ where: { phone: np } })) throw E('new_phone', 'The phone has already been taken.');
     if (u.partner_status === 'approved') throw new ApiError(409, 'The number can only be changed before verification. Submit a profile change request.');
-    await u.update({ phone: np }); const d = await Driver.findOne({ where: { user_id: u.id } }); if (d) await d.update({ phone: np });
+    assertSms(); await u.update({ phone: np }); const d = await Driver.findOne({ where: { user_id: u.id } }); if (d) await d.update({ phone: np });
     const code = await createOtp(np, 'verify'); return ok(res, { phone: np, otp_sent: true, ...devOtp(code) }, 'Phone number updated. A code was sent.');
   },
-  async pinForgot(req, res) { const u = await C.helpers.findByLogin((req.body || {}).login || (req.body || {}).phone); if (u && u.account_type === 'driver') await createOtp(u.phone, 'pin'); return ok(res, { otp_sent: true }, 'If the account exists, a code was sent.'); },
+  async pinForgot(req, res) { assertSms(); const u = await C.helpers.findByLogin((req.body || {}).login || (req.body || {}).phone); if (u && u.account_type === 'driver') await createOtp(u.phone, 'pin'); return ok(res, { otp_sent: true }, 'If the account exists, a code was sent.'); },
   async passwordReset(req, res) {
     const b = req.body || {}; need(b, ['login', 'otp', 'password']); const u = await C.helpers.findByLogin(b.login);
     if (!u || u.account_type !== 'driver') throw new ApiError(422, 'The code is invalid or has expired.', { otp: ['The code is invalid or has expired.'] });

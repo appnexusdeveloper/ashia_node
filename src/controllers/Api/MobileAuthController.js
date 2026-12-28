@@ -52,15 +52,27 @@ async function issueTokens(user, req) {
   return { access_token: T.signAccess(user), refresh_token: refresh, token_type: 'Bearer', expires_in: T.ACCESS_TTL, user: publicUser(user) };
 }
 
-async function createOtp(login, purpose) {
-  const send = login; login = otpKey(login);   // one key per phone/email so create and check always agree
+// Without a gateway no SMS can arrive; only local development (fixed or debug code) may carry on without one.
+const smsOptional = () => StaticOtp.enabled() || devOtpOn();
+function assertSms() {
+  if (!process.env.SMS_GATEWAY_URL && !smsOptional()) throw new ApiError(503, 'SMS verification is not available right now.', {}, 'SMS_NOT_CONFIGURED');
+}
+/** The number the gateway gets: E.164, however the user typed it. */
+const smsTarget = (user, login) => (login.includes('@') ? login.toLowerCase() : require('../../services/PhoneNumbers').store(user.phone || login, user.country));
+
+async function createOtp(login, purpose, smsTo) {
+  if (!login.includes('@') && purpose !== 'delivery') assertSms();
+  const send = smsTo || login; login = otpKey(login);   // one key per phone/email so create and check always agree
   const code = StaticOtp.enabled() ? StaticOtp.CODE : T.newOtp();
   await sequelize.query('UPDATE api_otps SET consumed_at=:n WHERE login=:l AND purpose=:p AND consumed_at IS NULL', { replacements: { n: now(), l: login, p: purpose } });
   await sequelize.query('INSERT INTO api_otps (login, purpose, code_hash, attempts, expires_at, created_at, updated_at) VALUES (:l,:p,:h,0,:e,:n,:n)',
     { replacements: { l: login, p: purpose, h: T.sha(code), e: plus(600), n: now() } });
-  console.log(`[otp] ${purpose} code for ${login}: ${code}`);
+  if (devOtpOn()) console.log(`[otp] ${purpose} code for ${login}: ${code}`);   // local development only: never on a server
   if (send.includes('@') && !send.endsWith('@phone.ashia.local')) require('../../utils/mailer').send({ to: login, subject: 'Your ASHIA verification code', text: `Your verification code is ${code}. It expires in 10 minutes.` }).catch(() => {});
-  if (!send.includes('@') && process.env.SMS_GATEWAY_URL && purpose !== 'delivery') require('../../services/Sms').send(send, `Your ASHIA verification code is ${code}. It expires in 10 minutes.`).catch(() => {});   // SMS gateway when configured; otherwise logged as Failed in message_log
+  if (!send.includes('@') && purpose !== 'delivery' && process.env.SMS_GATEWAY_URL) {   // success is reported only when the gateway accepts the message
+    const sent = await require('../../services/Sms').send(send, `Your ASHIA verification code is ${code}. It expires in 10 minutes.`);
+    if (!sent && !smsOptional()) throw new ApiError(502, 'The verification SMS could not be sent. Please try again later.', {}, 'SMS_SEND_FAILED');
+  }
   return code;
 }
 async function checkOtp(login, purpose, code) {
@@ -111,8 +123,9 @@ const C = {
       await user.update({ phone_verified_at: now(), firebase_verified_at: now() });
       return ok(res, { ...(await issueTokens(user, req)), otp_sent: false }, 'Registered.', 201);
     }
-    const code = await createOtp(phone, 'verify');
-    return ok(res, { ...(await issueTokens(user, req)), otp_sent: true, ...devOtp(code) }, 'Registered. A verification code was sent.', 201);
+    let code = null;   // the account already exists here: report an unsent code instead of failing the registration
+    try { code = await createOtp(phone, 'verify'); } catch (e) { if (!String(e.code).startsWith('SMS_')) throw e; }
+    return ok(res, { ...(await issueTokens(user, req)), otp_sent: !!code, ...(code ? devOtp(code) : {}) }, code ? 'Registered. A verification code was sent.' : 'Registered, but the verification SMS could not be sent.', 201);
   },
 
   async login(req, res) {
@@ -173,8 +186,9 @@ const C = {
     const b = req.body || {};
     const login = str(b.login || b.phone || b.email);
     validate({ login: !login ? 'The login field is required.' : null });
+    if (!login.includes('@')) assertSms();
     const user = await findByLogin(login);
-    const code = user ? await createOtp(otpKey(login), 'verify') : null;     // do not reveal whether the account exists
+    const code = user ? await createOtp(otpKey(login), 'verify', smsTarget(user, login)) : null;     // do not reveal whether the account exists
     return ok(res, { sent: true, expires_in: 600, ...(code ? devOtp(code) : {}) }, 'Verification code sent.');
   },
   async otpResend(req, res) { return C.otpSend(req, res); },
@@ -194,8 +208,9 @@ const C = {
     const b = req.body || {};
     const login = str(b.login || b.email || b.phone);
     validate({ login: !login ? 'The login field is required.' : null });
+    if (!login.includes('@')) assertSms();
     const user = await findByLogin(login);
-    const code = user ? await createOtp(otpKey(login), 'reset') : null;
+    const code = user ? await createOtp(otpKey(login), 'reset', smsTarget(user, login)) : null;
     return ok(res, { sent: true, ...(code ? devOtp(code) : {}) }, 'If the account exists, a reset code has been sent.');
   },
   async resetPassword(req, res) {
@@ -245,5 +260,5 @@ const C = {
     return ok(res, data, 'OK');
   },
 };
-C.helpers = { createOtp, checkOtp, issueTokens, devOtp, validate, findByLogin, normPhone, validPhone, otpKey, publicUser, str, isEmail };
+C.helpers = { assertSms, createOtp, checkOtp, issueTokens, devOtp, validate, findByLogin, normPhone, validPhone, otpKey, publicUser, str, isEmail };
 module.exports = C;

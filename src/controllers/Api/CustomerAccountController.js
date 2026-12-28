@@ -93,7 +93,7 @@ module.exports = {
     await run("UPDATE api_otps SET consumed_at=:n WHERE login=:l AND purpose='email_verify' AND consumed_at IS NULL", { n: t, l: u.email.toLowerCase() });
     await run("INSERT INTO api_otps (login, purpose, code_hash, attempts, expires_at, created_at, updated_at) VALUES (:l,'email_verify',:h,0,:e,:t,:t)", { l: u.email.toLowerCase(), h: T.sha(token), e: new Date(Date.now() + 86400000), t });
     const link = `${config.app.url || ''}/api/v1/auth/email/verify/${token}`;
-    console.log(`[email] verification link for ${u.email}: ${link}`);
+    if (Object.keys(H.devOtp(token)).length) console.log(`[email] verification link for ${u.email}: ${link}`);   // local development only
     require('../../utils/mailer').send({ to: u.email, subject: 'Verify your email address', text: `Hello ${u.name || ''},
 
 Confirm your email address by opening this link (valid for 24 hours):
