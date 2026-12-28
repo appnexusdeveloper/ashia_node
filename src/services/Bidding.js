@@ -35,17 +35,19 @@ const LIVE_QUOTE = ['SUBMITTED', 'UNDER_REVIEW', 'SHORTLISTED'];
 const assertTransition = (from, to) => { if (!(TRANSITIONS[from] || []).includes(to)) throw err(409, `A bid that is ${from} cannot become ${to}.`); };
 
 // ── settings (stored in smart_alert_settings; defaults here)
-const BID_DEFAULTS = { bidding_required: '1', bid_radius_km: '90', bid_quote_hours: '24', bid_allow_edit: '1', bid_allow_withdraw: '1' };
+/* bid_selection: 'customer' (default) = bids are published on booking creation and the CUSTOMER selects; 'admin' = the older quotation-first workflow. */
+const BID_DEFAULTS = { bid_selection: process.env.BIDDING_FLOW === 'admin' ? 'admin' : 'customer', bidding_required: '1', bid_radius_km: '90', bid_quote_hours: '24', bid_allow_edit: '1', bid_allow_withdraw: '1' };
 async function cfg() {
   const o = { ...BID_DEFAULTS };
-  for (const r of await q("SELECT name, value FROM smart_alert_settings WHERE name IN ('bidding_required','bid_radius_km','bid_quote_hours','bid_allow_edit','bid_allow_withdraw')")) o[r.name] = r.value;
+  for (const r of await q("SELECT name, value FROM smart_alert_settings WHERE name IN ('bid_selection','bidding_required','bid_radius_km','bid_quote_hours','bid_allow_edit','bid_allow_withdraw')")) o[r.name] = r.value;
   const on = (v) => v === '1' || v === 'true' || v === true;
-  return { required: on(o.bidding_required), radius_km: Number(o.bid_radius_km) || 90, quote_hours: Number(o.bid_quote_hours) || 24, allow_edit: on(o.bid_allow_edit), allow_withdraw: on(o.bid_allow_withdraw) };
+  return { required: on(o.bidding_required), customer_select: on(o.bidding_required) && o.bid_selection === 'customer', radius_km: Number(o.bid_radius_km) || 90, quote_hours: Number(o.bid_quote_hours) || 24, allow_edit: on(o.bid_allow_edit), allow_withdraw: on(o.bid_allow_withdraw) };
 }
 const isRequired = async () => (await cfg()).required;
 async function saveConfig(b, ctx) {
   const put = {}; const e = {}; const flag = (v) => (v === true || v === '1' || v === 'true' ? '1' : '0');
   if (b.bidding_required !== undefined) put.bidding_required = flag(b.bidding_required);
+  if (b.bid_selection !== undefined) { if (!['customer', 'admin'].includes(b.bid_selection)) e.bid_selection = 'Use customer or admin.'; else put.bid_selection = b.bid_selection; }
   if (b.bid_allow_edit !== undefined) put.bid_allow_edit = flag(b.bid_allow_edit);
   if (b.bid_allow_withdraw !== undefined) put.bid_allow_withdraw = flag(b.bid_allow_withdraw);
   if (b.bid_radius_km !== undefined) { const v = num(b.bid_radius_km); if (!(v > 0 && v <= 2000)) e.bid_radius_km = 'Radius must be 1-2000 km.'; else put.bid_radius_km = String(v); }
@@ -120,7 +122,7 @@ async function bookingState(bookingId) {
   const off = await one('SELECT transporter_id FROM booking_offers WHERE booking_id = :b', { b: bookingId });
   let reason = null;
   if (!c.required) reason = 'Bidding is switched off (legacy approval-time alerts are active).';
-  else if (!cq.accepted) reason = 'The customer has not accepted a quotation yet. Transporter bidding starts only after acceptance.';
+  else if (!cq.accepted && !c.customer_select) reason = 'The customer has not accepted a quotation yet. Transporter bidding starts only after acceptance.';
   else if (/^cancel/i.test(String(bk.status || ''))) reason = 'The booking is cancelled.';
   else if (off && Number(off.transporter_id) > 0) reason = 'A transporter is already assigned.';
   else if (bid && ACTIVE_BID.includes(bid.status)) reason = 'An active bid already exists for this booking.';
@@ -161,7 +163,7 @@ async function createBid(bookingId, b, ctx) {
 async function publish(bidId, b, ctx) {
   b = b || {}; const bid = await bidRow(bidId); const c = await cfg(); if (!c.required) throw err(409, 'Transporter bidding is switched off.');
   if (!['BID_CREATED', 'BID_OPEN', 'NO_ELIGIBLE_TRANSPORTERS', 'BID_CLOSED', 'BID_FAILED'].includes(bid.status)) throw err(409, `A ${bid.status} bid cannot be published.`);
-  const cq = await customerAcceptance(bid.booking_id); if (!cq.accepted) throw err(409, 'The customer has not accepted the quotation. Transporter bidding cannot start.');
+  const cq = await customerAcceptance(bid.booking_id); if (!cq.accepted && !c.customer_select) throw err(409, 'The customer has not accepted the quotation. Transporter bidding cannot start.');
   const bk = await SA.bookingOf(bid.booking_id); if (/^cancel/i.test(String(bk.status || ''))) throw err(409, 'The booking is cancelled.');
   const radius = b.radius_km === undefined || b.radius_km === '' ? Number(bid.radius_km) : num(b.radius_km); if (!(radius > 0 && radius <= 2000)) throw err(422, 'Radius must be between 1 and 2000 km.', { radius_km: 'Invalid.' });
   let deadline = bid.quote_deadline ? new Date(bid.quote_deadline) : null;
@@ -237,6 +239,8 @@ async function preSubmit(transporterId, bookingId, b) {
   const bid = await bidRow(r.bid_id); if (bid.status !== BID.OPEN) throw Object.assign(err(422, 'Bidding closed', { bid: 'This bid is not open for quotations.' }), { code: 'BIDDING_CLOSED' });
   if (bid.quote_deadline && new Date(bid.quote_deadline).getTime() < Date.now()) throw Object.assign(err(422, 'Bidding closed', { bid: 'The bidding deadline has passed.' }), { code: 'BIDDING_CLOSED' });
   const e = {}; const add = b.additional_charges == null || b.additional_charges === '' ? 0 : num(b.additional_charges); if (!(add >= 0)) e.additional_charges = 'Must be zero or more.';
+  const charge = (k) => { const v = b[k] == null || b[k] === '' ? 0 : num(b[k]); if (!(v >= 0)) e[k] = 'Must be zero or more.'; return v; };
+  const loading = charge('loading_charges'); const unloading = charge('unloading_charges');
   const dh = b.delivery_hours == null || b.delivery_hours === '' ? (b.eta_days == null || b.eta_days === '' ? null : num(b.eta_days) * 24) : num(b.delivery_hours); if (dh != null && !(dh >= 0)) e.delivery_hours = 'Invalid duration.';
   if (b.earliest_pickup_at && isNaN(new Date(b.earliest_pickup_at).getTime())) e.earliest_pickup_at = 'Invalid date.';
   if (Object.keys(e).length) throw err(422, 'Invalid quotation.', e);
@@ -244,18 +248,20 @@ async function preSubmit(transporterId, bookingId, b) {
   if (ex && !c.allow_edit && ex.status !== 'WITHDRAWN') throw err(409, 'Editing a submitted quotation is not allowed for this bid.');
   if (ex && ex.status === 'WITHDRAWN') await run("UPDATE smart_quotations SET status = 'SUBMITTED', updated_at = :n WHERE id = :id", { n: now(), id: ex.id });   // re-submit before the deadline
   if (!b.eta_days && dh != null) b.eta_days = Math.max(0, Math.ceil(dh / 24));   // SmartAlert keeps eta in days
-  return { bid, additional: r2(add), delivery_hours: dh == null ? null : Math.round(dh) };
+  return { bid, loading: r2(loading), unloading: r2(unloading), additional: r2(add), delivery_hours: dh == null ? null : Math.round(dh) };
 }
 async function postSubmit(ctx, transporterId, bookingId, b) {
   const sq = await one('SELECT * FROM smart_quotations WHERE booking_id = :b AND transporter_id = :t', { b: bookingId, t: transporterId }); if (!sq) return;
-  const total = r2(Number(sq.amount) + ctx.additional); const version = sq.submitted_at ? Number(sq.version || 1) + 1 : 1;
+  const total = r2(Number(sq.amount) + ctx.loading + ctx.unloading + ctx.additional); const version = sq.submitted_at ? Number(sq.version || 1) + 1 : 1;
   const ZN = require('../support/Zone'); const bkc = await one('SELECT currency FROM bookings WHERE id = :b', { b: bookingId }); const epAt = ZN.parseLocal(b.earliest_pickup_at, bkc && bkc.currency);   // one instant: a naive "2026-12-25 08:00" is the booking market's local time
   const upd = { bid: ctx.bid.id, ad: ctx.additional, tot: total, ep: epAt, dh: ctx.delivery_hours, vd: b.vehicle_details ? String(b.vehicle_details).slice(0, 255) : null, vc: b.vehicle_capacity != null && b.vehicle_capacity !== '' ? String(b.vehicle_capacity).slice(0, 40) : null, cm: b.comments ? String(b.comments).slice(0, 500) : (b.terms ? String(b.terms).slice(0, 500) : null), v: version, n: now(), id: sq.id };
   const hasCap = await hasCapacityCol();
+  await run('UPDATE smart_quotations SET loading_charges = :l, unloading_charges = :u WHERE id = :id', { l: ctx.loading, u: ctx.unloading, id: sq.id });
   await run(`UPDATE smart_quotations SET bid_id = :bid, additional_charges = :ad, total = :tot, earliest_pickup_at = :ep, delivery_hours = :dh, vehicle_details = :vd,${hasCap ? ' vehicle_capacity = :vc,' : ''} comments = :cm, version = :v, submitted_at = :n, updated_at = :n WHERE id = :id`, upd);
   await run('INSERT INTO smart_quotation_versions (quotation_id, version, amount, additional_charges, total, snapshot, created_at, updated_at) VALUES (:q,:v,:a,:ad,:t,:s,:n,:n)', { q: sq.id, v: version, a: sq.amount, ad: ctx.additional, t: total, s: JSON.stringify({ vehicle_capacity: b.vehicle_capacity != null && b.vehicle_capacity !== '' ? String(b.vehicle_capacity).slice(0, 40) : null, vehicle_details: b.vehicle_details || null, earliest_pickup_at: epAt ? epAt.toISOString() : null, delivery_hours: ctx.delivery_hours, comments: b.comments || null }), n: now() });
   const tr = await one('SELECT name FROM transporters WHERE id = :i', { i: transporterId });
   await hist(bookingId, version > 1 ? 'Transporter quotation revised' : 'Transporter quotation submitted', null, null, `${(tr && tr.name) || 'Transporter #' + transporterId}: v${version}, total ${total}`, null);
+  if ((await cfg()).customer_select) SA.tellCustomer(bookingId, 'QUOTATION_RECEIVED', 'New transporter quotation', 'A transporter quoted for booking {n}. Open the app to compare quotations.');
   await SA.notifyAdmins('New transporter quotation', `${(tr && tr.name) || 'A transporter'} ${version > 1 ? 'revised' : 'submitted'} a quotation (${total}). [q${sq.id}v${version}]`, bookingId);
 }
 /** Which quotation revision an admin alert is about: the [q<id>v<n>] marker in its text, else the revision of that booking saved closest in time to the alert (alerts raised before the marker existed). */
@@ -301,7 +307,7 @@ async function bidInfoFor(transporterId, bookingId) {
 async function comparison(bidId) {
   const capSel = (await hasCapacityCol()) ? 'sq.vehicle_capacity,' : 'NULL AS vehicle_capacity,';
   await expireBids(); const bid = await bidRow(bidId); const cq = await customerAcceptance(bid.booking_id);
-  const rows = await q(`SELECT sq.id, sq.transporter_id, sq.status, sq.amount, COALESCE(sq.additional_charges, 0) additional_charges, COALESCE(sq.total, sq.amount + COALESCE(sq.additional_charges, 0)) grand_total, sq.currency, sq.eta_days, sq.delivery_hours, sq.earliest_pickup_at, sq.vehicle_details, ${capSel} COALESCE(sq.comments, sq.terms) comments, sq.version, COALESCE(sq.submitted_at, sq.created_at) submitted_at,
+  const rows = await q(`SELECT sq.id, sq.transporter_id, sq.status, sq.amount, COALESCE(sq.loading_charges, 0) loading_charges, COALESCE(sq.unloading_charges, 0) unloading_charges, COALESCE(sq.additional_charges, 0) additional_charges, COALESCE(sq.total, sq.amount + COALESCE(sq.additional_charges, 0)) grand_total, sq.currency, sq.eta_days, sq.delivery_hours, sq.earliest_pickup_at, sq.vehicle_details, ${capSel} COALESCE(sq.comments, sq.terms) comments, sq.version, COALESCE(sq.submitted_at, sq.created_at) submitted_at,
       t.name transporter_name, t.rating, t.status transporter_status, t.kyc_status,
       (SELECT r.distance_km FROM booking_distribution_recipients r WHERE r.booking_id = sq.booking_id AND r.transporter_id = sq.transporter_id AND r.eligible = :y ORDER BY r.id DESC LIMIT 1) distance_km,
       (SELECT COUNT(*) FROM booking_offers o WHERE o.transporter_id = sq.transporter_id AND o.booking_status = 'COMPLETED') completed_jobs
@@ -352,16 +358,19 @@ async function select(bidId, b, ctx) {
   }
   // revalidate bid, booking, customer acceptance, transporter and vehicle availability
   const bk = await SA.bookingOf(bid.booking_id); if (/^cancel/i.test(String(bk.status || ''))) throw err(409, 'The booking is cancelled.');
-  const cq = await customerAcceptance(bid.booking_id); if (!cq.accepted) throw err(409, 'The customer quotation is no longer accepted.');
+  const conf = await cfg(); const cq = await customerAcceptance(bid.booking_id); const direct = conf.customer_select && !cq.accepted;   // direct = the accepted transporter quotation IS the customer fare
+  if (!cq.accepted && !direct) throw err(409, 'The customer quotation is no longer accepted.');
+  const override = String(b.override_reason || b.exception_reason || b.note || '').trim();
+  if (direct && !(ctx && ctx.customer) && !override) throw err(422, 'The customer selects the transporter. An admin override needs a reason.', { override_reason: 'Required.' });
   const off0 = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bid.booking_id }); if (off0 && Number(off0.transporter_id) > 0) throw err(409, 'A transporter is already assigned to this booking.');
   const tr = await one('SELECT * FROM transporters WHERE id = :i AND deleted_at IS NULL', { i: sq.transporter_id });
   if (!tr || tr.status !== 'Active' || (tr.kyc_status && tr.kyc_status !== 'Approved')) throw err(409, 'This transporter is no longer active and verified.');
   const why = await SA.vehicleGate(tr.id, vehicleReq(bid, bk)); if (why) throw err(409, `This transporter no longer has a suitable available vehicle (${why.replace(/_/g, ' ')}).`);
-  const payout = r2(Number(sq.total == null ? Number(sq.amount) + Number(sq.additional_charges || 0) : sq.total)); const price = r2(Number(cq.quotation.amount));
-  const pr = await one('SELECT tax_rate, currency FROM booking_pricing WHERE booking_id = :b AND is_current = :c', { b: bid.booking_id, c: true }); const rate = pr ? Number(pr.tax_rate || 0) : 0; const tax = rate > 0 ? r2(price - price / (1 + rate / 100)) : 0;
+  const payout = r2(Number(sq.total == null ? Number(sq.amount) + Number(sq.additional_charges || 0) : sq.total)); const price = direct ? payout : r2(Number(cq.quotation.amount));
+  const pr = await one('SELECT tax_rate, currency FROM booking_pricing WHERE booking_id = :b AND is_current = :c', { b: bid.booking_id, c: true }); const rate = !direct && pr ? Number(pr.tax_rate || 0) : 0; const tax = rate > 0 ? r2(price - price / (1 + rate / 100)) : 0;
   const net = price - tax; const margin = r2(net - payout); const mpct = net > 0 ? r2((margin / net) * 100) : 0; const cf = await SA.settings();
-  const below = margin < 0 || mpct < cf.min_margin_pct; if (below && !String(b.exception_reason || '').trim()) throw err(422, 'This transporter cost is above the customer price net of tax (or under the minimum margin). Record an authorised exception reason to select it.', { exception_reason: 'Exception reason required.' });
-  const policy = cf.payment_policy === 'ADVANCE' ? 'ADVANCE' : 'FULL'; const advance = policy === 'ADVANCE' ? r2((price * cf.advance_pct) / 100) : 0; const cur = String(sq.currency || (pr && pr.currency) || bk.currency || 'XAF').toUpperCase().slice(0, 3);
+  const below = !direct && (margin < 0 || mpct < cf.min_margin_pct); if (below && !String(b.exception_reason || '').trim()) throw err(422, 'This transporter cost is above the customer price net of tax (or under the minimum margin). Record an authorised exception reason to select it.', { exception_reason: 'Exception reason required.' });
+  const policy = !direct && cf.payment_policy === 'ADVANCE' ? 'ADVANCE' : 'FULL'; const advance = policy === 'ADVANCE' ? r2((price * cf.advance_pct) / 100) : 0; const cur = String(sq.currency || (pr && pr.currency) || bk.currency || 'XAF').toUpperCase().slice(0, 3);
   const w = who(ctx); const revTag = rev ? `Revision v${rev.version} selected (total ${payout})` : null; const note = [b.note ? String(b.note) : null, revTag].filter(Boolean).join(' - ').slice(0, 255) || null; const t0 = now(); const hasCap = rev ? await hasCapacityCol() : false;
   await sequelize.transaction(async (t) => {
     const n = await guarded("UPDATE transporter_bids SET status = 'TRANSPORTER_SELECTED', selected_quotation_id = :q, selected_transporter_id = :tr, selected_at = :n, selected_by = :u, selection_note = :no, closed_at = COALESCE(closed_at, :n), updated_at = :n WHERE id = :id AND status IN ('BID_OPEN','BID_CLOSED')", { q: qid, tr: sq.transporter_id, n: t0, u: w.id, no: note, id: bid.id }, t);
@@ -373,8 +382,13 @@ async function select(bidId, b, ctx) {
       await run(`UPDATE smart_quotations SET amount = :a, additional_charges = :ad, total = :tot, vehicle_details = :vd, earliest_pickup_at = :ep, delivery_hours = :dh, comments = :cm,${hasCap ? ' vehicle_capacity = :vc,' : ''} updated_at = :n WHERE id = :id`, patch, t);
     }
     const vals = { b: bid.booking_id, q: qid, t: sq.transporter_id, p: price, po: payout, tx: tax, ma: margin, mp: mpct, ex: below ? String(b.exception_reason).slice(0, 255) : null, pol: policy, adv: advance, u: w.id, n: t0, cu: cur, no: note };
+    if (direct) { const s = await require('./Earnings').snapshot(bid.booking_id, sq.transporter_id, qid, price, cur, t); vals.po = s.net; vals.ma = s.commission; vals.mp = s.percent; }
     if (off0) await run("UPDATE booking_offers SET quotation_id = :q, transporter_id = :t, customer_price = :p, transporter_payout = :po, tax_amount = :tx, margin_amount = :ma, margin_pct = :mp, exception_reason = :ex, payment_policy = :pol, advance_amount = :adv, approved_by = :u, currency = :cu, valid_until = NULL, customer_status = 'ACCEPTED', booking_status = 'TRANSPORTER_ASSIGNED', accepted_at = COALESCE(accepted_at, :n), transporter_accepted_at = :n, acceptance_source = 'admin_bid', acceptance_note = :no, vehicle_id = NULL, driver_id = NULL, updated_at = :n WHERE booking_id = :b", vals, t);
     else await run("INSERT INTO booking_offers (booking_id, quotation_id, transporter_id, customer_price, transporter_payout, tax_amount, margin_amount, margin_pct, exception_reason, payment_policy, advance_amount, approved_by, currency, customer_status, booking_status, accepted_at, transporter_accepted_at, acceptance_source, acceptance_note, created_at, updated_at) VALUES (:b,:q,:t,:p,:po,:tx,:ma,:mp,:ex,:pol,:adv,:u,:cu,'ACCEPTED','TRANSPORTER_ASSIGNED',:n,:n,'admin_bid',:no,:n,:n)", vals, t);
+    if (direct) {
+      await run("UPDATE booking_offers SET booking_status = 'WAITING_FOR_PAYMENT', customer_status = 'ACCEPTED', partner_confirmed_at = NULL, transporter_accepted_at = NULL, acceptance_source = :src WHERE booking_id = :b", { src: ctx && ctx.customer ? 'customer' : 'admin_override', b: bid.booking_id }, t);
+      await run("UPDATE bookings SET amount = :a, currency = :c, status = 'Approved', updated_at = :n WHERE id = :b", { a: price, c: cur, n: t0, b: bid.booking_id }, t);
+    }
     await run("UPDATE booking_distribution_recipients SET status = 'ACCEPTED', updated_at = :n WHERE booking_id = :b AND transporter_id = :t AND eligible = :y AND status NOT IN ('CANCELLED','EXPIRED')", { n: t0, b: bid.booking_id, t: sq.transporter_id, y: true }, t);
     await SA.closeOthers(bid.booking_id, sq.transporter_id, t);
     await run('INSERT INTO pricing_audit_logs (booking_id, action, old_price, new_price, old_payout, new_payout, reason, admin_id, created_at, updated_at) VALUES (:b,:a,NULL,:p,NULL,:po,:r,:u,:n,:n)', { b: bid.booking_id, a: 'bid_selected', p: price, po: payout, r: note || (below ? String(b.exception_reason).slice(0, 255) : null), u: w.id, n: t0 }, t);
@@ -382,7 +396,7 @@ async function select(bidId, b, ctx) {
     await hist(bid.booking_id, 'Transporter assigned to booking', 'TRANSPORTER_SELECTED', 'TRANSPORTER_ASSIGNED', tr.name, ctx, t);
   });
   let assigned = null; try { assigned = await require('./Dispatch').autoAssignForBooking(bid.booking_id, {}); } catch (e) { console.error('[bidding] dispatch auto-assign failed:', e && e.message); }
-  SA.notifyPartner(sq.transporter_id, 'Your quotation was selected', `Your quotation for booking ${bk.number} (${bk.origin} to ${bk.destination}) was selected${rev ? ` at your revision v${rev.version} price (total ${payout})` : ''}. Assign a vehicle and driver in the app.`, { notification_type: 'quotation_selected', booking_id: bid.booking_id });
+  SA.notifyPartner(sq.transporter_id, 'Your quotation was selected', `Your quotation for booking ${bk.number} (${bk.origin} to ${bk.destination}) was selected${rev ? ` at your revision v${rev.version} price (total ${payout})` : ''}. ${direct ? 'Confirm or reject the assignment in the app.' : 'Assign a vehicle and driver in the app.'}`, { notification_type: 'quotation_selected', booking_id: bid.booking_id });
   for (const x of await q("SELECT DISTINCT transporter_id FROM smart_quotations WHERE bid_id = :i AND status = 'NOT_SELECTED'", { i: bid.id })) SA.notifyPartner(x.transporter_id, 'Quotation not selected', `Another quotation was chosen for booking ${bk.number}.`, { notification_type: 'quotation_rejected', booking_id: bid.booking_id });
   SA.tellCustomer(bid.booking_id, 'TRANSPORTER_ASSIGNED', 'Transporter assigned', 'A transporter has been assigned to booking {n}.');
   await SA.notifyAdmins('Transporter assigned', `${tr.name} was selected and assigned to booking ${bk.number}.`, bid.booking_id);
@@ -393,11 +407,13 @@ async function rebid(bookingId, b, ctx) {
   const reason = String((b || {}).reason || '').trim(); if (!reason) throw err(422, 'A reason is required.', { reason: 'Required.' });
   const bid = await latestBid(bookingId); if (!bid || bid.status !== BID.SELECTED) throw err(409, 'There is no assigned bid to re-bid.');
   const off = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!off || !['TRANSPORTER_ASSIGNED', 'WAITING_FOR_PAYMENT', 'CONFIRMED', 'VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED'].includes(off.booking_status)) throw err(409, `The trip is already ${off ? off.booking_status : 'unassigned'}; it can no longer be re-bid. Use Reassign instead.`);
-  const prev = Number(off.transporter_id);
+  const prev = Number(off.transporter_id); const E = require('./Earnings'); const flow = !!(await E.snapshotOf(bookingId));
+  if (flow && Number(off.paid_amount) > 0) throw err(409, 'The customer has already paid. Refund the payment and cancel the booking instead of re-bidding.');
   await sequelize.transaction(async (t) => {
     const n = await guarded("UPDATE transporter_bids SET status = 'BID_CANCELLED', closed_at = :n, selection_note = :r, updated_at = :n WHERE id = :id AND status = 'TRANSPORTER_SELECTED'", { n: now(), r: reason.slice(0, 255), id: bid.id }, t); if (!n) throw err(409, 'The bid changed. Reload and retry.');
     await run("UPDATE smart_quotations SET status = 'WITHDRAWN', updated_at = :n WHERE bid_id = :i AND status = 'SELECTED'", { n: now(), i: bid.id }, t);
     await run("UPDATE booking_offers SET transporter_id = 0, vehicle_id = NULL, driver_id = NULL, quotation_id = NULL, transporter_payout = 0, margin_amount = 0, margin_pct = 0, customer_status = 'NONE', booking_status = 'WAITING_FOR_QUOTATIONS', acceptance_source = NULL, transporter_accepted_at = NULL, updated_at = :n WHERE booking_id = :b", { n: now(), b: bookingId }, t);
+    if (flow) { await E.voidSnapshot(bookingId, t); await run("UPDATE bookings SET amount = 0, status = 'Submitted', updated_at = :n WHERE id = :b", { n: now(), b: bookingId }, t); }
     await hist(bookingId, 'Re-bid requested', 'TRANSPORTER_ASSIGNED', 'BID_CANCELLED', reason, ctx, t);
   });
   const bk = await SA.bookingOf(bookingId); SA.notifyPartner(prev, 'Assignment released', `Booking ${bk.number} was released from your assignment.`, { notification_type: 'booking_reassigned', booking_id: bookingId });
@@ -411,4 +427,77 @@ async function list(f) {
 async function detail(bidId) { return { bid: await bidRow(bidId), ...(await comparison(bidId)), distribution: await SA.distributionOf((await bidRow(bidId)).booking_id) }; }
 async function history(bookingId) { return q("SELECT id, action, from_status, to_status, remarks, user_name, user_role, created_at FROM booking_status_history WHERE booking_id = :b AND kind = 'bid' ORDER BY id", { b: bookingId }); }
 
-module.exports = { revisionFor, alertStatus, BID, TRANSITIONS, isRequired, cfg, saveConfig, customerAcceptance, customerQuotations, lifecycle, bookingState, createBid, publish, cancelBid, onBookingCancelled, expireBids, preSubmit, postSubmit, preWithdraw, bidInfoFor, comparison, select, rebid, list, detail, history, latestBid };
+// ── customer-driven flow
+/** Domestic goods transport goes straight to transporter bidding; parcel, warehousing, international and cross-border keep their own pricing. */
+async function usesCustomerSelection(svc, crossBorder) {
+  if (!svc || crossBorder || svc.group === 'international' || ['parcel_express', 'express_courier', 'warehousing'].includes(svc.id)) return false;
+  return (await cfg()).customer_select;
+}
+/** After a booking is created: publish the bid to eligible transporters (default 90 km). Never fails the booking. */
+async function autoPublish(bookingId) {
+  try {
+    const bid = await createBid(bookingId, { publish: true }, null);
+    if (bid && bid.zero_matches) SA.tellCustomer(bookingId, 'NO_TRANSPORTER', 'No transporter found yet', 'No transporter is available near the pickup of booking {n} yet. Our team has been informed.');
+  } catch (e) {
+    console.error('[bidding] auto publish failed', bookingId, e.message);
+    await SA.notifyAdmins('Transporter discovery failed', e.message, bookingId);
+    SA.tellCustomer(bookingId, 'NO_TRANSPORTER', 'Searching for transporters', 'We could not start the transporter search for booking {n}. Our team has been informed.');
+  }
+}
+async function ownBooking(bookingId, customerId) { const bk = await SA.bookingOf(bookingId); if (String(bk.customer_id) !== String(customerId)) throw err(404, 'Booking not found.'); return bk; }
+const quoteExpired = (bid, hours) => !!(bid.quote_deadline && new Date(bid.quote_deadline).getTime() + hours * 3600000 < Date.now());   // selectable for one more bidding window after the deadline
+/** Customer comparison view: prices and services only; never commission, payout or margin. */
+async function customerQuotes(bookingId, customerId, sort) {
+  await ownBooking(bookingId, customerId); const bid = await latestBid(bookingId); const c = await cfg();
+  if (!bid) return { booking_id: Number(bookingId), status: 'SEARCHING_TRANSPORTERS', quotations: [] };
+  const cmp = await comparison(bid.id); const expired = quoteExpired(cmp.bid, c.quote_hours);
+  const list = cmp.quotations.filter((x) => [...LIVE_QUOTE, 'SELECTED'].includes(x.status)).map((x) => ({ quotation_id: x.id, transporter_name: x.transporter_name, verification: x.verification, rating: x.rating, completed_jobs: Number(x.completed_jobs), distance_km: x.distance_km,
+    vehicle_details: x.vehicle_details, vehicle_capacity: x.vehicle_capacity, transportation_charges: x.amount, loading_charges: Number(x.loading_charges), unloading_charges: Number(x.unloading_charges), additional_charges: x.additional_charges, total: x.total, currency: x.currency,
+    estimated_pickup_at: x.earliest_pickup_at, estimated_delivery_hours: x.delivery_hours, remarks: x.comments, submitted_at: x.submitted_at, selected: x.status === 'SELECTED', can_select: !expired && ['BID_OPEN', 'BID_CLOSED'].includes(cmp.bid.status) }));
+  const by = { rating: (a, b) => (b.rating || 0) - (a.rating || 0), delivery: (a, b) => (a.estimated_delivery_hours ?? 1e9) - (b.estimated_delivery_hours ?? 1e9), price: (a, b) => a.total - b.total }[sort] || ((a, b) => a.total - b.total);
+  return { booking_id: Number(bookingId), status: cmp.bid.status, quote_deadline: cmp.bid.quote_deadline, expired, quotations: list.sort(by) };
+}
+async function customerSelect(bookingId, customerId, quotationId, ctx) {
+  await ownBooking(bookingId, customerId); const c = await cfg(); const bid = await latestBid(bookingId);
+  if (!c.customer_select || !bid || (await customerAcceptance(bookingId)).accepted) throw err(409, 'There are no transporter quotations to choose from on this booking.');
+  if (bid.status !== BID.SELECTED && quoteExpired(bid, c.quote_hours)) throw err(409, 'These quotations have expired.');
+  await select(bid.id, { quotation_id: quotationId }, { ...ctx, customer: true });
+  const s = await require('./Earnings').snapshotOf(bookingId);
+  return { booking_id: Number(bookingId), quotation_id: Number(quotationId), fare: s ? Number(s.fare) : null, currency: s ? s.currency : null, next_step: 'Wait for the transporter to confirm, then pay.' };
+}
+async function flowOffer(transporterId, bookingId) {
+  const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId });
+  if (!o || String(o.transporter_id) !== String(transporterId) || !(await require('./Earnings').snapshotOf(bookingId))) throw err(404, 'Booking not found.');
+  return o;
+}
+async function confirmAssignment(transporterId, bookingId) {
+  const o = await flowOffer(transporterId, bookingId);
+  if (!o.partner_confirmed_at) {
+    await run('UPDATE booking_offers SET partner_confirmed_at = :n, transporter_accepted_at = :n, updated_at = :n WHERE booking_id = :b', { n: now(), b: bookingId });
+    await hist(bookingId, 'Transporter confirmed the assignment', null, null, null, null);
+    SA.tellCustomer(bookingId, 'WAITING_FOR_PAYMENT', 'Transporter confirmed', 'Your transporter confirmed booking {n}. Please pay to continue.');
+    await SA.notifyAdmins('Transporter confirmed', 'The selected transporter confirmed availability.', bookingId);
+  }
+  return { booking_id: Number(bookingId), confirmed: true };
+}
+/** Transporter cannot take the job (before payment): the other quotations become selectable again; nobody is picked automatically. */
+async function rejectAssignment(transporterId, bookingId, reason) {
+  const o = await flowOffer(transporterId, bookingId); reason = String(reason || '').trim(); if (!reason) throw err(422, 'A reason is required.', { reason: 'Required.' });
+  if (Number(o.paid_amount) > 0) throw err(409, 'The customer has already paid. Contact ASHIA support.');
+  const bid = await latestBid(bookingId);
+  await sequelize.transaction(async (t) => {
+    const n = await guarded("UPDATE transporter_bids SET status = 'BID_CLOSED', selected_quotation_id = NULL, selected_transporter_id = NULL, selected_at = NULL, updated_at = :n WHERE id = :id AND status = 'TRANSPORTER_SELECTED'", { n: now(), id: bid.id }, t);
+    if (!n) throw err(409, 'The booking changed. Reload and retry.');
+    await run("UPDATE smart_quotations SET status = 'WITHDRAWN', updated_at = :n WHERE bid_id = :i AND transporter_id = :t", { n: now(), i: bid.id, t: transporterId }, t);
+    await run("UPDATE smart_quotations SET status = 'SUBMITTED', updated_at = :n WHERE bid_id = :i AND status = 'NOT_SELECTED'", { n: now(), i: bid.id }, t);
+    await run("UPDATE booking_offers SET transporter_id = 0, vehicle_id = NULL, driver_id = NULL, quotation_id = NULL, transporter_payout = 0, margin_amount = 0, margin_pct = 0, customer_status = 'NONE', booking_status = 'WAITING_FOR_QUOTATIONS', acceptance_source = NULL, transporter_accepted_at = NULL, partner_confirmed_at = NULL, updated_at = :n WHERE booking_id = :b", { n: now(), b: bookingId }, t);
+    await run("UPDATE bookings SET amount = 0, status = 'Submitted', updated_at = :n WHERE id = :b", { n: now(), b: bookingId }, t);
+    await require('./Earnings').voidSnapshot(bookingId, t);
+    await hist(bookingId, 'Transporter rejected the assignment', 'TRANSPORTER_SELECTED', 'BID_CLOSED', reason, null, t);
+  });
+  SA.tellCustomer(bookingId, 'TRANSPORTER_REJECTED', 'Transporter unavailable', 'The transporter you chose cannot take booking {n}. Please choose another quotation.');
+  await SA.notifyAdmins('Transporter rejected the assignment', reason, bookingId);
+  return { booking_id: Number(bookingId), rejected: true };
+}
+
+module.exports = { usesCustomerSelection, autoPublish, customerQuotes, customerSelect, confirmAssignment, rejectAssignment, revisionFor, alertStatus, BID, TRANSITIONS, isRequired, cfg, saveConfig, customerAcceptance, customerQuotations, lifecycle, bookingState, createBid, publish, cancelBid, onBookingCancelled, expireBids, preSubmit, postSubmit, preWithdraw, bidInfoFor, comparison, select, rebid, list, detail, history, latestBid };

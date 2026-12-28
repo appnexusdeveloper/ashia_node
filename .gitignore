@@ -17,3 +17,6 @@ Thumbs.db
 # Push service-account keys must never be committed
 *service-account*.json
 *firebase-adminsdk*.json
+
+# Old phone values saved by scripts/normalize-customer-phones.js --apply
+database/phone-backup-*.json

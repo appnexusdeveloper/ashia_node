@@ -1,0 +1,24 @@
+<% layout('layouts/admin') %>
+<% section('title', 'Commission & Earnings') %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)">Commission, Earnings &amp; Withdrawals</b></div>
+<div class="page-head"><div><h1>Commission, Earnings &amp; Withdrawals</h1><p>Customer payments are not ASHIA revenue: commission, transporter liabilities and gateway balance are shown separately.</p></div><a class="btn" href="/admin/earnings-api/report.csv">Export report</a></div>
+<div id="mf-msg" class="muted" style="margin-bottom:8px"></div>
+<div class="card"><div class="card-h"><h3>Financial summary</h3></div><div class="card-b">
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"><label>From <input id="mf-from" type="date"></label><label>To <input id="mf-to" type="date"></label><button class="btn primary" id="mf-go" type="button">Apply</button></div>
+  <table class="tbl" style="width:100%"><thead id="mf-sh"></thead><tbody id="mf-sum"></tbody></table>
+</div></div>
+<div class="card" style="margin-top:14px"><div class="card-h"><h3>Commission rates</h3></div><div class="card-b">
+  <p class="muted">Priority: booking rate, then transporter rate, then default. Changes never alter bookings already accepted. Customers cannot accept a quotation until a rate exists.</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px"><input id="c-pct" type="number" step="0.001" min="0" max="99" placeholder="Commission %"><input id="c-tr" type="number" placeholder="Transporter ID (optional)"><input id="c-bk" type="number" placeholder="Booking ID (optional)"><label>From <input id="c-from" type="date"></label><label>To <input id="c-to" type="date"></label><input id="c-note" placeholder="Note"><button class="btn primary" id="c-add" type="button">Save rate</button></div>
+  <table class="tbl" style="width:100%"><thead><tr><th>Rate</th><th>Applies to</th><th>From</th><th>To</th><th>Note</th></tr></thead><tbody id="c-rows"></tbody></table>
+</div></div>
+<div class="card" style="margin-top:14px"><div class="card-h"><h3>Withdrawal requests</h3></div><div class="card-b">
+  <table class="tbl" style="width:100%"><thead><tr><th>#</th><th>Transporter</th><th>Amount</th><th>Account</th><th>Status</th><th>Reference / reason</th><th></th></tr></thead><tbody id="w-rows"></tbody></table>
+</div></div>
+<div class="card" style="margin-top:14px"><div class="card-h"><h3>Booking commission &amp; settlement</h3></div><div class="card-b">
+  <table class="tbl" style="width:100%"><thead><tr><th>Booking</th><th>Customer fare</th><th>Commission</th><th>Transporter net</th><th>Payment</th><th>Settlement</th><th></th></tr></thead><tbody id="b-rows"></tbody></table>
+</div></div>
+<div id="mf-root" data-token="<%= csrf_token() %>" hidden></div>
+<script src="/wallets/marketplace-finance.js?v=1"></script>
+<% __output = end(__output) %>

@@ -23,7 +23,9 @@ function validate(rules) {
   if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
 }
 
-const publicUser = (u) => ({ country_code: require('../../support/CurrencyRule').userCountry(u), id: u.id, name: u.name, phone: u.phone || null, email: u.email || null, role: u.role, partner_id: u.partner_id == null ? null : u.partner_id, partner_status: u.partner_status || null, locale: u.locale || 'en', phone_verified: !!u.phone_verified_at });
+// A customer who signed up by phone has only an internal placeholder address: show it as "no e-mail".
+const customerEmail = (u) => (u.role === 'individual' && /@phone\.ashia\.local$/.test(u.email || '') ? null : u.email || null);
+const publicUser = (u) => ({ country_code: require('../../support/CurrencyRule').userCountry(u), id: u.id, name: u.name, phone: u.phone || null, email: customerEmail(u), role: u.role, partner_id: u.partner_id == null ? null : u.partner_id, partner_status: u.partner_status || null, locale: u.locale || 'en', phone_verified: !!u.phone_verified_at });
 
 async function findByLogin(login) {
   const l = str(login);
@@ -34,7 +36,11 @@ async function findByLogin(login) {
   const c = new Set([d]);
   for (let k = 1; k <= 3; k++) if (d.length - k >= 8 && d.slice(0, k) === d.slice(k, 2 * k)) c.add(d.slice(k));   // app sent the country code twice (e.g. +91 + 91XXXXXXXXXX)
   const list = [...c]; list.push(...list.map((x) => '+' + x));
-  return either({ phone: { [require('sequelize').Op.in]: list } });
+  const hit = await either({ phone: { [require('sequelize').Op.in]: list } });
+  if (hit) return hit;
+  // Stored numbers are E.164: a login typed without the country code is read as the default country's.
+  const PN = require('../../services/PhoneNumbers'); const e164 = PN.toE164(l, require('../../support/CurrencyRule').defaultCountry());
+  return e164 ? either({ phone: e164 }) : null;
 }
 
 const REFRESH_GRACE = new Map(); const REFRESH_GRACE_MS = Number(process.env.API_REFRESH_GRACE_SECONDS || 30) * 1000;
@@ -88,7 +94,8 @@ const C = {
     });
     if (b.phone_proof_token && normPhone(require('../../services/FirebasePhone').checkProof(b.phone_proof_token)) !== phone) throw new ApiError(422, 'The phone verification does not match this phone number.', { phone_proof_token: ['The phone verification does not match this phone number.'] });
     const dup = {};
-    if (await models.AppUser.findOne({ where: { phone } }) || await models.User.findOne({ where: { phone } })) dup.phone = ['The phone has already been taken.'];
+    const PN = require('../../services/PhoneNumbers');
+    if ((await PN.match('app_accounts', phone)).sure.length || await models.User.findOne({ where: { phone } })) dup.phone = ['The phone has already been taken.'];
     if (email && (await models.AppUser.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), email) }) || await models.User.findOne({ where: sequelize.where(sequelize.fn('lower', sequelize.col('email')), email) }))) dup.email = ['The email has already been taken.'];
     if (Object.keys(dup).length) throw new ApiError(422, 'The given data was invalid.', dup);
     const user = await models.AppUser.create({

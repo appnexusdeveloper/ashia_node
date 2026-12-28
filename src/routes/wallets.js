@@ -28,4 +28,24 @@ r.get('/admin/wallets-api/:type/:id', auth, view, typeOk, h(async (req) => { con
 r.get('/admin/wallets-api/:type/:id/transactions', auth, view, typeOk, h((req) => W.transactions(req.params.type, req.params.id, { page: req.query.page, per: req.query.per_page })));
 r.post('/admin/wallets/:type/:id/credit', auth, view, typeOk, h((req) => W.adminMove(req.params.type, req.params.id, 'credit', req.body || {}, req.user), 201));
 r.post('/admin/wallets/:type/:id/debit', auth, view, typeOk, h((req) => W.adminMove(req.params.type, req.params.id, 'debit', req.body || {}, req.user), 201));
+// Marketplace finance: commission, earnings ledger, refunds and withdrawals (changes: super admin / finance only, checked in the service).
+const E = require('../services/Earnings');
+const num = (req, res, next) => (/^\d+$/.test(req.params.id) ? next() : res.status(404).json({ success: false, message: 'Not found.' }));
+r.get('/admin/payments/marketplace-finance', auth, view, async (req, res) => {
+  const m = await Portal.module('payments'); const s = await Portal.screen('payments', 'marketplace-finance');
+  res.render('screens/marketplace-finance', { module: 'payments', mod: m, slug: 'marketplace-finance', screen: s, dash: null });
+});
+r.get('/admin/earnings-api/summary', auth, view, h((req) => E.summary(req.query)));
+r.get('/admin/earnings-api/commissions', auth, view, h(() => E.commissions()));
+r.post('/admin/earnings-api/commissions', auth, view, h((req) => E.setCommission(req.body || {}, req.user), 201));
+r.get('/admin/earnings-api/bookings', auth, view, h(() => E.bookingEarnings()));
+r.post('/admin/earnings-api/bookings/:id/refund', auth, view, num, h((req) => E.refund(req.params.id, req.body || {}, req.user), 201));
+r.get('/admin/earnings-api/transporters/:id', auth, view, num, h(async (req) => ({ ...(await E.wallet(req.params.id)), bookings: await E.bookingEarnings(req.params.id), withdrawals: await E.withdrawals(req.params.id) })));
+r.get('/admin/earnings-api/withdrawals', auth, view, h(() => E.withdrawals()));
+r.post('/admin/earnings-api/withdrawals/:id/:action', auth, view, num, h((req) => E.decideWithdrawal(req.params.id, req.params.action, req.body || {}, req.user)));
+r.get('/admin/earnings-api/report.csv', auth, view, async (req, res) => {
+  const cols = ['booking_number', 'customer_fare', 'commission_percent', 'commission', 'net_earnings', 'currency', 'payment_status', 'settlement_status'];
+  const cell = (v) => { let s = String(v == null ? '' : v); if (/^[=+\-@]/.test(s)) s = `'${s}`; return `"${s.replace(/"/g, '""')}"`; };
+  try { const rows = await E.bookingEarnings(); res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="commission-report.csv"' }); res.send([cols.join(','), ...rows.map((x) => cols.map((c) => cell(x[c])).join(','))].join('\n')); } catch (e) { console.error('[earnings] report', e); res.status(500).send('Could not build the report.'); }
+});
 module.exports = r;

@@ -96,6 +96,15 @@ class Billing {
       if (row && row.booking_id && sum > 0 && sum >= Number(inv.amount)) await sq.query("UPDATE bookings SET status = 'Confirmed', updated_at = :n WHERE id = :b AND status = 'Approved'", { replacements: { b: row.booking_id, n: new Date() }, transaction: t });
       if (row && row.booking_id && sum > 0 && sum >= Number(inv.amount)) await sq.query("UPDATE quotations SET status = 'Accepted', updated_at = :n WHERE booking_id = :b AND deleted_at IS NULL AND status IN ('Pending','Under Review','Approved','Quoted')", { replacements: { b: row.booking_id, n: new Date() } }).catch(() => {});   // a paid, confirmed booking never leaves its quote "Under review"
     } catch (e) { /* the booking link is optional */ }
+    const settle = () => Billing.recordMarketplacePayments(inv.id).catch((e) => console.error('[earnings] payment not recorded', inv.id, e.message));
+    if (t) t.afterCommit(settle); else await settle();
+  }
+
+  /** Customer-selected bookings: every successful payment (app, back office or bank transfer) reaches the marketplace ledger. Idempotent on the payment number. */
+  static async recordMarketplacePayments(invoiceId) {
+    const [x] = await models.sequelize.query('SELECT booking_id FROM invoices WHERE id = :i', { replacements: { i: invoiceId }, type: 'SELECT' });
+    if (!x || !x.booking_id || !(await require('./Earnings').snapshotOf(x.booking_id))) return;
+    for (const p of await models.Payment.findAll({ where: { invoice_id: invoiceId, status: 'Success' } })) await require('./SmartAlert').recordVerifiedPayment(x.booking_id, p.number, p.amount);
   }
 
   static fail(msg) { return k.fail(msg); }

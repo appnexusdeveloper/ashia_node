@@ -667,13 +667,14 @@ module.exports = { localize,
       if (!v.ok) throw new ApiError(422, 'The cross-border request is not valid for this corridor.', { cross_border: v.errors.map((e) => e.message) });
     }
     // Fixed server-calculated pricing -> normal flow. No usable tariff (manual pricing) -> the booking is created and a quote request is raised automatically.
+    const Bd = require('../../services/Bidding'); const direct = await Bd.usesCustomerSelection(CATALOGUE.find((s) => s.id === x.route.service), xb && xb.corridor_id);   // transporters quote; no tariff price, admin quote or approval
     let p = null; let manual = false;
-    try { if (QUOTE_ONLY[x.route.service]) throw new Error('quote only'); p = await localize(await draftPrice(x), x.route.currency); } catch (e) { p = null; manual = true; }   // no usable tariff for this route/class -> quote
+    try { if (direct) throw new Error('transporter bidding'); if (QUOTE_ONLY[x.route.service]) throw new Error('quote only'); p = await localize(await draftPrice(x), x.route.currency); } catch (e) { p = null; manual = true; }   // no usable tariff for this route/class -> quote
     if (p && !(Number.isFinite(p.total) && p.total > 0)) throw E('pricing.total', 'The configured tariff must produce a total greater than zero.');   // a misconfigured tariff is never silently quoted
     if (manual) p = { manual: true, total: 0, freight: 0, addons: [], currency: x.route.currency || CR.decide({ origin: x.route.origin, destination: x.route.destination }).currency, tariff_id: null };
     else { try { await require('../../services/CustomerMgmt').assertCanBook(c.id, p.total); } catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; } }
     const svc = CATALOGUE.find((s) => s.id === x.route.service);
-    const RPS = require('../../services/RoadPricing'); const snapId = String((req.body || {}).price_snapshot_id || '').trim(); let snap = null;
+    const RPS = require('../../services/RoadPricing'); const snapId = direct ? '' : String((req.body || {}).price_snapshot_id || '').trim(); let snap = null;
     if (snapId) { const chk = await RPS.check(snapId, c.id); if (chk.error) throw new ApiError(409, chk.message, { price_snapshot_id: [chk.message] }, chk.error); snap = chk.snapshot; }
     if (snap) await RPS.ensureSchema().catch((e) => console.error('[road-pricing] ensureSchema failed:', e.message));
     // Pricing-first workflow: the price the app showed was an ESTIMATE. Submitting never makes it the final price or raises an invoice: the booking becomes a quote request
@@ -692,11 +693,12 @@ module.exports = { localize,
     const { created, invoice } = submitted;
     if (invoice && invoice.created) await require('../../services/Notifier').notify(c.id, 'booking', 'Invoice ready', `Booking ${created.number}: invoice ${invoice.number} is ready for ${invoice.amount} ${invoice.currency}.`, { booking_id: created.id, invoice_id: invoice.id, invoice_number: invoice.number, screen: 'payment' });
     require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
-    require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
+    require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', direct ? `Booking ${created.number} was submitted. We are contacting nearby transporters.` : `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
     let quote = null;
-    if (manual) { quote = await require('./QuotePaymentController').createBookingQuote(c, created, x, svc, snap ? { estimate_ref: snap.reference } : null); require('../../services/Notifier').notify(c.id, 'quote', 'Quote requested', `Booking ${created.number} was received. Pricing is under review; your quotation will be sent soon.`, { booking_id: created.id, quote_id: quote.id }).catch(() => {}); }
+    if (direct) await Bd.autoPublish(created.id);
+    if (manual && !direct) { quote = await require('./QuotePaymentController').createBookingQuote(c, created, x, svc, snap ? { estimate_ref: snap.reference } : null); require('../../services/Notifier').notify(c.id, 'quote', 'Quote requested', `Booking ${created.number} was received. Pricing is under review; your quotation will be sent soon.`, { booking_id: created.id, quote_id: quote.id }).catch(() => {}); }
     const { created: _invoiceCreated, ...invoiceResponse } = invoice || {};
-    ok(res, { ...created, ...(invoice ? { payment_status: 'unpaid', invoice: invoiceResponse } : {}), requires_quote: manual, is_estimate: true, quote_id: quote ? quote.id : null, quote }, manual ? 'Booking submitted. A quote request was created and is under review.' : 'Booking submitted for approval.', 201);
+    ok(res, { ...created, ...(invoice ? { payment_status: 'unpaid', invoice: invoiceResponse } : {}), requires_quote: manual && !direct, ...(direct ? { booking_state: 'SEARCHING_TRANSPORTERS' } : {}), is_estimate: !direct, quote_id: quote ? quote.id : null, quote }, direct ? 'Booking submitted. Searching for transporters.' : manual ? 'Booking submitted. A quote request was created and is under review.' : 'Booking submitted for approval.', 201);
   }),
 };
 module.exports.price = price;

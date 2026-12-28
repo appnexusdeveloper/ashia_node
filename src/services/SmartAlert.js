@@ -429,6 +429,7 @@ async function reassignTransporter(bookingId, b, ctx) {
   const to = Number(b.transporter_id); const reason = String(b.reason || '').trim();
   if (!(to > 0) || !(await one('SELECT id FROM transporters WHERE id = :i AND deleted_at IS NULL', { i: to }))) throw err(422, 'Choose a transporter.', { transporter_id: 'Required.' });
   if (!reason) throw err(422, 'A reason is required to reassign.', { reason: 'Reason required.' });
+  if (await require('./Earnings').snapshotOf(bookingId)) throw err(409, 'This transporter was chosen by the customer. Use Re-bid (before payment) so the customer can choose again.');
   const i = tripIdx(off.booking_status); if (i >= TRIP.indexOf('PICKED_UP') || ['CANCELLED', 'DELIVERED', 'COMPLETED'].includes(off.booking_status)) throw err(409, `The trip has started (${off.booking_status}); it can no longer be reassigned.`);
   const from = off.transporter_id; await sequelize.transaction(async (t) => {
     await run("UPDATE booking_offers SET transporter_id = :t, vehicle_id = NULL, driver_id = NULL, quotation_id = NULL, transporter_accepted_at = :n, acceptance_source = 'admin_override', acceptance_note = :no, updated_at = :n WHERE booking_id = :b", { t: to, n: now(), no: reason.slice(0, 255), b: bookingId }, t);
@@ -621,7 +622,8 @@ async function paymentStatus(bookingId, customerId) {
 async function recordVerifiedPayment(bookingId, gatewayRef, amount) {
   const ref = String(gatewayRef || '').trim(); const amt = num(amount); if (!ref) throw err(422, 'gateway_ref required.'); if (!(amt > 0)) throw err(422, 'Invalid amount.');
   const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o || o.customer_status !== 'ACCEPTED') throw err(409, 'The customer has not accepted an offer for this booking.');
-  if (await one('SELECT id FROM offer_payments WHERE gateway_ref = :r', { r: ref })) return { duplicate: true, ...(await paymentStatus(bookingId)) };
+  const seen = await one('SELECT booking_id, amount, status FROM offer_payments WHERE gateway_ref = :r', { r: ref });
+  if (seen) { if (seen.status === 'VERIFIED') await require('./Earnings').onPayment(seen.booking_id, ref, seen.amount); return { duplicate: true, ...(await paymentStatus(bookingId)) }; }   // a repeat also repairs a missed ledger entry
   const paid = r2(Number(o.paid_amount) + amt); const total = Number(o.customer_price);
   const status = paid >= total ? 'FULLY_PAID' : o.payment_policy === 'ADVANCE' && paid >= Number(o.advance_amount) ? 'ADVANCE_PAID' : 'PARTIALLY_PAID';
   const gateOk = o.payment_policy === 'ADVANCE' ? paid >= Number(o.advance_amount) : paid >= total;
@@ -629,6 +631,7 @@ async function recordVerifiedPayment(bookingId, gatewayRef, amount) {
     await run("INSERT INTO offer_payments (booking_id, gateway_ref, amount, status, created_at, updated_at) VALUES (:b,:r,:a,'VERIFIED',:n,:n)", { b: bookingId, r: ref, a: amt, n: now() }, t);
     await run('UPDATE booking_offers SET paid_amount = :p, payment_status = :s, booking_status = :bs, updated_at = :n WHERE booking_id = :b', { p: paid, s: status, bs: gateOk && ['WAITING_FOR_PAYMENT', 'WAITING_FOR_CUSTOMER_ACCEPTANCE', 'CONFIRMED'].includes(o.booking_status) ? 'CONFIRMED' : o.booking_status, n: now(), b: bookingId }, t);
   });
+  await require('./Earnings').onPayment(bookingId, ref, amt);
   if (gateOk) await syncQuoteStatus(bookingId, 'Accepted');
   tellCustomer(bookingId, status, 'Payment verified', `We received your payment for booking {n}.`);
   if (gateOk && o.booking_status !== 'CONFIRMED') tellCustomer(bookingId, 'CONFIRMED', 'Booking confirmed', 'Booking {n} is confirmed.');
@@ -909,6 +912,7 @@ async function setPayout(bookingId, b, ctx) {
   b = b || {}; const uid = ctx && ctx.user ? ctx.user.id : null;
   const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o || !(Number(o.transporter_id) > 0)) throw err(404, 'This booking has no awarded transporter yet.');
   if (['PAID', 'SETTLED'].includes(String(o.payout_status || '').toUpperCase())) throw err(409, 'The payout is already paid and can no longer be edited.');
+  if (await require('./Earnings').snapshotOf(bookingId)) throw err(409, 'This payout comes from the commission calculation and cannot be edited.');
   const payout = num(b.transporter_payout); if (!(payout > 0)) throw err(422, 'Transporter payout must be greater than zero.', { transporter_payout: 'Enter an amount greater than zero.' });
   const price = Number(o.customer_price);
   if (payout >= price && !(b.confirm_payout_above_price === true || b.confirm_payout_above_price === 'true')) { const e = err(409, `The payout (${payout}) is at or above the customer price (${price}). Confirm to save it anyway.`, { transporter_payout: 'At or above the customer price.' }); e.code = 'PAYOUT_NOT_BELOW_PRICE'; throw e; }
@@ -923,6 +927,18 @@ async function payoutAction(bookingId, action, b) {
   const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o) throw err(404, 'No offer for this booking.');
   const cur = o.payout_status; const set = (s, extra) => run(`UPDATE booking_offers SET payout_status = :s, ${extra || ''} updated_at = :n WHERE booking_id = :b`, { s, n: now(), b: bookingId });
   const bad = () => { throw err(409, `Cannot ${action} a payout that is ${cur}.`); };
+  const E = require('./Earnings');
+  if (await E.snapshotOf(bookingId)) {   // customer-selected booking: delivery verification releases the ledger balance; money leaves only through withdrawals
+    if (['initiate', 'mark_paid', 'mark_failed'].includes(action)) throw err(409, 'This booking is settled through the transporter wallet: process the withdrawal request instead.');
+    if (action === 'hold' && (await E.isReleased(bookingId))) throw err(409, 'Earnings are already released to the transporter.');
+    if (action === 'verify_delivery') {
+      if (!['DELIVERED', 'COMPLETED'].includes(o.booking_status)) throw err(409, 'Delivery proof must be submitted first.'); if (cur === 'ON_HOLD') bad();
+      if (o.payment_status !== 'FULLY_PAID' && o.payment_status !== 'PARTIALLY_REFUNDED') throw err(409, 'The customer has not paid this booking in full.');
+      await E.release(bookingId);
+      await run("UPDATE booking_offers SET booking_status = 'COMPLETED', payout_status = 'ELIGIBLE', updated_at = :n WHERE booking_id = :b", { n: now(), b: bookingId });
+      return adminOffer(bookingId);
+    }
+  }
   if (action === 'verify_delivery') { if (o.booking_status !== 'DELIVERED') throw err(409, 'Delivery proof must be submitted first.'); if (cur === 'ON_HOLD') bad(); await run("UPDATE booking_offers SET booking_status = 'COMPLETED', payout_status = 'ELIGIBLE', updated_at = :n WHERE booking_id = :b", { n: now(), b: bookingId }); }
   else if (action === 'hold') { if (cur === 'PAID') bad(); await run("UPDATE booking_offers SET payout_status = 'ON_HOLD', hold_reason = :hr, updated_at = :n WHERE booking_id = :b", { hr: b && b.reason ? String(b.reason).slice(0, 255) : null, n: now(), b: bookingId }); }
   else if (action === 'release_hold') { if (cur !== 'ON_HOLD') bad(); await set(o.booking_status === 'COMPLETED' ? 'ELIGIBLE' : 'PENDING', 'hold_reason = NULL,'); }

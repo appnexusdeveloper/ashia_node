@@ -119,7 +119,7 @@ class Payouts {
     return models.Dispatch.findAll({
       attributes: ['id'],
       include: [{ association: 'vehicle', attributes: [], required: true, paranoid: false, where: { transporter_id: transporterId } }],
-      where: { status: 'Completed', payout_id: null },
+      where: { status: 'Completed', payout_id: null, shipment_id: { [Op.or]: [null, { [Op.notIn]: models.sequelize.literal("(SELECT s.id FROM shipments s JOIN booking_commissions c ON c.booking_id = s.booking_id AND c.status = 'ACTIVE')") }] } },   // customer-selected bookings are paid through the wallet
       ...lockOpt,
     });
   }
