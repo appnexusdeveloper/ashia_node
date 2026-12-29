@@ -94,7 +94,7 @@ test('acceptance, verified payment idempotency, trip and payout lifecycle', asyn
 test('transporter views: location, alerts meta, repeated viewed, redistribute does not re-alert', async () => {
   const L = await SA.locationState(T.own); assert.equal(L.radius_km, 70); assert.ok(L.live && L.base);
   await assert.rejects(SA.updateLocation(T.own, { latitude: 0, longitude: 0 }), /0,0/);
-  // once a transporter is awarded the booking leaves the other transporters' alert list (first-accept-wins): their rows are NOT_SELECTED and hidden
+  // once a transporter is awarded, other transporters keep the booking in their list as NOT_SELECTED with taken_by_other: true (contacts, winner and price hidden)
   const nid = (await Q("SELECT id FROM booking_distribution_recipients WHERE transporter_id = :t ORDER BY id DESC LIMIT 1", { t: T.in69 }))[0].id;
   const v1 = await SA.markViewed(T.in69, nid); const v2 = await SA.markViewed(T.in69, nid); assert.equal(v1.status, v2.status);
   assert.equal((await SA.availableFor(T.own))[0].status, 'QUOTED'); assert.equal((await SA.availableFor(T.own, { status: 'SENT' })).length, 0);

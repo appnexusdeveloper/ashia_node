@@ -379,7 +379,16 @@ const offerView = (r) => ({ id: `DJ-${r.id}`, dispatch_id: r.id, source: 'dispat
 /** Dispatch jobs offered to (or accepted by) a transporter, shaped like partner jobs. Legacy rows (no acceptance status) are not listed here. */
 D.partnerOffers = async (tid) => (await rows(`${OFFER_SQL} WHERE j.transporter_id = :t AND j.acceptance_status IS NOT NULL ORDER BY j.id DESC`, { t: tid })).map(offerView);
 D.partnerOffer = async (tid, id) => { const r = await one(`${OFFER_SQL} WHERE j.id = :id AND j.transporter_id = :t`, { id, t: tid }); return r ? offerView(r) : null; };
-D.transporterRespond = (id, tid, accept, reason, c) => tx(async (t) => {
+D.transporterRespond = (id, tid, accept, reason, c) => respondTx(id, tid, accept, reason, c).then(async (out) => {
+  if (accept) {
+    try {
+      const o = await one('SELECT o.booking_id FROM booking_offers o JOIN dispatch_jobs j ON j.booking_id = o.booking_id WHERE j.id = :i AND o.transporter_id = :t AND o.partner_confirmed_at IS NULL AND o.booking_status = :s', { i: id, t: tid, s: 'WAITING_FOR_PAYMENT' });
+      if (o) await require('./Bidding').confirmAssignment(tid, o.booking_id);
+    } catch (e) { console.error('[dispatch] booking confirmation failed', id, e.message); }
+  }
+  return out;
+});
+const respondTx = (id, tid, accept, reason, c) => tx(async (t) => {
   const j = await mustJob(id, t); if (!j.transporter_id || String(j.transporter_id) !== String(tid)) throw err(404, 'Job not found.');
   if (j.acceptance_status !== AWAIT) throw err(409, `This job offer is already ${j.acceptance_status || 'accepted'}.`);
   if (j.offer_expires_at && toD(j.offer_expires_at) < now()) throw err(409, 'This job offer has expired.');

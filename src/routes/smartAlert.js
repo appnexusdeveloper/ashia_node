@@ -65,7 +65,7 @@ r.post('/extra-charges/:cid/decision', h((q) => SA.decideExtraCharge(q.params.ci
 r.get('/quotations', h((q) => SA.allQuotations(/^\d+$/.test(String(q.query.booking_id || '')) ? q.query.booking_id : null)));
 r.get('/bookings/:id/quotations', h((q) => SA.quotations(q.params.id)));
 r.get('/bookings/:id/offer', h((q) => SA.adminOffer(q.params.id)));
-r.put('/bookings/:id/pricing', h((q) => SA.setPricing(q.params.id, B(q), c(q))));
+r.put('/bookings/:id/pricing', async (q, s, next) => { try { await require('../services/AutoFlow').refuseInAuto(q.params.id, 'Admin pricing'); next(); } catch (e) { s.status(e.status || 500).json({ success: false, message: e.message }); } }, h((q) => SA.setPricing(q.params.id, B(q), c(q))));
 r.put('/bookings/:id/payout', h((q) => SA.setPayout(q.params.id, B(q), c(q))));
 r.post('/bookings/:id/reassign', h((q) => SA.reassignTransporter(q.params.id, B(q), c(q))));
 r.get('/bookings/:id/acceptance', h((q) => SA.acceptanceOf(q.params.id)));
@@ -87,6 +87,6 @@ r.get('/bids/:bid', h((q) => BD.detail(q.params.bid)));
 r.post('/bids/:bid/publish', h((q) => BD.publish(q.params.bid, B(q), c(q))));
 r.post('/bids/:bid/extend-radius', h((q) => BD.publish(q.params.bid, B(q), c(q))));
 r.get('/bids/:bid/comparison', h((q) => BD.comparison(q.params.bid)));
-r.post('/bids/:bid/select', h((q) => BD.select(q.params.bid, B(q), c(q))));
+r.post('/bids/:bid/select', async (q, s, next) => { try { const [x] = await require('../models').sequelize.query('SELECT booking_id FROM transporter_bids WHERE id = :i', { replacements: { i: q.params.bid }, type: 'SELECT' }); if (x) await require('../services/AutoFlow').refuseInAuto(x.booking_id, 'Admin transporter selection'); next(); } catch (e) { s.status(e.status || 500).json({ success: false, message: e.message }); } }, h((q) => BD.select(q.params.bid, B(q), c(q))));
 r.post('/bids/:bid/cancel', h((q) => BD.cancelBid(q.params.bid, B(q), c(q))));
 module.exports = r;

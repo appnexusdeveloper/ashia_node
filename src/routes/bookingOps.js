@@ -41,6 +41,9 @@ r.post('/domestic', h((req) => Bk.create({ ...B(req), booking_type: 'Domestic Fr
 r.post('/international', h((req) => Bk.create({ ...B(req), booking_type: 'International Freight' }, c(req)), 201));
 r.post('/special-cargo', h((req) => Bk.create({ ...B(req), booking_type: ['Special Cargo', 'Heavy Transport'].includes(B(req).booking_type) ? B(req).booking_type : 'Special Cargo' }, c(req)), 201));
 
+// 122 / 123: automatic road bookings
+r.get('/needs-attention', h(async () => { const AF = require('../services/AutoFlow'); return { mode: await AF.mode(), customer_selects: (await require('../services/Bidding').cfg()).customer_select, items: await AF.attention() }; }));
+
 // ── collection
 r.get('/', h((req) => Bk.list(req.query)));
 r.post('/', h((req) => Bk.create(B(req), c(req)), 201));
@@ -51,6 +54,10 @@ r.put('/:id', h((req) => Bk.update(req.params.id, B(req), c(req))));
 r.patch('/:id', h((req) => Bk.update(req.params.id, B(req), c(req))));
 r.delete('/:id', h((req) => Bk.remove(req.params.id, c(req))));
 r.get('/:id/review', h((req) => Bk.get(req.params.id, c(req))));
+const notInAuto = (what) => async (req, res, next) => { try { await require('../services/AutoFlow').refuseInAuto(req.params.id, what); next(); } catch (e) { res.status(e.status || 500).json({ success: false, message: e.message }); } };
+for (const [path, what] of [['review', 'Review'], ['send-for-approval', 'Approval'], ['approve', 'Approval'], ['reject', 'Rejection'], ['override-price', 'Admin pricing']]) r.post(`/:id/${path}`, notInAuto(what));
+r.get('/:id/monitor', h((req) => require('../services/AutoFlow').monitor(req.params.id)));
+r.post('/:id/override', h((req) => require('../services/AutoFlow').override(req.params.id, B(req), c(req))));
 r.post('/:id/submit', h((req) => Bk.submit(req.params.id, B(req), c(req))));
 r.post('/:id/review', h((req) => Bk.review(req.params.id, B(req), c(req))));
 r.post('/:id/request-information', h((req) => Bk.requestInfo(req.params.id, B(req), c(req))));

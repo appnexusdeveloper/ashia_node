@@ -39,6 +39,8 @@ r.get('/admin/pricing/quote-request/:id', auth, gate, id, async (req, res, next)
 });
 // Notification / dashboard deep links point at /quotation-approval/{id}: open that request in the Price & Send form.
 r.get('/admin/pricing/quotation-approval/:id', auth, gate, (req, res, next) => (/^\d+$/.test(req.params.id) ? res.redirect(`/admin/pricing/quote-request/${req.params.id}`) : next()));
+// Household setup: catalogue items with their estimate values, and service zones. Vehicle payload / volume are edited in Road Pricing Setup.
+require('./householdAdmin')(r, auth, gate);
 r.get('/admin/pricing/:screen', auth, gate, page(false));
 r.get('/admin/pricing/:screen/new', auth, gate, page(true));
 r.get('/admin/pricing/:screen/:id', auth, gate, (req, res, next) => (/^\d+$/.test(req.params.id) ? page(false)(req, res, next) : next()));

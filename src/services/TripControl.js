@@ -434,6 +434,7 @@ async function pod(bookingId, b, file, c) {
   if (status !== 'pending' && d && !(await one("SELECT id FROM driver_records WHERE dispatch_id = :d AND kind = 'pod'", { d: d.id }))) await run("INSERT INTO driver_records (driver_id, dispatch_id, kind, status, data, created_at, updated_at) VALUES (:dr,:d,'pod',:st,:data,:n,:n)", { dr: d.driver_id || null, d: d.id, st: status === 'approved' ? 'approved' : 'submitted', data: JSON.stringify({ submitted_at: new Date().toISOString(), source: 'admin', by: p.name }), n: now() }).catch(() => {});
   else if (d && status !== 'pending') await run("UPDATE driver_records SET status = :st, updated_at = :n WHERE dispatch_id = :d AND kind = 'pod'", { st: status === 'approved' ? 'approved' : 'submitted', n: now(), d: d.id }).catch(() => {});
   await notifyAll(bookingId, { event: 'trip_pod', stage: cur.stage, by: p.name });
+  if (action !== 'pending') await require('./AutoFlow').completeAfterPod(bookingId);
   return stageOf(bookingId);
 }
 

@@ -39,15 +39,16 @@ const assertTransition = (from, to) => { if (!(TRANSITIONS[from] || []).includes
 const BID_DEFAULTS = { bid_selection: process.env.BIDDING_FLOW === 'admin' ? 'admin' : 'customer', bidding_required: '1', bid_radius_km: '90', bid_quote_hours: '24', bid_allow_edit: '1', bid_allow_withdraw: '1' };
 async function cfg() {
   const o = { ...BID_DEFAULTS };
-  for (const r of await q("SELECT name, value FROM smart_alert_settings WHERE name IN ('bid_selection','bidding_required','bid_radius_km','bid_quote_hours','bid_allow_edit','bid_allow_withdraw')")) o[r.name] = r.value;
+  for (const r of await q("SELECT name, value FROM smart_alert_settings WHERE name IN ('bid_selection','bidding_required','bid_radius_km','bid_quote_hours','bid_allow_edit','bid_allow_withdraw','road_flow_mode')")) o[r.name] = r.value;
   const on = (v) => v === '1' || v === 'true' || v === true;
-  return { required: on(o.bidding_required), customer_select: on(o.bidding_required) && o.bid_selection === 'customer', radius_km: Number(o.bid_radius_km) || 90, quote_hours: Number(o.bid_quote_hours) || 24, allow_edit: on(o.bid_allow_edit), allow_withdraw: on(o.bid_allow_withdraw) };
+  return { road_flow_mode: o.road_flow_mode === 'admin' ? 'admin' : 'auto', required: on(o.bidding_required), customer_select: on(o.bidding_required) && o.bid_selection === 'customer', radius_km: Number(o.bid_radius_km) || 90, quote_hours: Number(o.bid_quote_hours) || 24, allow_edit: on(o.bid_allow_edit), allow_withdraw: on(o.bid_allow_withdraw) };
 }
 const isRequired = async () => (await cfg()).required;
 async function saveConfig(b, ctx) {
   const put = {}; const e = {}; const flag = (v) => (v === true || v === '1' || v === 'true' ? '1' : '0');
   if (b.bidding_required !== undefined) put.bidding_required = flag(b.bidding_required);
   if (b.bid_selection !== undefined) { if (!['customer', 'admin'].includes(b.bid_selection)) e.bid_selection = 'Use customer or admin.'; else put.bid_selection = b.bid_selection; }
+  if (b.road_flow_mode !== undefined) { if (!['auto', 'admin'].includes(b.road_flow_mode)) e.road_flow_mode = 'Use auto or admin.'; else put.road_flow_mode = b.road_flow_mode; }
   if (b.bid_allow_edit !== undefined) put.bid_allow_edit = flag(b.bid_allow_edit);
   if (b.bid_allow_withdraw !== undefined) put.bid_allow_withdraw = flag(b.bid_allow_withdraw);
   if (b.bid_radius_km !== undefined) { const v = num(b.bid_radius_km); if (!(v > 0 && v <= 2000)) e.bid_radius_km = 'Radius must be 1-2000 km.'; else put.bid_radius_km = String(v); }
@@ -336,8 +337,8 @@ async function comparison(bidId) {
       });
     }
   } catch (e) { /* revision history is optional */ }
-  const lowest = out.find((x) => x.is_lowest);
-  return { bid, customer_price: price, customer_currency: cq.quotation ? cq.quotation.currency : null, lowest_quotation_id: lowest ? lowest.id : null, note: 'The lowest offer is highlighted as a comparison aid only; the admin makes the final selection.', quotations: out };
+  const lowest = out.find((x) => x.is_lowest); const customerSelects = (await cfg()).customer_select;
+  return { customer_selects: customerSelects, bid, customer_price: price, customer_currency: cq.quotation ? cq.quotation.currency : null, lowest_quotation_id: lowest ? lowest.id : null, note: customerSelects ? 'The lowest offer is highlighted as a comparison aid only. The customer selects the transporter in the app.' : 'The lowest offer is highlighted as a comparison aid only; the admin makes the final selection.', quotations: out };
 }
 async function select(bidId, b, ctx) {
   b = b || {}; const bid = await bidRow(bidId); const qid = Number(b.quotation_id); if (!(qid > 0)) throw err(422, 'Choose a quotation.', { quotation_id: 'Required.' });
@@ -388,6 +389,7 @@ async function select(bidId, b, ctx) {
     if (direct) {
       await run("UPDATE booking_offers SET booking_status = 'WAITING_FOR_PAYMENT', customer_status = 'ACCEPTED', partner_confirmed_at = NULL, transporter_accepted_at = NULL, acceptance_source = :src WHERE booking_id = :b", { src: ctx && ctx.customer ? 'customer' : 'admin_override', b: bid.booking_id }, t);
       await run("UPDATE bookings SET amount = :a, currency = :c, status = 'Approved', updated_at = :n WHERE id = :b", { a: price, c: cur, n: t0, b: bid.booking_id }, t);
+      await run("UPDATE booking_pricing SET freight = :a, loading = 0, unloading = 0, handling = 0, insurance = 0, additional = 0, discount = 0, tax_rate = 0, tax = 0, total = :a, currency = :c, source = 'quotation', updated_at = :n WHERE booking_id = :b AND is_current = :y", { a: price, c: cur, n: t0, b: bid.booking_id, y: true }, t);
     }
     await run("UPDATE booking_distribution_recipients SET status = 'ACCEPTED', updated_at = :n WHERE booking_id = :b AND transporter_id = :t AND eligible = :y AND status NOT IN ('CANCELLED','EXPIRED')", { n: t0, b: bid.booking_id, t: sq.transporter_id, y: true }, t);
     await SA.closeOthers(bid.booking_id, sq.transporter_id, t);
@@ -402,6 +404,7 @@ async function select(bidId, b, ctx) {
   await SA.notifyAdmins('Transporter assigned', `${tr.name} was selected and assigned to booking ${bk.number}.`, bid.booking_id);
   return { ...(await comparison(bid.id)), assigned: !!assigned, dispatch_job_id: assigned ? assigned.job_id : null, lifecycle: await lifecycle(bid.booking_id) };
 }
+const clearPrice = (bookingId, t) => run("UPDATE booking_pricing SET freight = 0, total = 0, updated_at = :n WHERE booking_id = :b AND is_current = :y AND source = 'quotation'", { n: now(), b: bookingId, y: true }, t);
 /** Admin-controlled re-bid: the selected transporter cannot fulfil (before pickup). Releases the assignment and cancels the bid so a new one can be created. */
 async function rebid(bookingId, b, ctx) {
   const reason = String((b || {}).reason || '').trim(); if (!reason) throw err(422, 'A reason is required.', { reason: 'Required.' });
@@ -413,7 +416,7 @@ async function rebid(bookingId, b, ctx) {
     const n = await guarded("UPDATE transporter_bids SET status = 'BID_CANCELLED', closed_at = :n, selection_note = :r, updated_at = :n WHERE id = :id AND status = 'TRANSPORTER_SELECTED'", { n: now(), r: reason.slice(0, 255), id: bid.id }, t); if (!n) throw err(409, 'The bid changed. Reload and retry.');
     await run("UPDATE smart_quotations SET status = 'WITHDRAWN', updated_at = :n WHERE bid_id = :i AND status = 'SELECTED'", { n: now(), i: bid.id }, t);
     await run("UPDATE booking_offers SET transporter_id = 0, vehicle_id = NULL, driver_id = NULL, quotation_id = NULL, transporter_payout = 0, margin_amount = 0, margin_pct = 0, customer_status = 'NONE', booking_status = 'WAITING_FOR_QUOTATIONS', acceptance_source = NULL, transporter_accepted_at = NULL, updated_at = :n WHERE booking_id = :b", { n: now(), b: bookingId }, t);
-    if (flow) { await E.voidSnapshot(bookingId, t); await run("UPDATE bookings SET amount = 0, status = 'Submitted', updated_at = :n WHERE id = :b", { n: now(), b: bookingId }, t); }
+    if (flow) { await E.voidSnapshot(bookingId, t); await clearPrice(bookingId, t); await run("UPDATE bookings SET amount = 0, status = 'Submitted', updated_at = :n WHERE id = :b", { n: now(), b: bookingId }, t); }
     await hist(bookingId, 'Re-bid requested', 'TRANSPORTER_ASSIGNED', 'BID_CANCELLED', reason, ctx, t);
   });
   const bk = await SA.bookingOf(bookingId); SA.notifyPartner(prev, 'Assignment released', `Booking ${bk.number} was released from your assignment.`, { notification_type: 'booking_reassigned', booking_id: bookingId });
@@ -493,6 +496,7 @@ async function rejectAssignment(transporterId, bookingId, reason) {
     await run("UPDATE booking_offers SET transporter_id = 0, vehicle_id = NULL, driver_id = NULL, quotation_id = NULL, transporter_payout = 0, margin_amount = 0, margin_pct = 0, customer_status = 'NONE', booking_status = 'WAITING_FOR_QUOTATIONS', acceptance_source = NULL, transporter_accepted_at = NULL, partner_confirmed_at = NULL, updated_at = :n WHERE booking_id = :b", { n: now(), b: bookingId }, t);
     await run("UPDATE bookings SET amount = 0, status = 'Submitted', updated_at = :n WHERE id = :b", { n: now(), b: bookingId }, t);
     await require('./Earnings').voidSnapshot(bookingId, t);
+    await clearPrice(bookingId, t);
     await hist(bookingId, 'Transporter rejected the assignment', 'TRANSPORTER_SELECTED', 'BID_CLOSED', reason, null, t);
   });
   SA.tellCustomer(bookingId, 'TRANSPORTER_REJECTED', 'Transporter unavailable', 'The transporter you chose cannot take booking {n}. Please choose another quotation.');

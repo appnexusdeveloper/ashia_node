@@ -295,7 +295,8 @@ module.exports = {
     const row = await one('SELECT * FROM bookings WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: idParam(req), c: c.id });
     if (!row) throw new ApiError(404, 'Booking not found.');
     const shipment = await one('SELECT id, number, status, eta FROM shipments WHERE booking_id=:i AND deleted_at IS NULL', { i: row.id });
-    const { customer_id, deleted_at, branch_id, offer_code, approved_at, approved_by, updated_at, ...pub } = money(row);   // never expose internal fields
+    const { customer_id, deleted_at, branch_id, offer_code, approved_at, approved_by, updated_at, household_details, load_kind, review_reasons, ...pub } = money(row);   // never expose internal fields
+    pub.household = load_kind === 'household' ? await require('../../services/Household').view(row.id) : null;
     const tl = await q("SELECT to_status status, created_at at FROM status_histories WHERE subject_type LIKE '%Booking' AND subject_id=:i ORDER BY id", { i: row.id });
     const FSY = require('../../services/FreightAdminSync'); const lastQuote = await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: row.id });
     let timeline = await FSY.customerTimeline(row);

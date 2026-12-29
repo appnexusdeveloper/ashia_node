@@ -55,6 +55,7 @@ Transporter (`/partner/smart/...`): existing `GET /alerts`, `GET /bookings/:id`,
 * `GET /partner/smart/alerts` lists only invited bids. Statuses: `SENT, VIEWED, QUOTED, SELECTED, NOT_SELECTED, BID_CLOSED, EXPIRED, CANCELLED, WITHDRAWN`.
 * On selection the booking is `TRANSPORTER_ASSIGNED` (`acceptance_source='admin_bid'`), the first step of the trip flow (same position as `CONFIRMED`) with no customer-payment gate. `POST .../trip` and the pre-trip inspection work unpaid, and a later payment does not reset the status. `PUT .../assignment` only changes vehicle/driver after the driver is assigned.
 * Push: selected transporter gets `quotation_selected`; the others get `quotation_rejected` plus a silent refresh, and their alert rows become `NOT_SELECTED`.
+* **116:** once a transporter is selected (or accepts), the other alerted transporters still see the booking in `GET /partner/smart/alerts` and `GET /partner/smart/bookings/{id}` with `taken_by_other: true`, `status: "NOT_SELECTED"`. Street addresses, map points, notes, access details and photos are `null` / empty; the winner and any price other than their own quotation are never sent. A new or edited quotation returns **409** `Booking already taken`. A silent `booking_taken` push (`action: refresh_alerts`) is sent. `GET /partner/smart/summary` counts these as `closed`, and they are not counted as unread.
 
 ## 5. Reliability rules implemented
 
@@ -76,3 +77,16 @@ Transporter (`/partner/smart/...`): existing `GET /alerts`, `GET /bookings/:id`,
 ## 7. Deployment and rollback
 
 `npm run migrate` (adds tables/columns only). Default behaviour changes immediately: approval no longer alerts transporters. Rollback: `PUT /admin/smart-alert-api/bidding/settings {"bidding_required": false}` restores the previous approval-time alerts without a schema change; `npm run migrate:down` removes the new tables/columns.
+
+## Automatic road flow (items 119–125)
+
+Setting `road_flow_mode` = `auto` (default) or `admin` (`PUT /admin/smart-alert-api/bidding/settings`, or the selector on Admin > All Bookings). It applies to domestic Road Freight FTL / LTL and household bookings that were sent to transporters while customer selection is on. International, parcel and warehousing are unchanged.
+
+In `auto`:
+* No review, approval, admin pricing or admin transporter selection (those endpoints answer **409**).
+* No dispatch release approval: `release_status` is `approved` / `released: true` for the driver app. Instead the server refuses (**422**) an unverified, inactive or expired-document vehicle or driver.
+* Pre-trip inspection is approved automatically; any failed item rejects it, with the reason, so the transporter can resubmit.
+* Delivered + proof of delivery = `COMPLETED`. Earnings stay pending for **48 hours** (127), then are released (payout `ELIGIBLE`) only if the customer raised no complaint, claim, ticket or payment dispute. Otherwise an admin releases them (`release_earnings` override).
+* **126:** `GET /partner/smart/alerts` and `/partner/smart/bookings/{id}` return `needs_confirmation` and `confirmed_at`. Show **Confirm** while `needs_confirmation` is true and call `POST /partner/smart/bookings/{id}/confirm`. Accepting the linked `DJ-n` job also confirms the booking.
+* Admin: `GET /admin/bookings-api/needs-attention`, `GET /admin/bookings-api/{id}/monitor`, `POST /admin/bookings-api/{id}/override` `{action: reassign|move_stage|widen_radius|refund|release_earnings|cancel, reason, …}`.
+* KYC, documents, withdrawals, refunds, disputes and driver extra charges still need admin.

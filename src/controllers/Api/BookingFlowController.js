@@ -10,6 +10,7 @@ const { CATALOGUE } = require('./ServiceCatalogueController');
 const { customerOf } = require('./CustomerAppController');
 const R = require('../../support/MobileReference');
 const GP = require('../../services/GeoPoints');
+const HH = require('../../services/Household');
 
 const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
 /** Volumetric kg per m3 used only when the pricing engine gives no chargeable weight; derived from the single Admin factor, Road Pricing Setup > Settings > density_factor (cm3 per kg; 5000 = 200 kg per m3); the old smart_alert_settings value is only a last fallback. */
@@ -100,9 +101,10 @@ const PARCEL_MAX_KG = 50; const PARCEL_MAX_CM = 150;
 const SECTIONS = ['route', 'cargo', 'vehicle', 'schedule', 'handling'];
 const routeComplete = (r) => !!(r && r.origin && r.destination && r.pickup_contact_name && r.pickup_contact_phone && r.pickup_address && r.delivery_contact_name && r.delivery_contact_phone && r.delivery_address);
 const APP_SECTION = { project_heavy: 'heavy', specialized_hazardous: 'specialized', bulk: 'bulk' };
-const sectionList = (data) => (WB.isWarehousing(data) ? ['warehouse', 'storage'] : data.route && APP_SECTION[data.route.service] ? ['route', 'request', APP_SECTION[data.route.service]] : SECTIONS);
+const isHousehold = (data) => data.booking_type === 'household';
+const sectionList = (data) => (WB.isWarehousing(data) ? ['warehouse', 'storage'] : isHousehold(data) ? ['route', 'items', 'access', 'schedule'] : data.route && APP_SECTION[data.route.service] ? ['route', 'request', APP_SECTION[data.route.service]] : SECTIONS);
 const DEFAULT_VEHICLE = { vehicle_class: 'heavy', name: VEHICLE_CLASSES.heavy[0] };   // the customer no longer picks a vehicle: pricing/persist use this default
-const missing = (data) => SECTIONS.filter((s) => s !== 'vehicle').filter((s) => !data[s] || (s === 'route' && !routeComplete(data.route)));
+const missing = (data) => (isHousehold(data) ? ['route', 'schedule'] : SECTIONS.filter((s) => s !== 'vehicle')).filter((s) => !data[s] || (s === 'route' && !routeComplete(data.route)));
 const routeDone = (r) => !!(r && r.origin && r.destination);
 async function loadDraft(req, c, open = true) {
   const id = parseInt(req.params.id, 10);
@@ -271,8 +273,13 @@ async function pickupError(data) {
   const g = await GP.geocode({ address: r.pickup_address, city: r.origin, country: r.pickup_country }).catch(() => null);
   return g ? null : 'Pickup coordinates (pickup_latitude, pickup_longitude) are required: pin the pickup point on the map.';
 }
-function requiredErrors(data) {
+function requiredErrors(data, photos = 0) {
   const e = routeErrors(data.route);
+  if (isHousehold(data)) {   // no weight, dimensions, vehicle, loading options or cargo documents
+    if (!data.schedule || !data.schedule.pickup_date) e['schedule.pickup_date'] = ['A pickup date is required.'];
+    if (!(data.items || []).length && !str(data.description) && !photos) e.items = ['Add at least one item, a description or a photo.'];
+    return e;
+  }
   if (!data.cargo || !str(data.cargo.description)) e['cargo.description'] = ['Cargo description is required.'];
   if (!data.cargo || !Number.isFinite(Number(data.cargo.weight_kg)) || !(Number(data.cargo.weight_kg) > 0)) e['cargo.weight_kg'] = ['The weight must be a positive number.'];
   if (!data.cargo || !Number.isInteger(Number(data.cargo.quantity)) || Number(data.cargo.quantity) < 1) e['cargo.quantity'] = ['The package quantity must be a whole number greater than zero.'];
@@ -361,6 +368,18 @@ async function persistBooking(tx, customerId, x, p, svc) {
 }
 
 const wrap = (fn) => async (req, res) => fn(req, res, await customerOf(req.apiUser));
+/** Customer quotation bidding: transporters quote the price, so no tariff is needed. */
+const transportersQuote = (data) => require('../../services/Bidding').usesCustomerSelection(CATALOGUE.find((s) => s.id === (data.route || {}).service), data.cross_border && data.cross_border.corridor_id);
+const photoCount = async (draftId) => Number((await one("SELECT COUNT(*) n FROM draft_files WHERE draft_id=:d AND kind='photo'", { d: draftId })).n);
+const householdService = (service) => { if (!HH.SERVICES.includes(service)) throw E('booking_type', `A household booking needs a road freight service: ${HH.SERVICES.join(', ')}.`); };
+const householdDraft = async (req, c) => { const d = await loadDraft(req, c); if (!isHousehold(d.data)) throw E('booking_type', 'This draft is not a household booking.'); return d; };
+/** What persistBooking needs for a household booking: no weight (0 = not given) and no vehicle. */
+async function householdCargo(data) {
+  const items = data.items || [];
+  const names = new Map((items.length ? await q('SELECT id, name_en FROM household_catalogue') : []).map((r) => [Number(r.id), r.name_en]));
+  const text = str(data.description) || items.map((i) => `${i.custom_name || names.get(Number(i.catalogue_item_id)) || 'Item'} x${i.quantity}`).join(', ') || 'Household items (see photos)';
+  return { category: 'household', nature: null, description: text.slice(0, 255), weight_kg: 0, quantity: items.reduce((t, i) => t + i.quantity, 0) || 1, special_handling: [], packages: [] };
+}
 
 module.exports = { localize,
   price, META,
@@ -441,12 +460,35 @@ module.exports = { localize,
     ok(res, { ...result, is_estimate: true });   // indicative tariff amount only: the final price is set by ASHIA after review
   },
 
+  /** GET /customer/household/catalogue?search=&category=&lang=en|fr|ar */
+  async householdCatalogue(req, res) { ok(res, await HH.catalogue({ ...req.query, lang: req.query.lang || String(req.get('Accept-Language') || '').slice(0, 2).toLowerCase() })); },
+
+  saveItems: wrap(async (req, res, c) => {
+    const d = await householdDraft(req, c); const b = req.body || {}; const patch = {};
+    if (b.items !== undefined) patch.items = await HH.cleanItems(b.items);
+    if (b.description !== undefined) patch.description = str(b.description).slice(0, 255);
+    if (!Object.keys(patch).length) throw E('items', 'Send items and / or description.');
+    ok(res, await saveDraft(d, patch), 'Items saved.');
+  }),
+
+  saveAccess: wrap(async (req, res, c) => {
+    const d = await householdDraft(req, c);
+    ok(res, await saveDraft(d, { access: HH.cleanAccess(req.body || {}, d.data.access) }), 'Access details saved.');
+  }),
+
+  householdEstimate: wrap(async (req, res, c) => {
+    const d = await loadDraft(req, c, false); if (!isHousehold(d.data)) throw E('booking_type', 'This draft is not a household booking.');
+    ok(res, await HH.estimate(d.data.items || [], (d.data.route || {}).pickup_country));
+  }),
+
   createDraft: wrap(async (req, res, c) => {
+    const kind = HH.kindOf((req.body || {}).booking_type);
     const route = routeSection({ ...(req.body || {}), ...(await pointsOf(c, req.body || {})) });
+    if (kind === 'household') householdService(route.service);
     const t = new Date();
-    await sequelize.query("INSERT INTO booking_drafts (customer_id, status, data, created_at, updated_at) VALUES (:c,'Draft',:j,:t,:t)", { replacements: { c: c.id, j: JSON.stringify({ route }), t } });
+    await sequelize.query("INSERT INTO booking_drafts (customer_id, status, data, created_at, updated_at) VALUES (:c,'Draft',:j,:t,:t)", { replacements: { c: c.id, j: JSON.stringify({ route, booking_type: kind }), t } });
     const [d] = await q('SELECT id FROM booking_drafts WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id });
-    ok(res, { id: d.id, status: 'Draft', sections_done: ['route'], data: { route } }, 'Draft created.', 201);
+    ok(res, { id: d.id, status: 'Draft', sections_done: ['route'], data: { route, booking_type: kind } }, 'Draft created.', 201);
   }),
 
   listDrafts: wrap(async (req, res, c) => {
@@ -462,6 +504,10 @@ module.exports = { localize,
 
   updateDraft: wrap(async (req, res, c) => {
     const d = await loadDraft(req, c); const b = req.body || {};
+    if (b.booking_type !== undefined) {
+      d.data.booking_type = HH.kindOf(b.booking_type);
+      if (isHousehold(d.data)) householdService(b.service || (d.data.route || {}).service);
+    }
     if (WB.isWarehousing(d.data) && (b.warehouse || b.storage)) {   // warehousing sections may also arrive via PATCH { warehouse: {...} } / { storage: {...} }
       const patch = {};
       if (b.warehouse) patch.warehouse = await WB.warehouseSection(b.warehouse);
@@ -470,7 +516,9 @@ module.exports = { localize,
     }
     const qsec = QUOTE_ONLY[(d.data.route || {}).service];
     if (qsec && (b.request || b[qsec] || b[SEC_ALIAS[qsec]] || ['origin', 'destination', 'pickup_date', 'cargo_description', 'weight_kg', 'contact_name', 'contact_phone', 'notes'].some((k) => b[k] !== undefined))) return ok(res, await saveQuoteOnly(d, b, qsec), 'Draft updated.');
-    ok(res, await saveDraft(d, { route: routeSection({ ...b, ...(await pointsOf(c, b)) }, d.data.route) }), 'Draft updated.');
+    const route = routeSection({ ...b, ...(await pointsOf(c, b)) }, d.data.route);
+    if (isHousehold(d.data)) householdService(route.service);
+    ok(res, await saveDraft(d, { route }), 'Draft updated.');
   }),
 
   /** Partners the customer may choose for a country/service/mode (Master Data -> Partner Options by Country). GET /partner-options?country&service&mode */
@@ -570,7 +618,7 @@ module.exports = { localize,
     const d = await loadDraft(req, c); const cls = str((req.body || {}).vehicle_class);
     if (!VEHICLE_CLASSES[cls]) throw E('vehicle_class', `The vehicle class must be one of: ${Object.keys(VEHICLE_CLASSES).join(', ')}.`);
     if (d.data.cargo && d.data.cargo.weight_kg > VEHICLE_CLASSES[cls][1] * 1000) throw E('vehicle_class', `A ${VEHICLE_CLASSES[cls][0]} vehicle carries up to ${VEHICLE_CLASSES[cls][1]} t; the cargo weighs ${d.data.cargo.weight_kg} kg.`);
-    if (routeDone(d.data.route)) {
+    if (routeDone(d.data.route) && !(await transportersQuote(d.data))) {
       try { await findTariff(d.data.route.origin, d.data.route.destination, cls); }
       catch (e) { throw new ApiError(422, e.message, { vehicle_class: [`No active tariff is configured for this route and vehicle class.`], route: [`${d.data.route.origin} to ${d.data.route.destination} is not configured for this vehicle class.`] }); }
     }
@@ -612,17 +660,26 @@ module.exports = { localize,
     let pricing = null; let pricing_error = null; let pricing_errors = null; let priced_manually = false;
     const quoteOnly = !!QUOTE_ONLY[(d.data.route || {}).service];
     if (quoteOnly) { priced_manually = true; pricing_error = 'This service is priced by our team: a quote request is created on submit.'; }
+    else if (isHousehold(d.data)) { priced_manually = true; pricing_error = 'Household moves are quoted after submit.'; }
     else if (routeDone(d.data.route)) {
       try {
         pricing = await draftPrice(d.data);
         if (!(Number.isFinite(pricing.total) && pricing.total > 0)) { pricing_error = 'The configured tariff does not produce a positive total.'; pricing_errors = { route: [pricing_error] }; pricing = null; }
       } catch (e) { pricing_error = e.message; pricing_errors = e.errors || null; priced_manually = true; }
+      if (!pricing && await transportersQuote(d.data)) { priced_manually = true; pricing_error = 'Transporters quote the price after you submit.'; pricing_errors = null; }   // a missing tariff is not an error here
     }
     const files = await q('SELECT id, kind, doc_type, original_name, size FROM draft_files WHERE draft_id=:d ORDER BY id', { d: d.id });
     const svc = d.data.route && CATALOGUE.find((s) => s.id === d.data.route.service);
-    const missing_documents = R.documentsFor(svc ? svc.group : 'domestic').filter((x) => x.required && !files.some((f) => f.doc_type === x.id)).map((x) => x.id);
-    const missing_fields = requiredErrors(d.data); { const pe = await pickupError(d.data); if (pe) missing_fields.pickup_latitude = [pe]; }
-    ok(res, { id: d.id, status: d.status, ...d.data, files, missing_documents, missing_sections: m, missing_fields, pricing, pricing_error, pricing_errors, requires_quote: priced_manually, is_estimate: true, ready_to_submit: !m.length && !Object.keys(missing_fields).length && ((!!pricing && pricing.total > 0) || priced_manually) });
+    const missing_documents = isHousehold(d.data) ? [] : R.documentsFor(svc ? svc.group : 'domestic').filter((x) => x.required && !files.some((f) => f.doc_type === x.id)).map((x) => x.id);
+    const missing_fields = requiredErrors(d.data, files.filter((f) => f.kind === 'photo').length); { const pe = await pickupError(d.data); if (pe) missing_fields.pickup_latitude = [pe]; }
+    let household = {};
+    if (isHousehold(d.data)) {
+      const r = d.data.route || {}; const est = await HH.estimate(d.data.items || [], r.pickup_country);
+      const z = await HH.classify({ lat: r.pickup_lat, lng: r.pickup_lng }, { lat: r.delivery_lat, lng: r.delivery_lng });
+      const reasons = [...new Set([...est.review_reasons, ...((d.data.items || []).length ? [] : ['no_items']), ...(z.outside ? ['outside_zones'] : [])])];
+      household = { estimate: est, service_type: z.service_type, needs_review: reasons.length > 0, review_reasons: reasons };
+    }
+    ok(res, { ...household, id: d.id, status: d.status, ...d.data, files, missing_documents, missing_sections: m, missing_fields, pricing, pricing_error, pricing_errors, requires_quote: priced_manually, is_estimate: true, ready_to_submit: !m.length && !Object.keys(missing_fields).length && ((!!pricing && pricing.total > 0) || priced_manually) });
   }),
 
   submit: wrap(async (req, res, c) => {
@@ -658,8 +715,9 @@ module.exports = { localize,
       return ok(res, { ...created, payment_status: 'unpaid', invoice: invoiceResponse, requires_quote: false, is_estimate: true, quote_id: null, quote: null, pricing: p }, 'Booking submitted for approval.', 201);
     }
     const m = missing(d.data);
-    const x = { ...d.data, id: d.id }; const fields = requiredErrors(x); { const pe = await pickupError(x); if (pe) fields.pickup_latitude = [pe]; }
+    const x = { ...d.data, id: d.id }; const household = isHousehold(x); const fields = requiredErrors(x, household ? await photoCount(d.id) : 0); { const pe = await pickupError(x); if (pe) fields.pickup_latitude = [pe]; }
     if (Object.keys(fields).length || m.length) throw new ApiError(422, 'The booking is incomplete.', { ...fields, sections: m });
+    if (household) { householdService(x.route.service); x.cargo = await householdCargo(x); x.vehicle = undefined; x.addons = []; }
     // Cross-border (SRS v2): validate against the corridor on the server; the app never decides.
     const xb = x.cross_border || (req.body || {}).cross_border || null;
     if (xb && xb.corridor_id) {
@@ -669,12 +727,12 @@ module.exports = { localize,
     // Fixed server-calculated pricing -> normal flow. No usable tariff (manual pricing) -> the booking is created and a quote request is raised automatically.
     const Bd = require('../../services/Bidding'); const direct = await Bd.usesCustomerSelection(CATALOGUE.find((s) => s.id === x.route.service), xb && xb.corridor_id);   // transporters quote; no tariff price, admin quote or approval
     let p = null; let manual = false;
-    try { if (direct) throw new Error('transporter bidding'); if (QUOTE_ONLY[x.route.service]) throw new Error('quote only'); p = await localize(await draftPrice(x), x.route.currency); } catch (e) { p = null; manual = true; }   // no usable tariff for this route/class -> quote
+    try { if (direct) throw new Error('transporter bidding'); if (household) throw new Error('household quote'); if (QUOTE_ONLY[x.route.service]) throw new Error('quote only'); p = await localize(await draftPrice(x), x.route.currency); } catch (e) { p = null; manual = true; }   // no usable tariff for this route/class -> quote
     if (p && !(Number.isFinite(p.total) && p.total > 0)) throw E('pricing.total', 'The configured tariff must produce a total greater than zero.');   // a misconfigured tariff is never silently quoted
     if (manual) p = { manual: true, total: 0, freight: 0, addons: [], currency: x.route.currency || CR.decide({ origin: x.route.origin, destination: x.route.destination }).currency, tariff_id: null };
     else { try { await require('../../services/CustomerMgmt').assertCanBook(c.id, p.total); } catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; } }
     const svc = CATALOGUE.find((s) => s.id === x.route.service);
-    const RPS = require('../../services/RoadPricing'); const snapId = direct ? '' : String((req.body || {}).price_snapshot_id || '').trim(); let snap = null;
+    const RPS = require('../../services/RoadPricing'); const snapId = direct || household ? '' : String((req.body || {}).price_snapshot_id || '').trim(); let snap = null;
     if (snapId) { const chk = await RPS.check(snapId, c.id); if (chk.error) throw new ApiError(409, chk.message, { price_snapshot_id: [chk.message] }, chk.error); snap = chk.snapshot; }
     if (snap) await RPS.ensureSchema().catch((e) => console.error('[road-pricing] ensureSchema failed:', e.message));
     // Pricing-first workflow: the price the app showed was an ESTIMATE. Submitting never makes it the final price or raises an invoice: the booking becomes a quote request
@@ -682,6 +740,7 @@ module.exports = { localize,
     if (snap && !snap.price_on_request) { manual = true; p = { manual: true, total: 0, freight: 0, addons: [], currency: snap.currency || (p && p.currency) || null, tariff_id: null }; }
     const submitted = await sequelize.transaction(async (tx) => {
       const created = await persistBooking(tx, c.id, x, p, svc);
+      Object.assign(created, await HH.onSubmit(tx, created.id, x));
       if (xb && xb.corridor_id) await sequelize.query('UPDATE bookings SET corridor_id=:c, incoterm=:i, customs_responsibility=:r, hs_code=:h, declared_value=:v, declared_currency=:u, consignee_tax_id=NULL, consignee_tax_id_enc=:t, import_permit_ref=:p, xb_border_post_pref=:bp WHERE id=:id', { transaction: tx, replacements: { c: xb.corridor_id, i: xb.incoterm || null, r: xb.customs_responsibility || null, h: xb.hs_code || null, v: xb.declared_value || null, u: xb.declared_currency || null, t: require('../../services/CrossBorderExtra').encTax(xb.consignee_tax_id), p: xb.import_permit_ref || null, bp: xb.border_post_id || null, id: created.id } });
       if (snap && !snap.price_on_request && Number(snap.total) > 0) { await sequelize.query('UPDATE bookings SET currency=:cu, price_snapshot_id=:s WHERE id=:i', { transaction: tx, replacements: { cu: snap.currency, s: snap.reference, i: created.id } }); created.currency = snap.currency; }   // amount stays 0 until a quotation is sent and accepted
       else if (snap) await sequelize.query('UPDATE bookings SET price_snapshot_id=:s WHERE id=:i', { transaction: tx, replacements: { s: snap.reference, i: created.id } });

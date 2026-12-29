@@ -60,7 +60,11 @@ async function submit(transporterId, bookingId, req) {
   const photos = savePhotos(req, bookingId, J(b.photo_types) || []);
   await run('INSERT INTO booking_inspections (booking_id, transporter_id, vehicle_id, driver_id, status, checklist, odometer, fuel_level, fuel_added, notes, declaration, photos, submitted_at, created_at, updated_at) VALUES (:b,:t,:v,:d,:s,:c,:o,:f,:fa,:n,:dc,:p,:at,:at,:at)',
     { b: bookingId, t: transporterId, v: o.vehicle_id, d: o.driver_id || null, s: 'submitted', c: JSON.stringify(checklist), o: od, f: fl, fa: b.fuel_added == null ? null : Number(b.fuel_added) || 0, n: b.notes ? String(b.notes).slice(0, 2000) : null, dc: true, p: JSON.stringify(photos), at: now() });
-  SA.notifyAdmins('Pre-trip inspection submitted', `Booking ${bookingId}: the transporter submitted the pre-trip inspection. Review it and approve or reject.`, bookingId);
+  if (await require('./AutoFlow').isAuto(bookingId)) {   // 121: no admin approval; a failed item sends it back to the transporter
+    const failed = checklist.filter((i) => i.result === 'fail').map((i) => i.item || i.id);
+    await run('UPDATE booking_inspections SET status = :s, review_note = :n, reviewed_by = :u, reviewed_at = :t, updated_at = :t WHERE booking_id = :b AND status = :w',
+      { s: failed.length ? 'rejected' : 'approved', n: failed.length ? `Failed checks: ${failed.join(', ')}. Fix them and submit again.`.slice(0, 500) : null, u: 'Automatic check', t: new Date(), b: bookingId, w: 'submitted' });
+  } else SA.notifyAdmins('Pre-trip inspection submitted', `Booking ${bookingId}: the transporter submitted the pre-trip inspection. Review it and approve or reject.`, bookingId);
   return { inspection: view(await latest(bookingId)) };
 }
 

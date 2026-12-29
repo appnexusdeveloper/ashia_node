@@ -59,7 +59,7 @@ async function createBookingQuote(c, booking, x, svc, extra) {
   await sequelize.query('INSERT INTO quotations (number, customer_id, service, route, amount, margin, valid_until, status, booking_id, currency, lines, created_at, updated_at) VALUES (:n,:c,:s,:r,0,0,:v,:st,:b,:cur,:l,:t,:t)',
     { replacements: { st: 'Under Review', n: number, c: c.id, s: svc.name.slice(0, 30), r: `${x.route.origin} → ${x.route.destination}`.slice(0, 120), v: plusDays(14), b: booking.id, cur, l: lines, t } });
   const row = await one('SELECT * FROM quotations WHERE number=:n', { n: number });
-  await event(row.id, 'request', null, `Booking ${booking.number}: ${String(x.cargo.description).slice(0, 120)}${x.request ? '' : ` · ${x.cargo.weight_kg} kg`}`);
+  await event(row.id, 'request', null, `Booking ${booking.number}: ${String(x.cargo.description).slice(0, 120)}${x.request || !(Number(x.cargo.weight_kg) > 0) ? '' : ` · ${x.cargo.weight_kg} kg`}`);
   return { id: row.id, number, status: row.status, booking_id: booking.id, booking_no: booking.number };
 }
 

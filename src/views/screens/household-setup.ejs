@@ -1,0 +1,44 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p class="muted">Furniture and household items, their estimate values, and the service zones. Vehicle payload and volume are edited in <a href="/admin/pricing/road-setup">Road Pricing Setup</a>.</p></div></div>
+<link rel="stylesheet" href="/book/book.css?v=2">
+<% if (ok) { %><div class="sh-card" style="border-color:#2e9e5b"><%= ok %></div><% } %>
+<% if (error) { %><div class="sh-card" style="border-color:#d64545"><%= error %></div><% } %>
+
+<div class="card"><div class="card-b" style="overflow-x:auto">
+  <h2>Catalogue items</h2>
+  <p class="muted">An item without all four weight and volume values is left out of the estimate and the booking is marked for review.</p>
+  <% for (const it of items.concat([{ active: true }])) { %>
+    <form method="post" action="/admin/pricing/household-setup/items" style="display:flex;flex-wrap:wrap;gap:6px;align-items:end;border-bottom:1px solid #e5e9f0;padding:8px 0">
+      <input type="hidden" name="_token" value="<%= csrf_token() %>">
+      <input type="hidden" name="id" value="<%= it.id || '' %>">
+      <% for (const [k, label, w] of [['name_en', 'Name (EN)', 140], ['name_fr', 'Name (FR)', 140], ['name_ar', 'Name (AR)', 120], ['image', 'Image URL', 160], ['weight_min_kg', 'Min kg', 70], ['weight_max_kg', 'Max kg', 70], ['volume_min_m3', 'Min m³', 70], ['volume_max_m3', 'Max m³', 70], ['sort_order', 'Order', 60]]) { %>
+        <label style="font-size:12px"><%= label %><br><input name="<%= k %>" value="<%= it[k] == null ? '' : it[k] %>" style="width:<%= w %>px"></label>
+      <% } %>
+      <label style="font-size:12px">Category<br><select name="category"><% for (const [id, n] of Object.entries(categories)) { %><option value="<%= id %>" <%= it.category === id ? 'selected' : '' %>><%= n.en %></option><% } %></select></label>
+      <label style="font-size:12px"><input type="checkbox" name="active" value="1" <%= it.active ? 'checked' : '' %>> Active</label>
+      <label style="font-size:12px"><input type="checkbox" name="oversized" value="1" <%= it.oversized ? 'checked' : '' %>> Oversized</label>
+      <label style="font-size:12px"><input type="checkbox" name="fragile" value="1" <%= it.fragile ? 'checked' : '' %>> Fragile</label>
+      <% if (canWrite) { %><button class="btn btn-primary"><%= it.id ? 'Save' : 'Add item' %></button><% } %>
+    </form>
+  <% } %>
+</div></div>
+
+<div class="card"><div class="card-b">
+  <h2>Service zones <small class="muted">version <%= version || '—' %></small></h2>
+  <p class="muted">Pickup and delivery in the same zone = intracity, in different zones = intercity. A point outside every zone is marked for review.</p>
+  <% for (const z of zones.concat([{ active: true }])) { %>
+    <form method="post" action="/admin/pricing/household-setup/zones" style="display:flex;flex-wrap:wrap;gap:8px;align-items:end;border-bottom:1px solid #e5e9f0;padding:8px 0">
+      <input type="hidden" name="_token" value="<%= csrf_token() %>">
+      <input type="hidden" name="id" value="<%= z.id || '' %>">
+      <label style="font-size:12px">Zone name<br><input name="name" value="<%= z.name || '' %>"></label>
+      <label style="font-size:12px">Code<br><input name="code" value="<%= z.code || '' %>" style="width:100px"></label>
+      <label style="font-size:12px">Boundary (one latitude,longitude per line)<br><textarea name="polygon" rows="4" cols="32"><%= z.points || '' %></textarea></label>
+      <label style="font-size:12px"><input type="checkbox" name="active" value="1" <%= z.active ? 'checked' : '' %>> Active</label>
+      <% if (canWrite) { %><button class="btn btn-primary"><%= z.id ? 'Save' : 'Add zone' %></button><% } %>
+    </form>
+  <% } %>
+</div></div>
+<% __output = end(__output) %>

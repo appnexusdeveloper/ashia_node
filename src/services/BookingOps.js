@@ -228,6 +228,7 @@ async function resume(t, b, c, action, remarks) {   // back to the status a modi
 
 // ───────────── completeness / required documents
 async function requiredDocs(b, cargo, tr, addr, t) {
+  if (b.load_kind === 'household') return [];   // household moves need no cargo documents
   const type = b.booking_type || 'Domestic Freight'; const req = []; const add = (d, verify) => { if (d && !req.find((x) => x.doc_type === d)) req.push({ doc_type: d, verify: !!verify }); };
   if (type === 'International Freight') {
     for (const d of C.BASE_DOCS.International) add(d); for (const d of C.METHOD_DOCS[b.transport_mode] || []) add(d);
@@ -300,7 +301,7 @@ async function assess(id, t) {
       if (b.mode === 'air' && (!fd.origin_airport || !fd.destination_airport)) missing.push('Origin and destination airports are required.');
       if (b.mode === 'sea' && (!fd.port_of_loading || !fd.port_of_discharge)) missing.push('Port of loading and discharge are required.');
     } else for (const [k, l] of [['Pickup', 'Pickup'], ['Delivery', 'Delivery']]) { const a = addr[k]; if (!a || !a.address || !a.city || !a.name || !a.phone) missing.push(`${l} contact, city and address are incomplete.`); }
-    if (!(cargo && cargo.description || b.cargo_description) || !(num(cargo && cargo.weight) > 0 || num(b.weight_kg) > 0)) missing.push('Cargo description and weight are required.');   // freight bookings keep these on the booking itself
+    if (b.load_kind !== 'household' && (!(cargo && cargo.description || b.cargo_description) || !(num(cargo && cargo.weight) > 0 || num(b.weight_kg) > 0))) missing.push('Cargo description and weight are required.');   // freight bookings keep these on the booking itself
     if (!b.pickup_date) missing.push('Preferred pickup date is missing.');
   }
   if (b.service === 'Specialised & Hazardous') { const f = ex.service_details || {}; if (/hazard|dangerous|explosive|flammable|toxic/i.test(String(f.nature || ''))) { const have = Array.isArray(f.compliance_documents) ? f.compliance_documents : []; for (const k of ['un_classification', 'msds']) if (!have.includes(k)) missing.push(`Hazardous cargo: ${k === 'msds' ? 'MSDS' : 'UN classification'} is missing.`); } }
@@ -426,6 +427,7 @@ S.get = async (id, c) => {
         transit_country: dd.transit_country || null, final_destination_country: dd.final_destination_country || null, category: (FC.CATEGORIES[dd.category] || {}).label || dd.category || null,
         required_documents: FC.docList(FC.requiredDocs({ scope: b.scope, mode: b.mode, trade_type: b.trade_type, category: dd.category })).map((r) => { const f = up.find((x) => x.doc_type === r.id); return { id: r.id, label: r.label, uploaded: !!f, status: f ? f.status : 'Not uploaded', file: f ? f.original_name : null, uploaded_at: f ? f.created_at : null }; }) });
     } }
+  b.load = await require('./Household').view(b.id); delete b.household_details;
   const a = await assess(id); const ps = await paymentSnapshot(null, b);
   const lq = await one('SELECT id, number, status, amount FROM quotations WHERE booking_id = :id AND deleted_at IS NULL ORDER BY id DESC', { id });
   if (lq) { b.quotation_id = b.quotation_id || lq.id; b.quotation_number = lq.number; b.quotation_status = lq.status; b.quoted_amount = lq.amount; }
@@ -449,11 +451,12 @@ S.get = async (id, c) => {
   if (lq) b.quotation_status_text = FSY.quoteLabel(lq.status);
   { const cs = FSY.customerStatus(b, lq); b.customer_status = cs.label; b.customer_status_key = cs.key; b.customer_status_text = cs.text; }
   const qo = QUOTE_ONLY_SERVICES.includes(b.service);   // project / hazardous / bulk: the kg and package count are server-derived, so staff do not see them
+  const autoFlow = await require('./AutoFlow').isAuto(id);
   const detail = {
     booking: qo ? { ...b, weight_kg: null, total_weight: null } : b, service_kind: qo ? 'quote_only' : kind, service_details: serviceDetails(kind, b, a, curPrice), addresses: addr, cargo: a.cargo ? { ...a.cargo, extra: js(a.cargo.extra), ...(qo ? { weight: null, weight_kg: null, quantity: null, total_packages: null } : {}) } : null, transport: trn, fleet,
     pricing: await (async () => { const pl = await rows('SELECT * FROM booking_pricing WHERE booking_id = :id ORDER BY version DESC', { id }); const q = pl.some((p) => p.quotation_id) ? await one('SELECT lines FROM quotations WHERE id = :q', { q: pl.find((p) => p.quotation_id).quotation_id }) : null; const li = q ? (js(q.lines) || {}).line_items || [] : []; return pl.map((p) => ({ ...p, line_items: p.quotation_id && p.is_current ? li : undefined })); })(), documents: docsAll,
     services: await rows('SELECT code, name, amount, currency, rule, note FROM booking_services WHERE booking_id = :id ORDER BY id', { id }).catch(() => []),
-    required_documents: docChecklist(a.required, docsAll, id), missing: a.missing, payment: ps,
+    required_documents: docChecklist(a.required, docsAll, id), missing: autoFlow ? [] : a.missing, auto_flow: autoFlow, payment: ps,
     history: (await rows("SELECT * FROM booking_status_history WHERE booking_id = :id AND kind <> 'edit' ORDER BY created_at DESC, id DESC", { id })), shipment,
     modifications: (await rows('SELECT m.*, u.name requested_by_name, d.name decided_by_name FROM booking_modifications m LEFT JOIN users u ON u.id = m.requested_by LEFT JOIN users d ON d.id = m.decided_by WHERE m.booking_id = :id ORDER BY m.id DESC', { id })).map((m) => ({ ...m, old_values: js(m.old_values), new_values: js(m.new_values) })),
     cancellations: await rows('SELECT x.*, u.name requested_by_name FROM booking_cancellations x LEFT JOIN users u ON u.id = x.requested_by WHERE x.booking_id = :id ORDER BY x.id DESC', { id }),
@@ -474,6 +477,8 @@ S.get = async (id, c) => {
       return L[o.booking_status] || null; })(),   // separate from bookings.status
     approval_level: level, level2_required: level >= 2, ...(await (async () => { const g = await require('./Wallets').gate(id); return { payment_required: g.required, balance_due: g.balance_due, on_credit: g.on_credit, payment_gate_reason: g.blocked ? g.reason : null, payment_gate_enforced: require('./Wallets').enforced() }; })()),
   };
+  // 119/120: automatic road bookings have no review, approval, pricing or manual actions here (they are under "Admin override")
+  if (autoFlow) for (const k of ['edit', 'review', 'requestInfo', 'override', 'sendForApproval', 'approve', 'reject', 'confirm', 'generateReference', 'createShipment', 'modify', 'cancel', 'close']) detail.actions[k] = false;
   // one wording for a delivered booking: the lifecycle status stays as is, the label shown to staff follows the trip
   detail.display_status = ['Delivered, POD pending validation', 'Completed'].includes(detail.trip_stage) ? detail.trip_stage : (detail.booking && detail.booking.status) || null;
   detail.lifecycle_status = detail.booking && detail.booking.status;

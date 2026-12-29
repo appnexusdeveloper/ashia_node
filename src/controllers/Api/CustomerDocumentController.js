@@ -263,3 +263,5 @@ async function saveDraftFiles(req, res, c, kind) {
   ok(res, saved, kind === 'photo' ? 'Photos uploaded.' : 'Document uploaded.', 201);
 }
 Object.assign(module.exports, { takeFiles, store, unlink, ROOT, resolveFile: (rel) => path.join(ROOT(), rel) });
+
+module.exports.link = link;

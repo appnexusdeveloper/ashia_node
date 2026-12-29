@@ -318,6 +318,10 @@ v1.put('/customer/bookings/drafts/:id/vehicle', authApi, wrap(BF.saveVehicle));
 v1.put('/customer/bookings/drafts/:id/schedule', authApi, wrap(BF.saveSchedule));
 v1.put('/customer/bookings/drafts/:id/handling', authApi, wrap(BF.saveHandling));
 v1.put('/customer/bookings/drafts/:id/additional-services', authApi, wrap(BF.saveAddons));
+v1.get('/customer/household/catalogue', wrap(BF.householdCatalogue));
+v1.put('/customer/bookings/drafts/:id/items', authApi, wrap(BF.saveItems));
+v1.put('/customer/bookings/drafts/:id/access', authApi, wrap(BF.saveAccess));
+v1.get('/customer/bookings/drafts/:id/estimate', authApi, wrap(BF.householdEstimate));
 v1.get('/customer/bookings/drafts/:id/review', authApi, wrap(BF.review));
 v1.post('/customer/bookings/drafts/:id/submit', authApi, wrap(BF.submit));
 // Quotes, booking change requests, payments.
