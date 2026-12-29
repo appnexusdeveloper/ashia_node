@@ -461,6 +461,7 @@ async function assignTx(t, id, kind, refId, c, initial) {
     if (s.vehicle_id) { const v = await one('SELECT transporter_id FROM vehicles WHERE id = :id', { id: s.vehicle_id }, t); if (v && v.transporter_id && String(v.transporter_id) !== String(x.id)) { f.vehicle_id = null; if (['Dispatched', 'In Transit', 'Arrived at Hub', 'Out for Delivery'].includes(st)) throw err(409, 'The shipment is on the road; reassign the vehicle first.'); } }
     label = x.name;
   } else if (kind === 'Vehicle') {
+    await require('./VehicleClasses').assertFits(s.booking_id, refId, t);
     const x = await one('SELECT id, plate, status, verification_status, transporter_id FROM vehicles WHERE id = :id AND deleted_at IS NULL', { id: refId }, t); if (!x) throw err(422, 'Vehicle not found.', { [key]: 'Select an existing vehicle.' });
     if (x.verification_status !== 'Verified') throw err(422, `Vehicle ${x.plate} is not verified (${x.verification_status}).`, { [key]: 'Vehicle is not verified.' });
     if (String(s.vehicle_id) !== String(x.id) && x.status !== 'Available') throw err(422, `Vehicle ${x.plate} is ${x.status}, not available.`, { [key]: `Vehicle is ${x.status}.` });

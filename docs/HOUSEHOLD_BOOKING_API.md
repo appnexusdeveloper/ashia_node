@@ -128,3 +128,23 @@ With bidding off, and for parcel, express, warehousing and international booking
 1. Migration `2027_03_30_000149_household_booking.js` (`npm run migrate`; `npm start` also runs it).
 2. Enter weight and volume values for the 12 seeded items; add item images.
 3. Add the service zones. Until then every household booking is flagged `outside_zones`.
+
+## Vehicle classes (items 128-131)
+
+`GET /vehicles/types` (optional `?country=`) returns each active class: `id`, `code`, `name`, `capacity_tonnes`, `volume_m3`, `image_url`, `sort_order`.
+Admin edits them in Road Pricing Setup > Vehicle classes (`image_url` is a full image address).
+
+Choosing a class (road and household drafts, with or without a tariff):
+
+* `PUT /customer/bookings/drafts/{id}/vehicle` with `{ "vehicle_class": "<code>" }`
+* Household drafts also accept `vehicle_class` on the items and access requests. The chosen class is kept; the estimate only suggests.
+
+The booking then returns `vehicle_class` (same fields as above) to customer, transporter and admin.
+
+Transporters:
+
+* Only transporters with a verified, available vehicle of that class or larger are alerted. A vehicle counts by its class (`vehicle_class` or type naming the class) or its recorded capacity; with neither recorded it does not count.
+* `GET /partner/smart/bookings/{id}` and `.../bid` return `eligible_vehicles`: a list of `{ id, plate, type, capacity }`, or `null` when the customer chose no class. Show only these in the quotation form. A `vehicle_id` outside the list is refused (422).
+* Assigning a smaller vehicle later is refused (422 on `vehicle_id`).
+
+When no transporter is eligible, submit returns `code` and `booking_state` = `NO_ELIGIBLE_TRANSPORTERS`, and the booking returns `transporter_search: "NO_ELIGIBLE_TRANSPORTERS"`.

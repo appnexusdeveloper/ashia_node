@@ -300,7 +300,8 @@ async function bidInfoFor(transporterId, bookingId) {
   const open = bid.status === BID.OPEN && !(bid.quote_deadline && new Date(bid.quote_deadline).getTime() < Date.now());
   const sel = bid.status === BID.SELECTED ? (Number(bid.selected_transporter_id) === Number(transporterId) ? 'SELECTED' : 'NOT_SELECTED') : null;
   const dl = bid.quote_deadline; const myq = mine ? { id: mine.id, status: mine.status, amount: Number(mine.amount), additional_charges: Number(mine.additional_charges || 0), total: Number(mine.total == null ? Number(mine.amount) : mine.total), currency: mine.currency, version: mine.version, earliest_pickup_at: mine.earliest_pickup_at, earliest_pickup: mine.earliest_pickup_at, delivery_hours: mine.delivery_hours, eta_days: mine.eta_days != null ? mine.eta_days : (mine.delivery_hours ? Math.ceil(mine.delivery_hours / 24) : null), vehicle_details: mine.vehicle_details, vehicle_capacity: mine.vehicle_capacity || null, comments: mine.comments || mine.terms, terms: mine.comments || mine.terms, submitted_at: mine.submitted_at || mine.created_at } : null;
-  return { bid_id: bid.id, booking_id: Number(bookingId), bid_status: bid.status, deadline: dl, bid_deadline: dl, distance_km: r.distance_km == null ? null : Math.round(Number(r.distance_km) * 10) / 10, status: bid.status, result: sel, radius_km: Number(bid.radius_km), quote_deadline: bid.quote_deadline, vehicle_type: bid.vehicle_type, min_capacity_kg: bid.min_capacity_kg == null ? null : Number(bid.min_capacity_kg), special_requirements: bid.special_requirements, notes: bid.notes, pickup_distance_km: r.distance_km == null ? null : Math.round(Number(r.distance_km) * 10) / 10,
+  const fit = await SA.eligibleVehicles(transporterId, bookingId);
+  return { eligible_vehicles: fit, ...(await require('./VehicleClasses').bookingView(Number(bookingId))), bid_id: bid.id, booking_id: Number(bookingId), bid_status: bid.status, deadline: dl, bid_deadline: dl, distance_km: r.distance_km == null ? null : Math.round(Number(r.distance_km) * 10) / 10, status: bid.status, result: sel, radius_km: Number(bid.radius_km), quote_deadline: bid.quote_deadline, vehicle_type: bid.vehicle_type, min_capacity_kg: bid.min_capacity_kg == null ? null : Number(bid.min_capacity_kg), special_requirements: bid.special_requirements, notes: bid.notes, pickup_distance_km: r.distance_km == null ? null : Math.round(Number(r.distance_km) * 10) / 10,
     can_submit: open, can_edit: open && c.allow_edit, can_withdraw: open && c.allow_withdraw && !!mine && LIVE_QUOTE.includes(mine.status), my_quotation: myq };
 }
 
@@ -441,6 +442,7 @@ async function autoPublish(bookingId) {
   try {
     const bid = await createBid(bookingId, { publish: true }, null);
     if (bid && bid.zero_matches) SA.tellCustomer(bookingId, 'NO_TRANSPORTER', 'No transporter found yet', 'No transporter is available near the pickup of booking {n} yet. Our team has been informed.');
+    return bid;
   } catch (e) {
     console.error('[bidding] auto publish failed', bookingId, e.message);
     await SA.notifyAdmins('Transporter discovery failed', e.message, bookingId);

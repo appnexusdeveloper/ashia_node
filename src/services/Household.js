@@ -153,6 +153,7 @@ async function view(bookingId) {
     if (!bookingId) return {};
     const [b] = await q('SELECT load_kind, needs_review, review_reasons, service_type, zone_version, household_details FROM bookings WHERE id = :i', { i: bookingId });
     if (!b) return {};
+    const vehicle = await require('./VehicleClasses').bookingView(bookingId);
     const d = parse(b.household_details) || {};
     const items = await q('SELECT i.id, i.catalogue_item_id, i.custom_name, i.quantity, c.name_en, c.name_fr, c.name_ar, c.image, c.fragile, c.oversized FROM booking_items i LEFT JOIN household_catalogue c ON c.id = i.catalogue_item_id WHERE i.booking_id = :b ORDER BY i.id', { b: bookingId });
     const files = await q("SELECT f.id, f.original_name FROM draft_files f JOIN booking_drafts d ON d.id = f.draft_id WHERE d.booking_id = :b AND f.kind = 'photo' ORDER BY f.id", { b: bookingId });
@@ -160,6 +161,7 @@ async function view(bookingId) {
     const { link } = require('../controllers/Api/CustomerDocumentController');
     const req = { protocol: base.protocol.replace(':', ''), get: () => base.host };
     return {
+      ...vehicle,
       booking_type: b.load_kind || 'goods', service_type: b.service_type || null, zone_version: b.zone_version == null ? null : Number(b.zone_version),
       needs_review: !!b.needs_review, review_reasons: b.review_reasons ? b.review_reasons.split(',') : [],
       items: items.map((x) => ({ id: Number(x.id), catalogue_item_id: x.catalogue_item_id == null ? null : Number(x.catalogue_item_id), custom_name: x.custom_name || null, name: x.name_en || x.custom_name, name_en: x.name_en || null, name_fr: x.name_fr || null, name_ar: x.name_ar || null, image: x.image || null, quantity: Number(x.quantity), fragile: !!x.fragile, oversized: !!x.oversized })),

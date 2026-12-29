@@ -159,6 +159,7 @@ class Workflow {
       dr = await k.findOrFail(models.Driver, dr.id, k.lock(t));
       k.sameId(v.transporter_id, tr.id) || Workflow.fail(`Vehicle ${v.plate} does not belong to ${tr.name}.`);
       v.status === 'Available' || Workflow.fail(`Vehicle ${v.plate} is ${v.status}, not available.`);
+      await require('./VehicleClasses').assertFits(s.booking_id, v.id, t).catch((e) => Workflow.fail(e.message));
       dr.status === 'Available' || Workflow.fail(`Driver ${dr.name} is ${dr.status}, not available.`);
 
       const d = (await models.Dispatch.findOne({ where: { shipment_id: s.id }, ...k.lock(t) })) || models.Dispatch.build({ shipment_id: s.id });

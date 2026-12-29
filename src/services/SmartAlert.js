@@ -111,9 +111,12 @@ function capacityKg(v) {
 const kgText = (n) => `${Math.round(n).toLocaleString('en-US')} kg`;
 const VEHICLE_REASON_RANK = { no_vehicle: 0, vehicle_not_verified: 1, vehicle_unavailable: 2, vehicle_documents_expired: 3, vehicle_scheduled_elsewhere: 4, vehicle_capacity_too_small: 5, vehicle_type_mismatch: 6 };
 /** Bidding: does the transporter have at least one verified, available vehicle with valid documents that fits the bid (type family + capacity)? Returns { code, detail } or null. When no vehicle fits, the reason is the one of the vehicle that came closest. */
-async function vehicleGateDetail(transporterId, req, t) {
-  const vs = await q("SELECT id, plate, type, category, capacity, status, verification_status, payload_kg, max_load_kg, insurance_expiry, fitness_expiry, permit_expiry FROM vehicles WHERE transporter_id = :t AND deleted_at IS NULL", { t: transporterId }, t);
+/** `collect` (optional array): gather every vehicle that fits instead of stopping at the first. */
+async function vehicleGateDetail(transporterId, req, t, collect) {
+  const vs = await q("SELECT id, plate, type, category, vehicle_class, capacity, status, verification_status, payload_kg, max_load_kg, insurance_expiry, fitness_expiry, permit_expiry FROM vehicles WHERE transporter_id = :t AND deleted_at IS NULL", { t: transporterId }, t);
   const today = new Date(); today.setHours(0, 0, 0, 0); const expired = (d) => d && new Date(d).getTime() < today.getTime();
+  const VC = require('./VehicleClasses'); const cls = req.booking_id ? await VC.ofBooking(req.booking_id, t) : null;   // item 130
+  const classes = cls ? await VC.allClasses(t) : [];
   const wantFam = req.vehicle_type ? await requestedFamily(req.vehicle_type, t) : null; const want = req.vehicle_type ? String(req.vehicle_type).toLowerCase() : '';
   let best = { code: 'no_vehicle', detail: 'The transporter has no vehicle registered.' };
   const miss = (code, v, detail) => { if (VEHICLE_REASON_RANK[code] >= VEHICLE_REASON_RANK[best.code]) best = { code, detail: `${v.plate || 'Vehicle #' + v.id} (${v.type || 'type not set'}): ${detail}`.slice(0, 250) }; };
@@ -128,7 +131,9 @@ async function vehicleGateDetail(transporterId, req, t) {
     }
     const cap = capacityKg(v);
     if (req.min_capacity_kg > 0 && cap > 0 && cap < req.min_capacity_kg) { miss('vehicle_capacity_too_small', v, `capacity ${kgText(cap)} is below the ${kgText(req.min_capacity_kg)} required.`); continue; }
-    if (req.vehicle_type) {
+    if (cls) {
+      if (!VC.fits(v, cls, classes)) { miss('vehicle_capacity_too_small', v, `smaller than the requested ${cls.name}, or its capacity is not recorded.`); continue; }
+    } else if (req.vehicle_type) {
       const have = `${v.type || ''} ${v.category || ''}`.toLowerCase();
       const literal = have.trim() && (have.includes(want) || want.includes(String(v.type || '').toLowerCase()) && String(v.type || '').trim());
       if (!literal && wantFam) {   // no literal match: compare families. An unmapped fleet type (vf = null) is judged on capacity alone, which already passed above.
@@ -137,9 +142,19 @@ async function vehicleGateDetail(transporterId, req, t) {
         if (vf && !fits) { miss('vehicle_type_mismatch', v, `${v.type || v.category} (${vf}) does not fit the requested ${req.vehicle_type} (${wantFam}).`); continue; }
       }
     }
-    return null;
+    if (!collect) return null;
+    collect.push(v);
   }
+  if (collect && collect.length) return null;
   return best;
+}
+/** The transporter's vehicles that may serve this booking; null when the customer picked no class. */
+async function eligibleVehicles(transporterId, bookingId) {
+  const cls = await require('./VehicleClasses').ofBooking(bookingId);
+  if (!cls) return null;
+  const list = []; const b = await bookingOf(bookingId);
+  await vehicleGateDetail(transporterId, { booking_id: bookingId, pickup_date: b.pickup_date || null, min_capacity_kg: 0 }, undefined, list);
+  return list.map((v) => ({ id: Number(v.id), plate: v.plate, type: v.type, capacity: v.capacity }));
 }
 async function vehicleGate(transporterId, req, t) { const g = await vehicleGateDetail(transporterId, req, t); return g ? g.code : null; }
 /** Human text for every exclusion code (shown on the admin bid card). */
@@ -215,6 +230,7 @@ async function distribute(bookingId, opts, ctx) {
   const radius = opts.radius_km ? Number(opts.radius_km) : cfg.radius_km; if (!(radius > 0)) throw err(422, 'Invalid radius.');
   const hours = opts.quote_hours ? Number(opts.quote_hours) : cfg.quote_hours; const deadline = new Date(Date.now() + hours * 3600000);
   if (opts.vehicle_req) cfg.vehicleReq = opts.vehicle_req;
+  else if (await require('./VehicleClasses').ofBooking(bookingId)) cfg.vehicleReq = { booking_id: bookingId, min_capacity_kg: 0 };
   const rows = await evaluate(point, radius, cfg); const eligible = rows.filter((r) => r.eligible);
   const seq = existing ? Number(existing.seq) + 1 : 1;
   const prior = {}; if (existing) for (const x of await q('SELECT transporter_id, status FROM booking_distribution_recipients WHERE booking_id = :b AND eligible = :y', { b: bookingId, y: true })) { if (!prior[x.transporter_id] || x.status === 'QUOTED') prior[x.transporter_id] = x.status; }
@@ -348,6 +364,7 @@ async function bookingForTransporter(transporterId, bookingId) {
     distance_km: r && r.distance_km != null ? Math.round(Number(r.distance_km) * 100) / 100 : null, distance_from_you_km: r && r.distance_km != null ? Math.round(Number(r.distance_km) * 10) / 10 : null, route_distance_km: await routeKm(bookingId), quote_deadline: r ? r.quote_deadline : null, quote_deadline_text: r && r.quote_deadline ? new Date(r.quote_deadline).toUTCString().replace(' GMT', ' UTC') : null,
     cargo_description: cg.description || null, category: cg.category || null, packages: cg.packages == null ? null : Number(cg.packages), volume: cg.volume == null ? (b.volume == null ? null : Number(b.volume)) : Number(cg.volume), fragile: !!cg.fragile, hazardous: !!cg.hazardous,
     pickup_point: pt(pf), delivery_point: pt(df), pickup_time_slot: pf.scheduled_time || null, loading: tr.loading_equipment || cg.loading_requirements || null, unloading: tr.unloading_equipment || cg.unloading_requirements || null,
+    ...(await require('./VehicleClasses').bookingView(bookingId)), eligible_vehicles: await eligibleVehicles(transporterId, bookingId),
     vehicle_hint: tr.vehicle_type || null, services: svc.map((x) => ({ code: x.code, name: x.name })), status: moving ? TC.stageDef(trip.stage).ptr : (r ? r.status : null), request_status: r ? r.status : null,
     my_quotation: mq ? { amount: Number(mq.amount), currency: mq.currency, eta_days: mq.eta_days, terms: mq.terms, status: mq.status, submitted_at: mq.created_at } : null,
     delivered: !!(mine && o && ['DELIVERED', 'COMPLETED'].includes(o.booking_status)), delivered_at: dv && dv.delivered_at ? new Date(dv.delivered_at).toISOString() : null, pod_state: dv ? dv.pod_state : null, pod_state_text: dv ? dv.pod_text : null,
@@ -374,6 +391,11 @@ async function submitQuotation(transporterId, bookingId, b) {
   const inv = await one('SELECT status FROM booking_distribution_recipients WHERE booking_id = :b AND transporter_id = :t AND eligible = :yes ORDER BY id DESC LIMIT 1', { b: bookingId, t: transporterId, yes: true });
   const held = inv && await one('SELECT transporter_id FROM booking_offers WHERE booking_id = :b', { b: bookingId });
   if (inv && takenByOther(held, transporterId, inv.status)) throw err(409, 'Booking already taken');
+  if (inv) {
+    const fit = await eligibleVehicles(transporterId, bookingId);
+    if (fit && !fit.length) throw err(409, 'You have no vehicle of the requested class or larger.');
+    if (fit && b.vehicle_id && !fit.some((v) => String(v.id) === String(b.vehicle_id))) throw err(422, 'That vehicle cannot serve the requested vehicle class.', { vehicle_id: 'Choose a vehicle of the requested class or larger.' });
+  }
   const Bid = require('./Bidding'); const bidCtx = await Bid.preSubmit(transporterId, bookingId, b); const bidId = bidCtx ? bidCtx.bid.id : null;
   const r = await one('SELECT r.*, d.quote_deadline, d.status dstatus FROM booking_distribution_recipients r JOIN booking_distributions d ON d.id = r.distribution_id WHERE r.booking_id = :b AND r.transporter_id = :t AND r.eligible = :yes ORDER BY r.id DESC LIMIT 1', { b: bookingId, t: transporterId, yes: true });
   if (!r) throw err(403, 'This booking was not offered to you.');
@@ -819,6 +841,7 @@ async function changeAssignment(transporterId, bookingId, b) {
   const i = tripIdx(o.booking_status); if (i < TRIP.indexOf('DRIVER_ASSIGNED') || i >= TRIP.indexOf('DELIVERED')) throw err(409, `Vehicle/driver can only be changed after the driver is assigned and before delivery (booking is ${o.booking_status}).`);
   const sets = []; const rp = { b: bookingId, n: now() }; const oldDriver = o.driver_id; const oldVehicle = o.vehicle_id; let newVehicle = o.vehicle_id; let newDriver = o.driver_id;
   if (b.vehicle_id && String(b.vehicle_id) !== String(o.vehicle_id)) {
+    await require('./VehicleClasses').assertFits(bookingId, b.vehicle_id);
     const v = await one('SELECT id, status, verification_status, transporter_id FROM vehicles WHERE id = :i AND deleted_at IS NULL', { i: b.vehicle_id }); if (!v || (transporterId && String(v.transporter_id) !== String(transporterId))) throw err(422, 'That vehicle does not belong to you.', { vehicle_id: 'Invalid vehicle.' });
     if (v.verification_status !== 'Verified') throw err(422, `That vehicle is ${v.verification_status || 'not verified'}. Only ASHIA-verified vehicles can be assigned.`, { vehicle_id: 'Vehicle is not verified.' }); if (v.status && !['Available', 'Active'].includes(v.status)) throw err(409, `That vehicle is not free (${v.status}).`); sets.push('vehicle_id = :vid'); rp.vid = v.id; newVehicle = v.id;
   }
@@ -899,6 +922,7 @@ async function advanceTrip(bookingId, status, transporterId, extra) {
   }
   let setv = ''; const rp = { s: status, n: now(), b: bookingId };
   if (status === 'VEHICLE_ASSIGNED' && extra.vehicle_id) {
+    await require('./VehicleClasses').assertFits(bookingId, extra.vehicle_id);
     const v = await one('SELECT id, status, verification_status, transporter_id FROM vehicles WHERE id = :i AND deleted_at IS NULL', { i: extra.vehicle_id }); if (!v || (transporterId && String(v.transporter_id) !== String(transporterId))) throw err(422, 'That vehicle does not belong to you.', { vehicle_id: 'Invalid vehicle.' });
     if (v.verification_status !== 'Verified') throw err(422, `That vehicle is ${v.verification_status || 'not verified'}. Only ASHIA-verified vehicles can be assigned.`, { vehicle_id: 'Vehicle is not verified.' }); if (v.status && !['Available', 'Active'].includes(v.status)) throw err(409, `That vehicle is not free (${v.status}).`); setv = ', vehicle_id = :vid'; rp.vid = v.id;
   } else if (status === 'VEHICLE_ASSIGNED' && transporterId) throw err(422, 'vehicle_id is required.', { vehicle_id: 'Required.' });
@@ -1136,7 +1160,7 @@ async function cancelBooking(bookingId) {
 module.exports = {
   customerAssignment, assignmentData, isAssignedOffer, CANCEL_LOCKED_TEXT,
   acceptBooking, reassignTransporter, acceptanceOf, requireAccepted, closeOthers,
-  bookingOf, capacityKg, syncShipmentEta, vehicleGate, vehicleGateDetail, vehicleFamily, EXCLUSION_LABELS, EXCLUSION_GROUP, pickupPoint,
+  bookingOf, capacityKg, syncShipmentEta, vehicleGate, vehicleGateDetail, eligibleVehicles, vehicleFamily, EXCLUSION_LABELS, EXCLUSION_GROUP, pickupPoint,
   exceptionAction,
   healDriverStatuses,
   logDuty,

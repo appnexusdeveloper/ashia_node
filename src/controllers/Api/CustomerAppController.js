@@ -261,19 +261,20 @@ module.exports = {
     if (!Number.isInteger(quantity) || quantity < 1) errs.quantity = ['The package quantity must be a whole number greater than zero.'];
     if (!s(b.cargo_category) || !BF.META['cargo-categories'].some((x) => x.id === b.cargo_category)) errs.cargo_category = ['Select a valid cargo category.'];
     const vehicleClass = s(b.vehicle_class);
-    if (!BF.VEHICLE_CLASSES[vehicleClass]) errs.vehicle_class = ['Select a valid vehicle class.'];
+    const picked = await require('../../services/VehicleClasses').find(vehicleClass);
+    if (!picked) errs.vehicle_class = ['Select a valid vehicle class.'];
     if (Object.keys(errs).length) throw new ApiError(422, 'The given data was invalid.', errs);
     if (b.addons !== undefined && !Array.isArray(b.addons)) throw new ApiError(422, 'The given data was invalid.', { addons: ['The addons field must be an array.'] });
     const addons = Array.isArray(b.addons) ? b.addons : [];
     const decided = require('../../support/CurrencyRule').decide({ scope: b.scope, currency: b.currency, origin: route.origin, destination: route.destination, originCountry: route.pickup_country, destinationCountry: route.delivery_country });
     const Bd = require('../../services/Bidding'); const direct = await Bd.usesCustomerSelection(service, false);
-    const price = direct ? { manual: true, total: 0, freight: 0, addons: [], currency: decided.currency, tariff_id: null } : await BF.localize(await BF.price(route.origin, route.destination, vehicleClass, addons), decided.currency);
+    const price = direct ? { manual: true, total: 0, freight: 0, addons: [], currency: decided.currency, tariff_id: null } : await BF.localize(await BF.price(route.origin, route.destination, picked.tariff_class, addons), decided.currency);
     if (!direct && !(Number.isFinite(price.total) && price.total > 0)) throw new ApiError(422, 'The configured tariff must produce a total greater than zero.', { route: ['No positive active tariff is configured for this route and vehicle class.'] });
     try { if (!direct) await require('../../services/CustomerMgmt').assertCanBook(c.id, price.total); }
     catch (e) { if (e.status) throw new ApiError(e.status, e.message, { customer: [e.message] }); throw e; }
     const x = {
       route, cargo: { description: s(b.cargo_description), category: s(b.cargo_category), weight_kg: weight, quantity, nature: null, special_handling: [], packages: [] },
-      vehicle: { vehicle_class: vehicleClass, name: BF.VEHICLE_CLASSES[vehicleClass][0] }, schedule: { pickup_date: pick, slot: s(b.slot) || null },
+      vehicle: require('../../services/VehicleClasses').draftVehicle(picked), schedule: { pickup_date: pick, slot: s(b.slot) || null },
       handling: { loading: s(b.loading), unloading: s(b.unloading), instructions: s(b.instructions) }, addons,
     };
     const submitted = await sequelize.transaction(async (tx) => {
@@ -285,10 +286,11 @@ module.exports = {
     if (invoice && invoice.created) await require('../../services/Notifier').notify(c.id, 'booking', 'Invoice ready', `Booking ${created.number}: invoice ${invoice.number} is ready for ${invoice.amount} ${invoice.currency}.`, { booking_id: created.id, invoice_id: invoice.id, invoice_number: invoice.number, screen: 'payment' });
     require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
     require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', direct ? `Booking ${created.number} was submitted. We are contacting nearby transporters.` : `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
-    if (direct) await Bd.autoPublish(created.id);
+    const published = direct ? await Bd.autoPublish(created.id) : null;
+    const nobody = published && published.zero_matches ? { code: 'NO_ELIGIBLE_TRANSPORTERS' } : {};
     const row = await one('SELECT id, number, service, origin, destination, pickup_date, amount, currency, status FROM bookings WHERE id=:id AND customer_id=:c', { id: created.id, c: c.id });
     const { created: _invoiceCreated, ...invoiceResponse } = invoice || {};
-    ok(res, { ...money(row), ...(invoice ? { payment_status: 'unpaid', invoice: invoiceResponse } : {}) }, direct ? 'Booking submitted. Searching for transporters.' : 'Booking submitted for approval.', 201);
+    ok(res, { ...money(row), ...nobody, ...(invoice ? { payment_status: 'unpaid', invoice: invoiceResponse } : {}) }, direct ? 'Booking submitted. Searching for transporters.' : 'Booking submitted for approval.', 201);
   }),
 
   booking: wrap(async (req, res, c) => {
@@ -296,6 +298,7 @@ module.exports = {
     if (!row) throw new ApiError(404, 'Booking not found.');
     const shipment = await one('SELECT id, number, status, eta FROM shipments WHERE booking_id=:i AND deleted_at IS NULL', { i: row.id });
     const { customer_id, deleted_at, branch_id, offer_code, approved_at, approved_by, updated_at, household_details, load_kind, review_reasons, ...pub } = money(row);   // never expose internal fields
+    Object.assign(pub, await require('../../services/VehicleClasses').bookingView(row.id));   // item 129
     pub.household = load_kind === 'household' ? await require('../../services/Household').view(row.id) : null;
     const tl = await q("SELECT to_status status, created_at at FROM status_histories WHERE subject_type LIKE '%Booking' AND subject_id=:i ORDER BY id", { i: row.id });
     const FSY = require('../../services/FreightAdminSync'); const lastQuote = await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: row.id });

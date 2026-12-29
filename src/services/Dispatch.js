@@ -347,6 +347,7 @@ async function assignTx(t, id, kind, b, c, mode, force) {
   const iss = await requestIssues(j, t); if (iss.issues.length && !force) throw err(422, 'The request is incomplete: ' + iss.issues[0], { issues: iss.issues });
   if (b.pickup_date || b.expected_delivery_date) { const pd = b.pickup_date || ymd(j.pickup_date); const ed = b.expected_delivery_date || ymd(j.expected_delivery_date); if (ed && pd && ed < pd) throw err(422, 'Expected delivery is before pickup.', { expected_delivery_date: 'Must not precede pickup.' }); await run('UPDATE dispatch_jobs SET pickup_date = :p, expected_delivery_date = :e WHERE id = :id', { p: pd, e: ed, id }, t); j.pickup_date = pd; j.expected_delivery_date = ed; }
   const win = await winOf(j, t); if (b.start_at || b.end_at) { const s = toD(b.start_at) || win.start; const e = toD(b.end_at) || win.end; if (e <= s) throw err(422, 'End time must be after the start time.', { end_at: 'Must be after start.' }); win.start = s; win.end = e; }
+  if (kind === 'Vehicle' && j.shipment_id) { const sh = await one('SELECT booking_id FROM shipments WHERE id = :i', { i: j.shipment_id }, t); await require('./VehicleClasses').assertFits(sh && sh.booking_id, refId, t); }
   const chk = await checkRef(t, kind, refId, j, win);
   if (!chk.eligible) throw err(422, `${chk.label} cannot be allocated: ${chk.reasons[0]}`, { [kind.toLowerCase() + '_id']: chk.reasons[0], reasons: chk.reasons });
   const released = [];
