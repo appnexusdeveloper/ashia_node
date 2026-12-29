@@ -35,7 +35,7 @@ test.after(() => server.close());
 const sqlq = (x) => require('../../src/models').sequelize.query(x);
 test('lookups, availability, route/cargo calculators and slots', async () => {
   assert.ok((await api('GET', '/meta/cargo-categories')).body.data.length > 3);
-  assert.equal((await api('GET', '/meta/vehicle-types')).body.data[0].capacity_tonnes, 1.5);
+  { const vt = (await api('GET', '/meta/vehicle-types')).body.data; assert.equal(vt[0].code, 'ace'); assert.equal(vt[0].capacity_tonnes, 0.75); assert.ok('volume_m3' in vt[0] && 'image_url' in vt[0] && 'sort_order' in vt[0]); }   // item 128: the Admin's classes
   assert.equal((await api('GET', '/meta/additional-services?search=insur')).body.data.length, 1);
   assert.equal((await api('GET', '/meta/nope')).status, 404);
   const av = await api('GET', '/service-availability?origin=Douala&destination=Yaound%C3%A9');

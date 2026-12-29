@@ -7,21 +7,22 @@ const { sequelize } = require('../../src/models');
 const SA = require('../../src/services/SmartAlert');
 const BD = require('../../src/services/Bidding');
 const AF = require('../../src/services/AutoFlow');
+const VC = require('../../src/services/VehicleClasses');
 
 const Q = (sql, r) => sequelize.query(sql, { replacements: r || {}, type: 'SELECT' });
 const R = (sql, r) => sequelize.query(sql, { replacements: r || {} });
 const P = { lat: 4.0511, lng: 9.7679 };   // Douala
 const n = Date.now().toString().slice(-6);
-const T = {}; let cid; let bid; let B; let vid; let did; let q1;
+const T = {}; let small; let cid; let bid; let B; let vid; let did; let q1;
 const offer = async () => (await Q('SELECT * FROM booking_offers WHERE booking_id = :b', { b: B }))[0];
 const status = async () => SA.customerFields((await Q('SELECT * FROM bookings WHERE id = :b', { b: B }))[0], (await SA.offersByBooking([B]))[B]);
 const listed = async (t) => (await SA.availableFor(t, {})).find((x) => Number(x.booking_id) === B);
 
-async function mkTransporter(tag) {
+async function mkTransporter(tag, kg = 10000) {
   const now = new Date(); const code = `AF${n}${tag}`.slice(0, 20);
   await R("INSERT INTO transporters (code, name, status, kyc_status, rating, base_lat, base_lng, live_lat, live_lng, live_updated_at, created_at, updated_at) VALUES (:c,:c,'Active','Approved',4.5,:la,:lo,:la,:lo,:now,:now,:now)", { c: code, la: P.lat, lo: P.lng, now });
   T[tag] = (await Q('SELECT id FROM transporters WHERE code = :c', { c: code }))[0].id;
-  await R("INSERT INTO vehicles (plate, type, transporter_id, capacity, status, verification_status, payload_kg, created_at, updated_at) VALUES (:p,'Truck',:t,'10 t','Available','Verified',10000,:now,:now)", { p: code, t: T[tag], now });
+  await R("INSERT INTO vehicles (plate, type, transporter_id, capacity, status, verification_status, payload_kg, created_at, updated_at) VALUES (:p,'Truck',:t,'10 t','Available','Verified',:kg,:now,:now)", { p: code, t: T[tag], now, kg });
 }
 
 test.before(async () => {
@@ -31,7 +32,7 @@ test.before(async () => {
   await R('INSERT INTO commission_settings (percent, effective_from, created_at, updated_at) VALUES (10,:f,:n,:n)', { f: new Date(Date.now() - 86400000), n: now });
   await R("INSERT INTO customers (code, name, email, status, created_at, updated_at) VALUES (:c,'AF Cust',:e,'Active',:n,:n)", { c: `AC${n}`, e: `af${n}@example.com`, n: now });
   cid = (await Q('SELECT id FROM customers WHERE code = :c', { c: `AC${n}` }))[0].id;
-  await mkTransporter('win'); await mkTransporter('lose');
+  await mkTransporter('win'); await mkTransporter('lose'); await mkTransporter('tiny', 1000);
   vid = (await Q('SELECT id FROM vehicles WHERE transporter_id = :t', { t: T.win }))[0].id;
   await R("INSERT INTO drivers (code, name, phone, status, verification_status, transporter_id, created_at, updated_at) VALUES (:c,'AF Driver','+237600000099','Available','Verified',:t,:n,:n)", { c: `AD${n}`, t: T.win, n: now });
   did = (await Q('SELECT id FROM drivers WHERE code = :c', { c: `AD${n}` }))[0].id;
@@ -41,13 +42,16 @@ test.before(async () => {
 test('submit: transporters are alerted without any admin step', async () => {
   const BF = require('../../src/controllers/Api/BookingFlowController');
   const x = { route: { service: 'domestic_road_freight_ftl', origin: 'Douala', destination: 'Yaoundé', pickup_address: 'Bonaberi', delivery_address: 'Mvan', pickup_lat: P.lat, pickup_lng: P.lng, delivery_lat: 3.848, delivery_lng: 11.502, pickup_contact_name: 'A', pickup_contact_phone: '+237600000001', delivery_contact_name: 'B', delivery_contact_phone: '+237600000002' },
-    cargo: { description: 'Cement', category: 'general', nature: null, weight_kg: 5000, quantity: 1, packages: [], special_handling: [] }, schedule: { pickup_date: '2027-06-01' }, handling: {} };
+    cargo: { description: 'Cement', category: 'general', nature: null, weight_kg: 5000, quantity: 1, packages: [], special_handling: [] }, schedule: { pickup_date: '2027-06-01' }, handling: {}, vehicle: VC.draftVehicle(await VC.find('truck19')) };
   const svc = { id: 'domestic_road_freight_ftl', name: 'Road Freight FTL', group: 'domestic' };
   const created = await sequelize.transaction((t) => BF.persistBooking(t, cid, x, { manual: true, total: 0, freight: 0, addons: [], currency: 'XAF', tariff_id: null }, svc));
   B = Number(created.id); await BD.autoPublish(B);
   bid = await BD.latestBid(B); assert.equal(bid.status, 'BID_OPEN');
   assert.equal(await AF.isAuto(B), true);
   assert.ok(await listed(T.win)); assert.ok(await listed(T.lose));
+  assert.equal(await listed(T.tiny), undefined);   // 130: only a smaller vehicle, so not alerted
+  assert.equal((await VC.bookingView(B)).vehicle_class.code, 'truck19');
+  const d = await SA.bookingForTransporter(T.win, B); assert.deepEqual(d.eligible_vehicles.map((v) => v.id), [Number(vid)]);
 });
 
 test('117: a quotation shows "Quotations received"; 118: no admin selection wording', async () => {
@@ -74,6 +78,9 @@ test('126: transporter confirms and the confirmation is visible', async () => {
 test('payment, vehicle, driver and trip run without any approval', async () => {
   await SA.recordVerifiedPayment(B, `GW-AF-${n}`, 200000);
   assert.equal((await offer()).booking_status, 'CONFIRMED');
+  await R("INSERT INTO vehicles (plate, type, transporter_id, capacity, status, verification_status, payload_kg, created_at, updated_at) VALUES (:p,'Truck',:t,'1 t','Available','Verified',1000,:n,:n)", { p: `SM${n}`, t: T.win, n: new Date() });
+  small = (await Q('SELECT id FROM vehicles WHERE plate = :p', { p: `SM${n}` }))[0].id;
+  await assert.rejects(SA.advanceTrip(B, 'VEHICLE_ASSIGNED', T.win, { vehicle_id: small }), (e) => e.status === 422);
   await SA.advanceTrip(B, 'VEHICLE_ASSIGNED', T.win, { vehicle_id: vid });
   await SA.advanceTrip(B, 'DRIVER_ASSIGNED', T.win, { driver_id: did });
   for (const s of ['PICKED_UP', 'IN_TRANSIT', 'DELIVERED']) await SA.advanceTrip(B, s, T.win, {});
