@@ -91,6 +91,8 @@ v1.post('/auth/otp/verify', limit, wrap(C.otpVerify));
 v1.post('/auth/otp/resend', limit, wrap(C.otpResend));
 v1.post('/auth/forgot-password', limit, wrap(C.forgotPassword));
 v1.post('/auth/reset-password', limit, wrap(C.resetPassword));
+v1.post('/auth/phone/change', limit, authApi, wrap(C.changePhone));
+v1.post('/partner/auth/phone/change', limit, authApi, wrap(C.changePhone));
 v1.get('/app/config', wrap(C.appConfig));
 v1.get('/master/countries', wrap(C.countries));
 v1.get('/mobile/device/preferences', wrap(D.get));

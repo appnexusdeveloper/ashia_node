@@ -47,12 +47,25 @@ async function verifyIdToken(idToken) {
 
 // ── phone_proof_token: HMAC-signed { phone, exp }, for register / reset-password ──
 const sign = (d) => crypto.createHmac('sha256', T.sha('firebase-proof|' + (require('../config').session.secret || require('../config').app.key || 'dev'))).update(d).digest('base64url');
-function issueProof(phone) { const body = Buffer.from(JSON.stringify({ p: phone, e: Math.floor(Date.now() / 1000) + PROOF_TTL })).toString('base64url'); return `${body}.${sign(body)}`; }
+function issueProof(phone) { const body = Buffer.from(JSON.stringify({ p: phone, e: Math.floor(Date.now() / 1000) + PROOF_TTL, n: crypto.randomBytes(8).toString('hex') })).toString('base64url'); return `${body}.${sign(body)}`; }
 /** Returns the E.164 phone the proof was issued for, or throws 422. */
 function checkProof(token) {
   const [b, s] = String(token || '').split('.'); const e = () => new ApiError(422, 'The phone verification is invalid or has expired.', { phone_proof_token: ['The phone verification is invalid or has expired.'] });
   if (!b || !s) throw e(); const g = sign(b); if (s.length !== g.length || !crypto.timingSafeEqual(Buffer.from(s), Buffer.from(g))) throw e();
   try { const c = JSON.parse(Buffer.from(b, 'base64url').toString()); if (c.e < Date.now() / 1000) throw e(); return c.p; } catch (x) { throw e(); }
+}
+
+/** Spends a proof: returns its phone once, then 422. Call it after every other check, just before the change. Only a hash is stored. */
+const spending = new Set();
+async function useProof(token) {
+  const phone = checkProof(token); const h = T.sha(token);
+  const used = () => new ApiError(422, 'This phone verification has already been used. Verify your phone number again.', { phone_proof_token: ['This phone verification has already been used.'] });
+  if (spending.has(h)) throw used(); spending.add(h); setTimeout(() => spending.delete(h), PROOF_TTL * 1000).unref();   // claimed before any await, so two requests cannot both pass
+  const { sequelize } = require('../models'); const n = new Date();
+  const [row] = await sequelize.query("SELECT id FROM api_otps WHERE purpose = 'phone_proof' AND code_hash = :h", { replacements: { h }, type: 'SELECT' });
+  if (row) throw used();
+  await sequelize.query("INSERT INTO api_otps (login, purpose, code_hash, attempts, expires_at, consumed_at, created_at, updated_at) VALUES (:l,'phone_proof',:h,0,:e,:n,:n,:n)", { replacements: { l: phone.replace(/^\+/, ''), h, e: new Date(n.getTime() + PROOF_TTL * 1000), n } });
+  return phone;
 }
 
 // ── per-phone rate limit (per-IP is the route middleware) ──
@@ -63,4 +76,4 @@ function rateLimitPhone(phone, max = Number(process.env.FIREBASE_PHONE_LIMIT || 
   if (arr.length > max) throw new ApiError(429, 'Too many attempts. Try again later.', {}, 'RATE_LIMITED');
 }
 
-module.exports = { verifyIdToken, issueProof, checkProof, rateLimitPhone, projectId };
+module.exports = { verifyIdToken, issueProof, checkProof, useProof, rateLimitPhone, projectId };

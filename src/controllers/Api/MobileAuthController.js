@@ -222,9 +222,16 @@ const C = {
     if (!user) throw new ApiError(422, 'The code is invalid or has expired.', { otp: ['The code is invalid or has expired.'] });
     if (proof) { if (otpKey(require('../../services/FirebasePhone').checkProof(proof)) !== otpKey(user.phone || '')) throw new ApiError(422, 'The phone verification does not match this account.', { phone_proof_token: ['The phone verification does not match this account.'] }); }
     else await checkOtp(otpKey(login), 'reset', code);
+    if (proof) await require('../../services/FirebasePhone').useProof(proof);
     await user.update({ password });
     await sequelize.query('UPDATE api_refresh_tokens SET revoked_at=:n WHERE user_id=:u AND revoked_at IS NULL', { replacements: { n: now(), u: user.id } });
     return ok(res, {}, 'Password reset successful.');
+  },
+
+  /** Signed-in user moves the account to a new number: { phone_proof_token (of the NEW number), new_phone? }. */
+  async changePhone(req, res) {
+    validate({ phone_proof_token: !(req.body || {}).phone_proof_token ? 'The phone_proof_token field is required.' : null });
+    return ok(res, await require('../../services/PhoneChange').change(req.apiUser, req.body), 'Phone number updated.');
   },
 
   async appConfig(req, res) {
@@ -260,5 +267,6 @@ const C = {
     return ok(res, data, 'OK');
   },
 };
-C.helpers = { assertSms, createOtp, checkOtp, issueTokens, devOtp, validate, findByLogin, normPhone, validPhone, otpKey, publicUser, str, isEmail };
+const otpAvailable = () => !!process.env.SMS_GATEWAY_URL || smsOptional();
+C.helpers = { otpAvailable, assertSms, createOtp, checkOtp, issueTokens, devOtp, validate, findByLogin, normPhone, validPhone, otpKey, publicUser, str, isEmail };
 module.exports = C;

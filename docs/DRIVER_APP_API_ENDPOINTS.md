@@ -34,7 +34,7 @@ Source: Driver App spec PDF + UI screens Step 1–17.
 | 13 | POST | `/auth/otp/verify` | Verify OTP **Public** | OTP Verification |
 | 14 | POST | `/auth/activate/set-credentials` | Activation – Set Password & PIN | Activate (step 2) |
 | 15 | POST | `/auth/activate/confirm` | Activation – Confirm Account | Activate Driver Account (step 3) |
-| 16 | POST | `/auth/phone/change` | Change Phone Number (before verification) **Public** | OTP Verification |
+| 16 | POST | `/auth/phone/change` | Change Phone Number (before verification; sign-in required) | OTP Verification |
 | 17 | POST | `/auth/password/forgot` | Forgot Password – Request OTP **Public** | Forgot Password / PIN |
 | 18 | POST | `/auth/pin/forgot` | Forgot Security PIN – Request OTP **Public** | Forgot Password / PIN |
 | 19 | POST | `/auth/password/reset` | Reset Password & PIN **Public** | Reset Password & PIN |

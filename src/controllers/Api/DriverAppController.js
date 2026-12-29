@@ -349,13 +349,15 @@ const H = {
     if (!validPhone(phone)) throw E('phone', 'A valid phone number is required.');
     const d = await Driver.findOne({ where: { code: str(b.driver_id) } });
     if (!d || normPhone(d.phone || '') !== phone) throw new ApiError(404, 'No driver matches that driver ID and phone number.');
-    if (d.user_id) throw new ApiError(409, 'This driver account is already activated. Please log in.');
-    let u = await models.AppUser.findOne({ where: { phone } });
+    // Without SMS the phone is proven by Firebase sign-in, which links the driver before the password and PIN exist: let an unfinished activation start again.
+    const otp = C.helpers.otpAvailable();
+    if (d.user_id && (otp || await R.findOne({ where: { driver_id: d.id, kind: { [Op.in]: ['security', 'activation'] } } }))) throw new ApiError(409, 'This driver account is already activated. Please log in.');
+    let u = d.user_id ? await models.AppUser.findByPk(d.user_id) : await models.AppUser.findOne({ where: { phone } });
     if (u && u.account_type !== 'driver') throw new ApiError(409, 'This phone number belongs to another account type.');
-    assertSms();
     if (!u) u = await models.AppUser.create({ name: d.name, phone, email: `${phone.replace('+', '')}@phone.ashia.local`, password: crypto.randomBytes(12).toString('hex'), role: 'driver', is_active: true, partner_status: 'pending', account_type: 'driver' });
     // the driver is NOT linked to the account (activated) here: that happens only after the code is verified (driverOf links by phone for a verified, signed-in user)
     await sequelize.query("UPDATE partner_records SET status = 'active', updated_at = :n WHERE kind = 'driver_invite' AND scope = 'driver' AND ref_id = :i", { replacements: { n: new Date(), i: d.id } }).catch(() => {});   // transporter's invite: Pending -> Active
+    if (!otp) return ok(res, { driver: { code: d.code, name: d.name }, otp_sent: false, verification: 'firebase' }, 'Details verified. Verify your phone number to continue.');
     const code = await createOtp(phone, 'verify');
     return ok(res, { driver: { code: d.code, name: d.name }, otp_sent: true, ...devOtp(code) }, 'Verification code sent.');
   },
@@ -385,23 +387,47 @@ const H = {
     return ok(res, { activated: true, eligible: true, status: req.driver.status, driver: { code: req.driver.code, name: req.driver.name } }, 'Account activated.');
   },
   async phoneChange(req, res) {
-    const b = req.body || {}; need(b, ['phone', 'new_phone']); const np = normPhone(b.new_phone); const old = normPhone(b.phone);
+    const b = req.body || {};
+    if (b.phone_proof_token) {   // signed-in driver, new number proven through Firebase
+      await driverOf(req);
+      if (req.apiUser.partner_status === 'approved') throw new ApiError(409, 'The number can only be changed before verification. Submit a profile change request.');
+      return ok(res, await require('../../services/PhoneChange').change(req.apiUser, b), 'Phone number updated.');
+    }
+    need(b, ['phone', 'new_phone']); const np = normPhone(b.new_phone); const old = normPhone(b.phone);
     if (!validPhone(np)) throw E('new_phone', 'A valid phone number is required.');
-    const u = await models.AppUser.findOne({ where: { phone: old, account_type: 'driver' } }); if (!u) throw new ApiError(404, 'Account not found.');
+    await driverOf(req); const u = req.apiUser;   // only the signed-in driver's own account can be moved
+    if (normPhone(u.phone || '') !== old) throw E('phone', 'This is not the phone number of your account.');
     if (await models.AppUser.findOne({ where: { phone: np } })) throw E('new_phone', 'The phone has already been taken.');
     if (u.partner_status === 'approved') throw new ApiError(409, 'The number can only be changed before verification. Submit a profile change request.');
     assertSms(); await u.update({ phone: np }); const d = await Driver.findOne({ where: { user_id: u.id } }); if (d) await d.update({ phone: np });
     const code = await createOtp(np, 'verify'); return ok(res, { phone: np, otp_sent: true, ...devOtp(code) }, 'Phone number updated. A code was sent.');
   },
   async pinForgot(req, res) { assertSms(); const u = await C.helpers.findByLogin((req.body || {}).login || (req.body || {}).phone); if (u && u.account_type === 'driver') await createOtp(u.phone, 'pin'); return ok(res, { otp_sent: true }, 'If the account exists, a code was sent.'); },
+  /** Reset the password and / or PIN (/auth/password/reset, /auth/pin/reset). Either { login, otp, password and / or pin } (SMS code) or { phone_proof_token, password?, pin? } (Firebase phone sign-in). */
   async passwordReset(req, res) {
-    const b = req.body || {}; need(b, ['login', 'otp', 'password']); const u = await C.helpers.findByLogin(b.login);
-    if (!u || u.account_type !== 'driver') throw new ApiError(422, 'The code is invalid or has expired.', { otp: ['The code is invalid or has expired.'] });
-    const purpose = b.pin ? 'pin' : 'reset'; await checkOtp(u.phone, purpose, b.otp);
-    if (String(b.password).length < 8) throw E('password', 'The password must be at least 8 characters.');
-    await u.update({ password: b.password });
-    if (b.pin) { if (!/^\d{4,6}$/.test(String(b.pin))) throw E('pin', 'The PIN must be 4 to 6 digits.'); req.apiUser = u; await driverOf(req); await kv(req, 'security', { pin_hash: pinHash(b.pin) }); }
-    return ok(res, {}, 'Password reset.');
+    const b = req.body || {}; const proof = b.phone_proof_token;
+    if (!proof) need(b, ['login', 'otp', ...(b.pin ? [] : ['password'])]); else if (!b.password && !b.pin) need(b, ['password']);
+    // both values are checked before anything changes
+    if (b.password && String(b.password).length < 8) throw E('password', 'The password must be at least 8 characters.');
+    if (b.pin && !/^\d{4,6}$/.test(String(b.pin))) throw E('pin', 'The PIN must be 4 to 6 digits.');
+    let u;
+    if (proof) {   // the phone comes from the signed proof only, never from the body
+      const phone = require('../../services/FirebasePhone').checkProof(proof);
+      const hit = (await require('../../services/PhoneNumbers').match('app_accounts', phone, "account_type = 'driver'")).sure[0];
+      u = hit && await models.AppUser.findByPk(hit.id);
+      if (!u) throw new ApiError(404, 'No driver account found for this phone number.', { phone_proof_token: ['No driver account found for this phone number.'] }, 'ACCOUNT_NOT_FOUND');
+      if (b.login || b.phone) { const named = await C.helpers.findByLogin(b.login || b.phone); if (!named || String(named.id) !== String(u.id)) throw E('phone_proof_token', 'The phone verification does not match this account.'); }
+    } else {
+      u = await C.helpers.findByLogin(b.login);
+      if (!u || u.account_type !== 'driver') throw new ApiError(422, 'The code is invalid or has expired.', { otp: ['The code is invalid or has expired.'] });
+      await checkOtp(u.phone, b.pin ? 'pin' : 'reset', b.otp);
+    }
+    if (b.pin) { req.apiUser = u; await driverOf(req); }
+    if (proof) await require('../../services/FirebasePhone').useProof(proof);
+    if (b.password) await u.update({ password: b.password });
+    if (b.pin) await kv(req, 'security', { pin_hash: pinHash(b.pin) });
+    await sequelize.query('UPDATE api_refresh_tokens SET revoked_at = :n WHERE user_id = :u AND revoked_at IS NULL', { replacements: { n: new Date(), u: u.id } });   // sign out every device
+    return ok(res, { password_reset: !!b.password, pin_reset: !!b.pin }, b.password && b.pin ? 'Password and PIN reset.' : b.pin ? 'PIN reset.' : 'Password reset.');
   },
   async pinLogin(req, res) {
     const b = req.body || {}; need(b, ['login', 'pin']); const u = await C.helpers.findByLogin(b.login);

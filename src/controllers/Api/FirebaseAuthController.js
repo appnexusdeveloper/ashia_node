@@ -31,8 +31,8 @@ async function stampVerified(user) {
 
 /** First Firebase login of a driver a transporter added: create the login, mark the invite active, link it and set the starting status. */
 async function activateDriverByPhone(phone) {
-  const variants = [phone, phone.replace(/^\+/, '')];
-  const d = await Driver.findOne({ where: { phone: { [require('sequelize').Op.in]: variants }, user_id: null } }); if (!d) return null;
+  const hit = (await PN.match('drivers', phone, 'user_id IS NULL')).sure[0];   // also numbers saved in an older format
+  const d = hit && await Driver.findByPk(hit.id); if (!d) return null;
   const user = await models.AppUser.create({ name: d.name, phone, email: `${phone.replace('+', '')}@phone.ashia.local`, password: require('node:crypto').randomBytes(12).toString('hex'), role: 'driver', is_active: true, partner_status: 'pending', account_type: 'driver' });
   await d.update({ user_id: user.id });
   await sequelize.query("UPDATE partner_records SET status = 'active', updated_at = :n WHERE kind = 'driver_invite' AND scope = 'driver' AND ref_id = :i", { replacements: { n: new Date(), i: d.id } }).catch(() => {});
@@ -75,6 +75,7 @@ const login = (kind) => async (req, res) => {
     unsure = m.unsure.some(KINDS.customer);
     if (!user && m.sure.length) user = await models.AppUser.findByPk(m.sure[0].id);
   }
+  if (kind === 'driver') { const hit = (await PN.match('app_accounts', phone)).sure.find(KINDS.driver); if (hit) user = await models.AppUser.findByPk(hit.id); }
   if (!user && !unsure) user = await findByLogin(phone);
   const taken = !!user;
   if (user && !KINDS[kind](user)) user = null;   // a phone that belongs to another app's account is "not found" here

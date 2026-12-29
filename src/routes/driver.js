@@ -65,8 +65,8 @@ module.exports = (authApi, limit) => {
   lim('post', '/auth/activate/verify-details', H.activateVerify);
   lim('post', '/auth/otp/send', C.otpSend); lim('post', '/auth/otp/resend', C.otpResend); lim('post', '/auth/otp/verify', C.otpVerify);
   r.post('/auth/activate/set-credentials', authApi, wrap(H.setCredentials)); r.post('/auth/activate/confirm', authApi, wrap(H.activateConfirm));
-  lim('post', '/auth/phone/change', H.phoneChange);
-  lim('post', '/auth/password/forgot', C.forgotPassword); lim('post', '/auth/pin/forgot', H.pinForgot); lim('post', '/auth/password/reset', H.passwordReset);
+  r.post('/auth/phone/change', limit, authApi, wrap(H.phoneChange));   // signed in for both ways (Firebase proof or SMS code)
+  lim('post', '/auth/password/forgot', C.forgotPassword); lim('post', '/auth/pin/forgot', H.pinForgot); lim('post', '/auth/password/reset', H.passwordReset); lim('post', '/auth/pin/reset', H.passwordReset);
   lim('post', '/auth/pin/login', H.pinLogin); sec('post', '/auth/biometric/enable', H.biometricEnable); lim('post', '/auth/biometric/login', H.biometricLogin);
   r.post('/auth/refresh', wrap(C.refresh)); sec('post', '/auth/logout', C.logout); sec('get', '/auth/session-status', H.sessionStatus);
   sec('post', '/devices/register', H.deviceRegister); sec('get', '/devices', H.devices); sec('put', '/devices/fcm-token', H.fcmToken); sec('delete', '/devices/:deviceId', H.deviceRevoke);
