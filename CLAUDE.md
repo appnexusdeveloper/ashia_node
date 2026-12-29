@@ -1,7 +1,7 @@
 # ASHIA LOGISTICS — Super Admin Portal (Web Portal 1) — UI/UX Prototype
 
 ## Scope
-- **Database-backed (PostgreSQL, configured via `DB_*` in `.env`).** Stack: Node.js + Express + Sequelize + EJS (no PHP). Generic datasets start EMPTY (sample rows only if `SEED_DEMO_DATA=true`); KPIs/charts come from real tables or user-entered rows (`src/support/MetricSpecs*.js`, `DatasetMetrics.js`); `npm test` runs on a throwaway SQLite DB; rows can be added/edited/deleted via `DataController`; forms save to `form_entries`; toggles to `portal_settings`; login uses the `users` table. Run `npm run migrate && npm run seed`. Demo login: admin@ashialogistics.com / Admin@12345.
+- **Database-backed (PostgreSQL, configured via `DB_*` in `.env`).** Stack: Node.js + Express + Sequelize + EJS (no PHP). Generic datasets start EMPTY (sample rows only if `SEED_DEMO_DATA=true`); KPIs/charts come from real tables or user-entered rows (`src/support/MetricSpecs*.js`, `DatasetMetrics.js`); `npm test` runs on a throwaway SQLite DB; rows can be added/edited/deleted via `DataController`; forms save to `form_entries`; toggles to `portal_settings`; login uses the `users` table. Run `npm run migrate && npm run seed`. Demo login: admin@ashialogistics.com / <set with ADMIN_PASSWORD>.
 - Source docs: `ashia-pdf/ASHIA_Super_Admin_Portal_Plan.pdf` (24 steps, ~195 screens).
 - Visual references: `ashia-screenshort/*.jpeg` (login set + Executive Dashboard). Match them closely.
 

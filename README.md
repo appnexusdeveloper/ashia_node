@@ -13,7 +13,7 @@ npm run seed                # demo users (idempotent)
 npm start                   # http://127.0.0.1:8000   (npm run dev = auto-restart)
 npm test                    # end-to-end: login + 2FA + every portal screen, against the configured database
 ```
-Demo login: `admin@ashialogistics.com` / `Admin@12345`, then the 6-digit 2FA code (shown on the 2FA page when `APP_ENV=local` and `MAIL_MAILER=log`).
+Demo login: `admin@ashialogistics.com` / `<set with ADMIN_PASSWORD>`, then the 6-digit 2FA code (shown on the 2FA page when `APP_ENV=local` and `MAIL_MAILER=log`).
 Health check: `GET /up`.
 
 ## Layout

@@ -58,7 +58,7 @@ Email 2FA enforced on every `/admin` request; login throttling; password reset (
 **Known data gaps:** vendor spend, campaign open rate and conversions, offer redemptions, vehicle utilisation and transporter on-time % show 0 because nothing records them. Gross Profit excludes costs that are not recorded (claims payouts, duties). Cash Balance shows "—" (no opening balance or bank data).
 
 **Security follow-ups:**
-- Change the demo login (`admin@ashialogistics.com / Admin@12345`) before any real use.
+- Change the demo login (`admin@ashialogistics.com / <set with ADMIN_PASSWORD>`) before any real use.
 - Set real mail credentials in `.env`. With `MAIL_MAILER=log`, 2FA codes and reset links are only written to `storage/logs/laravel.log`.
 - Access is per module plus a read-only flag. There are no per-action permissions beyond the approval roles above.
 - Branch-level data scoping is not implemented.

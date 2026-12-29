@@ -23,3 +23,8 @@ database/phone-backup-*.json
 
 # Database dumps hold personal data: never commit them
 *.dump
+
+# Uploads, logs and local files: never commit them
+/storage/**
+!/storage/**/
+!/storage/**/.gitkeep

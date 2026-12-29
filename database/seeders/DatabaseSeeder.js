@@ -1,5 +1,5 @@
 'use strict';
-/** Port of database/seeders/DatabaseSeeder.php. Demo login: admin@ashialogistics.com / Admin@12345 (viewer@ashialogistics.com / Viewer@12345). */
+/** Port of database/seeders/DatabaseSeeder.php. Demo login: local development only; in production set ADMIN_PASSWORD and VIEWER_PASSWORD. */
 const { User } = require('../../src/models');
 
 /** Active tariffs for the customer booking flow (route calc / quotes / availability). Idempotent. Road km between main Cameroon cities. */
