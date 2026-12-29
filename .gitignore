@@ -20,3 +20,6 @@ Thumbs.db
 
 # Old phone values saved by scripts/normalize-customer-phones.js --apply
 database/phone-backup-*.json
+
+# Database dumps hold personal data: never commit them
+*.dump
