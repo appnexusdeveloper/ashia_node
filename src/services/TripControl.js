@@ -122,6 +122,7 @@ async function applyStage(bookingId, to, opts, c) {
   const def = stageDef(to); if (!def) throw err(422, 'Unknown stage.', { to: 'Unknown stage.' });
   const fromStage = stageDef(opts.from);   // a replayed stage names the stage before it, not the furthest one reached
   const person = admin ? who(c) : { id: null, name: actor === 'driver' ? 'Driver app' : actor === 'transporter' ? 'Transporter app' : 'Admin (manual)', type: actor };
+  await require('./FreightAdminSync').assertTransporterConfirmed(bookingId);
   const cur = await stageOf(bookingId); const ctx0 = await context(bookingId);
   if (admin) {
     if (cur.on_hold) throw err(409, 'This trip is on hold. Resume it before moving to the next stage.');

@@ -311,8 +311,7 @@ module.exports = { validAt,
     else if (b.booking_id) {
       const bk = await one('SELECT * FROM bookings WHERE id=:i AND customer_id=:c AND deleted_at IS NULL', { i: parseInt(b.booking_id, 10) || 0, c: c.id });
       if (!bk) throw new ApiError(404, 'Booking not found.');
-      const off = await one('SELECT o.partner_confirmed_at FROM booking_offers o JOIN booking_commissions c ON c.booking_id = o.booking_id AND c.status = :s WHERE o.booking_id = :b', { b: bk.id, s: 'ACTIVE' });
-      if (off && !off.partner_confirmed_at) throw conflict('Your transporter has not confirmed yet. You can pay as soon as they do.');
+      if ((await require('../../services/FreightAdminSync').awaitingTransporter([bk.id])).has(Number(bk.id))) throw conflict('Your transporter has not confirmed yet. You can pay as soon as they do.');
       inv = await one('SELECT * FROM invoices WHERE booking_id=:b AND customer_id=:c AND deleted_at IS NULL ORDER BY id DESC', { b: bk.id, c: c.id });
       if (!inv) {   // raise the invoice on demand (e.g. booking approved from the admin portal)
         const acc = require('../../services/Wallets').enforced() && await one("SELECT id FROM quotations WHERE booking_id=:b AND status='Accepted' AND deleted_at IS NULL", { b: bk.id });
@@ -322,6 +321,10 @@ module.exports = { validAt,
         await sequelize.query('INSERT INTO invoices (number, customer_id, booking_id, issued_on, due_on, amount, paid, created_at, updated_at) VALUES (:n,:c,:b,:d,:due,:a,0,:t,:t)', { replacements: { n: code('INV'), c: c.id, b: bk.id, d: today(), due: plusDays(7), a: bk.amount, t } });
         inv = await one('SELECT * FROM invoices WHERE booking_id=:b AND customer_id=:c AND deleted_at IS NULL ORDER BY id DESC', { b: bk.id, c: c.id });
       }
+    }
+    {   // nothing is payable until the chosen transporter confirms, however the payment was started
+      const bid = b.booking_id && !b.invoice_id ? parseInt(b.booking_id, 10) : inv && inv.booking_id;
+      if (bid && (await require('../../services/FreightAdminSync').awaitingTransporter([bid])).has(Number(bid))) throw conflict('Your transporter has not confirmed yet. You can pay as soon as they do.');
     }
     if (!inv) throw new ApiError(404, 'Invoice not found.');
     if (!METHOD_LABEL[b.method]) throw E('method', `The method must be one of: ${[...METHODS.map((m) => m.id), 'wallet'].join(', ')}.`);

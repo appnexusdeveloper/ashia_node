@@ -137,7 +137,7 @@ async function bookingView(b) {
   const FS = require('../../services/FreightAdminSync');
   const quote = await one('SELECT id, number, official_number, current_revision, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
   const sentQuote = !!quote && Number(quote.amount) > 0;
-  const cs = FS.stageFields(b, quote); const ed = await editability(b);
+  const cs = FS.stageFields({ ...b, awaiting_transporter: (await FS.awaitingTransporter([b.id])).has(Number(b.id)) }, quote); const ed = await editability(b);
   return {
     customer_status: cs.customer_status, customer_status_key: cs.customer_status_key, customer_status_text: cs.customer_status_text, payment_required: cs.payment_required,
     pricing_under_review: !!quote && !sentQuote && !['Rejected', 'Cancelled'].includes(b.status), pricing_message: quote && !sentQuote && !['Rejected', 'Cancelled'].includes(b.status) ? 'Your booking request was received. Pricing is under review; your quotation will appear here once it is ready.' : null,
@@ -241,8 +241,9 @@ module.exports = {
     const rows = await q(`SELECT id, number, service, scope, mode, trade_type, origin, destination, pickup_date, status, payment_status, amount, currency, created_at FROM bookings WHERE ${w.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
     const FS = require('../../services/FreightAdminSync');
     const items = [];
+    const waiting = await FS.awaitingTransporter(rows.map((x) => x.id));
     for (const x of rows) {
-      const cs = FS.stageFields(x, await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: x.id }));
+      const cs = FS.stageFields({ ...x, awaiting_transporter: waiting.has(Number(x.id)) }, await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: x.id }));
       items.push({ ...x, amount: Number(x.amount || 0), ...cs });
     }
     ok(res, { items, meta: meta(Number(n), p) });
@@ -331,8 +332,10 @@ module.exports = {
   getDelivery: wrap(async (req, res, c) => ok(res, await deliveryView(await myShipment(req, c)))),
 
   outstanding: wrap(async (req, res, c) => {
-    const rows = await q('SELECT id, number, amount, paid, due_on FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount > paid ORDER BY id DESC', { c: c.id });
-    ok(res, { total: rows.reduce((a, r) => a + Number(r.amount) - Number(r.paid), 0), items: rows.map((r) => ({ ...r, amount: Number(r.amount), paid: Number(r.paid), balance: Number(r.amount) - Number(r.paid) })) });
+    const rows = await q('SELECT id, number, amount, paid, due_on, booking_id FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount > paid ORDER BY id DESC', { c: c.id });
+    const waiting = await require('../../services/FreightAdminSync').awaitingTransporter(rows.map((r) => r.booking_id));
+    const due = rows.filter((r) => !waiting.has(Number(r.booking_id)));
+    ok(res, { total: due.reduce((a, r) => a + Number(r.amount) - Number(r.paid), 0), items: due.map((r) => ({ ...r, amount: Number(r.amount), paid: Number(r.paid), balance: Number(r.amount) - Number(r.paid) })) });
   }),
   portalDashboard: wrap(async (req, res, c) => {
     const w = ['customer_id=:c', 'deleted_at IS NULL']; const r = { c: c.id };
@@ -340,13 +343,16 @@ module.exports = {
     if (req.query.to) { w.push('created_at <= :t'); r.t = `${str(req.query.to)} 23:59:59`; }
     const where = w.join(' AND ');
     const cnt = async (t, extra = '') => Number((await one(`SELECT COUNT(*) n FROM ${t} WHERE ${where} ${extra}`, r)).n);
-    const out = (await one('SELECT COALESCE(SUM(amount-paid),0) o FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount>paid', { c: c.id })).o;
     const lim = 'ORDER BY id DESC LIMIT 5';
     // pending payments = only money that can actually be paid now, per currency: (a) unpaid invoice balances, (b) unpaid bookings with an ACCEPTED quote and no invoice yet (Waiting For Payment).
     // Submitted / Under Review / Pending Approval / Additional Information Required bookings and zero amounts are excluded.
     const unpaidByCur = {};
-    for (const x of await q("SELECT UPPER(COALESCE(NULLIF(currency,''),'XAF')) cur, SUM(amount-paid) s FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount>paid GROUP BY 1", { c: c.id })) if (Number(x.s) > 0) unpaidByCur[x.cur] = Number(x.s);
-    for (const x of await q(`SELECT UPPER(COALESCE(NULLIF(t.currency,''),NULLIF(b.currency,''),'XAF')) cur, SUM(t.amount) s FROM quotations t JOIN bookings b ON b.id=t.booking_id WHERE b.customer_id=:c AND b.deleted_at IS NULL AND t.deleted_at IS NULL AND t.status='Accepted' AND t.amount>0 AND COALESCE(b.payment_status,'Unpaid')='Unpaid' AND b.status NOT IN ('Cancelled','Rejected','Draft') AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.booking_id=b.id AND i.deleted_at IS NULL) GROUP BY 1`, { c: c.id }).catch(() => [])) if (Number(x.s) > 0) unpaidByCur[x.cur] = (unpaidByCur[x.cur] || 0) + Number(x.s);
+    // nothing is payable until the chosen transporter confirms
+    const held = [...await require('../../services/FreightAdminSync').awaitingTransporter((await q('SELECT id FROM bookings WHERE customer_id=:c', { c: c.id })).map((x) => x.id))];
+    const notHeld = (col) => (held.length ? ` AND (${col} IS NULL OR ${col} NOT IN (${held.join(',')}))` : '');
+    for (const x of await q("SELECT UPPER(COALESCE(NULLIF(currency,''),'XAF')) cur, SUM(amount-paid) s FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount>paid" + notHeld('booking_id') + " GROUP BY 1", { c: c.id })) if (Number(x.s) > 0) unpaidByCur[x.cur] = Number(x.s);
+    for (const x of await q(`SELECT UPPER(COALESCE(NULLIF(t.currency,''),NULLIF(b.currency,''),'XAF')) cur, SUM(t.amount) s FROM quotations t JOIN bookings b ON b.id=t.booking_id WHERE b.customer_id=:c AND b.deleted_at IS NULL AND t.deleted_at IS NULL AND t.status='Accepted' AND t.amount>0 AND COALESCE(b.payment_status,'Unpaid')='Unpaid' AND b.status NOT IN ('Cancelled','Rejected','Draft') AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.booking_id=b.id AND i.deleted_at IS NULL)${notHeld('b.id')} GROUP BY 1`, { c: c.id }).catch(() => [])) if (Number(x.s) > 0) unpaidByCur[x.cur] = (unpaidByCur[x.cur] || 0) + Number(x.s);
+    const out = (await one(`SELECT COALESCE(SUM(amount-paid),0) o FROM invoices WHERE customer_id=:c AND deleted_at IS NULL AND amount>paid${notHeld('booking_id')}`, { c: c.id })).o;
     const PENDING_B = ['Submitted', 'Pending', 'Under Review', 'Pending Approval', 'Additional Information Required', 'Info Requested'];
     const CONFIRMED_B = ['Approved', 'Confirmed', 'Shipment Created'];
     const CANCELLED_B = ['Cancelled', 'Rejected'];

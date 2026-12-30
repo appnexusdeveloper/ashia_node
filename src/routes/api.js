@@ -478,7 +478,9 @@ v1.post('/webhooks/offer-payment', wrap(async (req, res) => {
   const secret = process.env.OFFER_PAYMENT_WEBHOOK_SECRET; const got = String(req.get('X-Webhook-Secret') || '');
   const okSecret = secret && got.length === secret.length && require('node:crypto').timingSafeEqual(Buffer.from(got), Buffer.from(secret)); if (!okSecret) throw new ApiError(401, 'Invalid webhook signature.');
   const b = req.body || {}; const SA = require('../services/SmartAlert');
-  try { return ok(res, String(b.status || 'success').toLowerCase() === 'success' ? await SA.recordVerifiedPayment(b.booking_id, b.gateway_ref, b.amount) : await SA.recordFailedPayment(b.booking_id, b.gateway_ref, b.amount)); } catch (e) { if (e.status) throw new ApiError(e.status, e.message); throw e; }
+  try {
+    if (String(b.status || 'success').toLowerCase() === 'success') await require('../services/FreightAdminSync').assertTransporterConfirmed(b.booking_id);
+    return ok(res, String(b.status || 'success').toLowerCase() === 'success' ? await SA.recordVerifiedPayment(b.booking_id, b.gateway_ref, b.amount) : await SA.recordFailedPayment(b.booking_id, b.gateway_ref, b.amount)); } catch (e) { if (e.status) throw new ApiError(e.status, e.message); throw e; }
 }));
 v1.post('/crm/webhooks/:channel', wrap(async (req, res) => { // provider delivery callbacks; shared secret required
   const secret = process.env.CRM_WEBHOOK_SECRET; if (!secret || req.get('X-Webhook-Secret') !== secret) throw new ApiError(401, 'Invalid webhook signature.');

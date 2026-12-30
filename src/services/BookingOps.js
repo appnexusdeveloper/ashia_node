@@ -449,7 +449,7 @@ S.get = async (id, c) => {
   const kind = kindOf(b.service); const curPrice = await one('SELECT total FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true });
   const docsAll = await allDocuments(id, b); const FSY = require('./FreightAdminSync');
   if (lq) b.quotation_status_text = FSY.quoteLabel(lq.status);
-  { const cs = FSY.customerStatus(b, lq); b.customer_status = cs.label; b.customer_status_key = cs.key; b.customer_status_text = cs.text; }
+  { const cs = FSY.customerStatus({ ...b, awaiting_transporter: (await FSY.awaitingTransporter([id])).has(Number(id)) }, lq); b.customer_status = cs.label; b.customer_status_key = cs.key; b.customer_status_text = cs.text; }
   const qo = QUOTE_ONLY_SERVICES.includes(b.service);   // project / hazardous / bulk: the kg and package count are server-derived, so staff do not see them
   const autoFlow = await require('./AutoFlow').isAuto(id);
   const detail = {

@@ -219,12 +219,14 @@ module.exports = {
     const CAT = require('./ServiceCatalogueController').CATALOGUE;
     const FS = require('../../services/FreightAdminSync'); const qrows = rows.length ? await q(`SELECT booking_id, id, status FROM quotations WHERE deleted_at IS NULL AND booking_id IN (${rows.map((x) => Number(x.id)).join(',')}) ORDER BY id`, {}) : []; const lastQ = {}; for (const z of qrows) lastQ[z.booking_id] = z;
     const SAx = require('../../services/SmartAlert'); const offerMap = await SAx.offersByBooking(rows.map((x) => x.id));
+    const waiting = await FS.awaitingTransporter(rows.map((x) => x.id));
     const items = rows.map((x) => {
       const s = CAT.find((y) => y.name === x.service); const id = s ? s.id : ''; const code = s ? s.id : null;
       const kind = id === 'warehousing' ? 'warehousing' : (id === 'parcel_express' || id === 'express_courier') ? 'parcel' : 'freight';
-      const { scope, mode, ...rest } = x; const stage = FS.stageFields(x, lastQ[x.id] || null); const sa = SAx.customerFields(x, offerMap[x.id]);
+      const { scope, mode, ...rest } = x; const stage = FS.stageFields({ ...x, awaiting_transporter: waiting.has(Number(x.id)) }, lastQ[x.id] || null); const sa = SAx.customerFields(x, offerMap[x.id]);
       // same rule as the booking detail: the freight stage wins over a stale smart-alert offer state
       { const MAP = { awaiting_payment: 'WAITING_FOR_PAYMENT', approved: 'WAITING_FOR_PAYMENT', quoted: 'WAITING_FOR_CUSTOMER_ACCEPTANCE', confirmed: 'CONFIRMED' }; const STALE = ['PENDING_ADMIN_APPROVAL', 'UNDER_REVIEW', 'APPROVED', 'WAITING_FOR_QUOTATIONS', 'WAITING_FOR_ADMIN_PRICING']; if (MAP[stage.customer_status_key] && STALE.includes(sa.booking_status)) { sa.booking_status = MAP[stage.customer_status_key]; sa.customer_status_text = stage.customer_status_text; } }
+      if (stage.customer_status_key === 'awaiting_transporter') sa.customer_status_text = stage.customer_status_text;
       return { ...money(rest), booking_date: x.created_at, preferred_pickup_date: x.pickup_date, ...stage, ...sa, service_name: serviceName(s, x.service), service_code: code, booking_kind: kind, icon: iconFor(kind, id, x), show_route: kind !== 'warehousing', route_label: kind === 'warehousing' ? [x.destination, x.origin].filter(Boolean).join(', ') : `${x.origin} → ${x.destination}` };
     });
     ok(res, { items, meta: meta(num(n), p) });
@@ -358,11 +360,12 @@ module.exports = {
     const quoted = Number(pub.amount) > 0; if (qt && !quoted) pub.total = null; else pub.total = quoted ? Number(pub.amount) : (pub.amount === undefined ? null : Number(pub.amount));
     const qblock = qt ? { id: qt.id, number: Number(qt.amount) > 0 ? (qt.official_number || qt.number) : null, quotation_number: Number(qt.amount) > 0 ? (qt.official_number || null) : null, revision: Number(qt.amount) > 0 && Number(qt.current_revision) > 0 ? Number(qt.current_revision) : null, status: qt.status, amount: Number(qt.amount) || 0, currency: qt.currency || row.currency || 'XAF', valid_until: require('./QuotePaymentController').validAt(qt.valid_until, qt.currency) } : null;
     pub.quoted_amount = qblock && qblock.amount > 0 ? qblock.amount : null;
-    Object.assign(pub, await FSY.infoRequestFields(row), FSY.stageFields({ ...row, payment_status: ps }, lastQuote)); if (pub.is_paid || pub.payment_pending) pub.payment_required = false;
+    Object.assign(pub, await FSY.infoRequestFields(row), FSY.stageFields({ ...row, payment_status: ps, awaiting_transporter: (await FSY.awaitingTransporter([row.id])).has(Number(row.id)) }, lastQuote)); if (pub.is_paid || pub.payment_pending) pub.payment_required = false;
     Object.assign(pub, require('../../services/SmartAlert').customerFields(row, (await require('../../services/SmartAlert').offersByBooking([row.id]))[row.id]));
     {   // one consistent stage: the freight stage (Awaiting payment / Confirmed ...) wins over a stale smart-alert offer state such as WAITING_FOR_QUOTATIONS, and the quote follows the booking once it is confirmed
       const key = pub.customer_status_key; const STALE = ['PENDING_ADMIN_APPROVAL', 'UNDER_REVIEW', 'APPROVED', 'WAITING_FOR_QUOTATIONS', 'WAITING_FOR_ADMIN_PRICING'];
       const MAP = { awaiting_payment: 'WAITING_FOR_PAYMENT', approved: 'WAITING_FOR_PAYMENT', quoted: 'WAITING_FOR_CUSTOMER_ACCEPTANCE', confirmed: 'CONFIRMED' };
+      if (key === 'awaiting_transporter') { pub.can_pay = false; pub.customer_status_text = FSY.STEPS[key][1]; }
       if (MAP[key] && STALE.includes(pub.booking_status)) { pub.booking_status = MAP[key]; pub.customer_status_text = FSY.STEPS ? FSY.STEPS[key][1] : pub.customer_status_text; }
       if (key === 'confirmed' || pub.is_paid || pub.payment_status === 'fully_paid') for (const o of [qt, qblock]) if (o && ['Quoted', 'Under Review', 'Pending', 'Approved'].includes(o.status)) o.status = 'Confirmed';
     }

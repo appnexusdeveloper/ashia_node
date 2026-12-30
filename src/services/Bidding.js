@@ -218,6 +218,31 @@ async function expireBids() {
   return out;
 }
 
+/** Item 115: a bid that alerted nobody is republished once a transporter becomes eligible. Same radius (never widened); run by the scheduler. */
+let republishing = false;   // two timers call expireDue; never publish the same bid twice at once
+async function republishUnalerted() {
+  if (republishing) return [];
+  republishing = true;
+  try { return await republishPass(); } finally { republishing = false; }
+}
+async function republishPass() {
+  if (!(await cfg()).required) return [];
+  const today = new Date().toISOString().slice(0, 10); const out = [];
+  for (const bid of await q("SELECT * FROM transporter_bids WHERE status = 'NO_ELIGIBLE_TRANSPORTERS'")) {
+    try {
+      if (Number((await latestBid(bid.booking_id)).id) !== Number(bid.id)) continue;
+      const bk = await SA.bookingOf(bid.booking_id);
+      if (/^cancel/i.test(String(bk.status || ''))) continue;
+      if (bk.pickup_date && new Date(bk.pickup_date).toISOString().slice(0, 10) < today) continue;   // too late to move it
+      // checked without writing, so an empty search adds no distribution and no admin alert every minute
+      if (!(await SA.hasEligible(bid.booking_id, Number(bid.radius_km), vehicleReq(bid, bk)))) continue;
+      const res = await publish(bid.id, {}, null);
+      if (!res.zero_matches) out.push({ bid_id: bid.id, booking_id: bid.booking_id });
+    } catch (e) { console.error('[bidding] automatic republish failed', bid.booking_id, e.message); }
+  }
+  return out;
+}
+
 // ── transporter quotations
 /** smart_quotations.vehicle_capacity comes from migration 000143; without it the app's quotation must still be saved and shown (capacity is then simply not stored). */
 let _capCol = null;
@@ -456,11 +481,15 @@ async function customerQuotes(bookingId, customerId, sort) {
   await ownBooking(bookingId, customerId); const bid = await latestBid(bookingId); const c = await cfg();
   if (!bid) return { booking_id: Number(bookingId), status: 'SEARCHING_TRANSPORTERS', quotations: [] };
   const cmp = await comparison(bid.id); const expired = quoteExpired(cmp.bid, c.quote_hours);
+  // partner_confirmed_at is what the payment step checks, so the list and Pay now always agree
+  const off = await one('SELECT partner_confirmed_at FROM booking_offers WHERE booking_id = :b', { b: bookingId }); const confirmed = !!(off && off.partner_confirmed_at);
+  const stateOf = (x) => (x.status !== 'SELECTED' ? 'submitted' : confirmed ? 'confirmed' : 'selected');
   const list = cmp.quotations.filter((x) => [...LIVE_QUOTE, 'SELECTED'].includes(x.status)).map((x) => ({ quotation_id: x.id, transporter_name: x.transporter_name, verification: x.verification, rating: x.rating, completed_jobs: Number(x.completed_jobs), distance_km: x.distance_km,
     vehicle_details: x.vehicle_details, vehicle_capacity: x.vehicle_capacity, transportation_charges: x.amount, loading_charges: Number(x.loading_charges), unloading_charges: Number(x.unloading_charges), additional_charges: x.additional_charges, total: x.total, currency: x.currency,
-    estimated_pickup_at: x.earliest_pickup_at, estimated_delivery_hours: x.delivery_hours, remarks: x.comments, submitted_at: x.submitted_at, selected: x.status === 'SELECTED', can_select: !expired && ['BID_OPEN', 'BID_CLOSED'].includes(cmp.bid.status) }));
+    estimated_pickup_at: x.earliest_pickup_at, estimated_delivery_hours: x.delivery_hours, remarks: x.comments,
+    earliest_pickup_at: x.earliest_pickup_at, eta_days: x.eta_days != null ? Number(x.eta_days) : (x.delivery_hours != null ? Math.ceil(x.delivery_hours / 24) : null), terms: x.comments, submitted_at: x.submitted_at, selected: x.status === 'SELECTED', status: stateOf(x), confirmed: x.status === 'SELECTED' && confirmed, can_select: !expired && ['BID_OPEN', 'BID_CLOSED'].includes(cmp.bid.status) }));
   const by = { rating: (a, b) => (b.rating || 0) - (a.rating || 0), delivery: (a, b) => (a.estimated_delivery_hours ?? 1e9) - (b.estimated_delivery_hours ?? 1e9), price: (a, b) => a.total - b.total }[sort] || ((a, b) => a.total - b.total);
-  return { booking_id: Number(bookingId), status: cmp.bid.status, quote_deadline: cmp.bid.quote_deadline, expired, quotations: list.sort(by) };
+  return { booking_id: Number(bookingId), status: confirmed && cmp.bid.status === BID.SELECTED ? 'CONFIRMED' : cmp.bid.status, quote_deadline: cmp.bid.quote_deadline, expired, quotations: list.sort(by) };
 }
 async function customerSelect(bookingId, customerId, quotationId, ctx) {
   await ownBooking(bookingId, customerId); const c = await cfg(); const bid = await latestBid(bookingId);
@@ -506,4 +535,4 @@ async function rejectAssignment(transporterId, bookingId, reason) {
   return { booking_id: Number(bookingId), rejected: true };
 }
 
-module.exports = { usesCustomerSelection, autoPublish, customerQuotes, customerSelect, confirmAssignment, rejectAssignment, revisionFor, alertStatus, BID, TRANSITIONS, isRequired, cfg, saveConfig, customerAcceptance, customerQuotations, lifecycle, bookingState, createBid, publish, cancelBid, onBookingCancelled, expireBids, preSubmit, postSubmit, preWithdraw, bidInfoFor, comparison, select, rebid, list, detail, history, latestBid };
+module.exports = { republishUnalerted, usesCustomerSelection, autoPublish, customerQuotes, customerSelect, confirmAssignment, rejectAssignment, revisionFor, alertStatus, BID, TRANSITIONS, isRequired, cfg, saveConfig, customerAcceptance, customerQuotations, lifecycle, bookingState, createBid, publish, cancelBid, onBookingCancelled, expireBids, preSubmit, postSubmit, preWithdraw, bidInfoFor, comparison, select, rebid, list, detail, history, latestBid };

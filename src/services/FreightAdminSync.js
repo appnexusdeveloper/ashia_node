@@ -167,6 +167,7 @@ const STEPS = {
   awaiting_payment: ['Awaiting payment', 'Quote accepted. Pay now to move your booking forward.'],
   approved: ['Approved', 'Booking approved. Pay the invoice to confirm it.'],
   paid: ['Paid — awaiting approval', 'Payment received. Your booking is waiting for the required approval.'],
+  awaiting_transporter: ['Waiting for transporter to confirm', 'You can pay as soon as your transporter confirms.'],
   confirmed: ['Confirmed', 'Booking confirmed.'],
   in_transit: ['In transit', 'Your shipment is on its way.'],
   delivered: ['Delivered', 'Your shipment has been delivered.'],
@@ -175,6 +176,17 @@ const STEPS = {
   rejected: ['Rejected', 'Booking rejected.'],
   cancelled: ['Cancelled', 'Booking cancelled.'],
 };
+/** Ids of bookings whose chosen transporter has not confirmed yet: nothing is payable until they do. */
+async function awaitingTransporter(ids) {
+  const list = ids.map(Number).filter(Boolean); if (!list.length) return new Set();
+  const rows = await sequelize.query(`SELECT o.booking_id FROM booking_offers o JOIN booking_commissions c ON c.booking_id = o.booking_id AND c.status = 'ACTIVE' WHERE o.partner_confirmed_at IS NULL AND o.booking_id IN (${list.join(',')})`, { type: 'SELECT' });
+  return new Set(rows.map((x) => Number(x.booking_id)));
+}
+/** Refuses (409) a payment or trip step while the chosen transporter has not confirmed. */
+async function assertTransporterConfirmed(bookingId) {
+  if ((await awaitingTransporter([bookingId])).size) throw Object.assign(new Error('The transporter has not confirmed this booking yet.'), { status: 409, code: 'TRANSPORTER_NOT_CONFIRMED' });
+}
+/** `b.awaiting_transporter` (from awaitingTransporter) holds payment back. */
 function customerStatus(b, quote) {
   const st = b.status === 'Submitted' ? 'Pending' : b.status;   // admin "Submitted" and the customer-side "Pending" are the same moment
   const unpaid = b.payment_status !== 'Paid' && b.payment_status !== 'Refunded';
@@ -190,7 +202,8 @@ function customerStatus(b, quote) {
     if (quote) return 'quote_under_review';
     return st === 'Under Review' ? 'quote_under_review' : 'submitted';
   })();
-  return { key, label: STEPS[key][0], text: STEPS[key][1] };
+  const shown = b.awaiting_transporter && (key === 'awaiting_payment' || key === 'approved') ? 'awaiting_transporter' : key;
+  return { key: shown, label: STEPS[shown][0], text: STEPS[shown][1] };
 }
 /** Fields every customer booking endpoint adds. `quote` = latest quotation row (or null). */
 function stageFields(b, quote) {
@@ -253,4 +266,4 @@ async function fillInvoice(invoiceId, t) {
 }
 
 module.exports = {
-  STEPS, fillInvoice, infoRequestFields, syncDetails, ensureRecords, applyQuotePrice, raiseInvoiceIfReady, raiseInvoiceForPriced, customerStatus, stageFields, customerTimeline, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };
+  STEPS, fillInvoice, infoRequestFields, syncDetails, ensureRecords, applyQuotePrice, raiseInvoiceIfReady, raiseInvoiceForPriced, customerStatus, awaitingTransporter, assertTransporterConfirmed, stageFields, customerTimeline, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };

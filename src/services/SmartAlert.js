@@ -221,6 +221,12 @@ async function hasDetailCol() {
   try { await q('SELECT exclusion_detail FROM booking_distribution_recipients WHERE 1 = 0'); _detailCol = true; } catch (e) { _detailCol = false; }
   return _detailCol;
 }
+/** Would a distribution at this radius alert anyone? Read-only. */
+async function hasEligible(bookingId, radius, vehicleReq) {
+  const point = await pickupPoint(bookingId); if (!point) return false;
+  const cfg = await settings(); cfg.vehicleReq = vehicleReq;
+  return (await evaluate(point, radius, cfg)).some((r) => r.eligible);
+}
 /** Create a distribution (idempotent per booking unless `redistribute`). Runs after the approval has committed. */
 async function distribute(bookingId, opts, ctx) {
   opts = opts || {}; const b = await bookingOf(bookingId); const cfg = await settings(); const point = await pickupPoint(bookingId);
@@ -901,6 +907,7 @@ async function advanceTrip(bookingId, status, transporterId, extra) {
   extra = extra || {};
   const o = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bookingId }); if (!o) throw err(404, 'No offer for this booking.');
   if (transporterId && String(o.transporter_id) !== String(transporterId)) throw err(403, 'This booking is not assigned to you.');
+  await require('./FreightAdminSync').assertTransporterConfirmed(bookingId);
   const from = tripIdx(o.booking_status); const to = TRIP.indexOf(status);
   if (from >= TRIP.indexOf('DELIVERED') && status !== 'COMPLETED') throw Object.assign(err(409, 'This trip is already delivered. No further trip steps can be recorded.', { booking_status: o.booking_status }), { code: 'TRIP_ALREADY_DELIVERED' });
   if (from < 0) throw err(409, `This booking is ${o.booking_status}; it can only be moved after the customer has paid and it is CONFIRMED.`); if (to !== from + 1) throw err(409, `Cannot move from ${o.booking_status} to ${status}; the next step is ${TRIP[from + 1] || 'none'}.`);
@@ -1128,6 +1135,7 @@ function distributeAfterApproval(bookingId, ctx) {
 /** Close quotation windows past their deadline: recipients without a quote -> EXPIRED, open quotes -> EXPIRED. Returns the bookings needing admin attention. */
 async function expireDue() {
   try { await require('./Bidding').expireBids(); } catch (e) { console.error('[bidding] expire failed', e.message); }
+  try { await require('./Bidding').republishUnalerted(); } catch (e) { console.error('[bidding] republish failed', e.message); }
   const due = await q("SELECT id, booking_id FROM booking_distributions WHERE quote_deadline < :n AND status IN ('COMPLETED','PARTIALLY_FAILED')", { n: now() }); const out = [];
   for (const d of due) {
     const had = await one("SELECT COUNT(*) n FROM smart_quotations WHERE booking_id = :b AND status IN ('SUBMITTED','UNDER_REVIEW','SHORTLISTED')", { b: d.booking_id });
@@ -1158,7 +1166,7 @@ async function cancelBooking(bookingId) {
 }
 
 module.exports = {
-  customerAssignment, assignmentData, isAssignedOffer, CANCEL_LOCKED_TEXT,
+  hasEligible, customerAssignment, assignmentData, isAssignedOffer, CANCEL_LOCKED_TEXT,
   acceptBooking, reassignTransporter, acceptanceOf, requireAccepted, closeOthers,
   bookingOf, capacityKg, syncShipmentEta, vehicleGate, vehicleGateDetail, eligibleVehicles, vehicleFamily, EXCLUSION_LABELS, EXCLUSION_GROUP, pickupPoint,
   exceptionAction,

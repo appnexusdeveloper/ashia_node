@@ -103,3 +103,13 @@ Compared by test name, on copies without storage/, PDFs and reference screenshot
 - transporter views: location, alerts meta, repeated viewed, redistribute does not re-alert
 - trip lifecycle with state guards
 - unsupported routes and zero-price tariffs never create a booking
+
+## Run of 30 December 2026
+538 tests: 435 passed, 103 failed. 99 of the failures are in the list above. The other 4 also fail on 522f91e and 7dc15d7:
+
+* login + 2FA + every portal screen renders (`master/push-notifications` returns 500, from `push-admin.ejs:55`)
+* A. receive 100, reserve 40, dispatch 25 (`wms_integrity.test.js:27`, hook error)
+* B. dispatch beyond available stock and concurrent reservations never oversell (same hook)
+* C. transfer, adjustment, damaged and expired stock stay consistent (same hook)
+
+One listed test no longer appears among the failures: tickets: linked to customer & shipment; dashboard KPIs come from the database.
