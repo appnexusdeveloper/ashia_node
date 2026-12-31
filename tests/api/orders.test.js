@@ -42,8 +42,8 @@ test.before(async () => {
   await models.sequelize.authenticate(); await require('../../src/middleware/session').init();
   server = http.createServer(app); await new Promise((r) => server.listen(0, '127.0.0.1', r)); base = `http://127.0.0.1:${server.address().port}`;
   ADM = await new Session().login('admin@ashialogistics.com', 'Admin@12345'); OPS = await mkUser('operations_manager');
-  A = await register(1, 'company'); B = await register(2, 'individual'); custA = (await sql('SELECT c.id FROM customers c JOIN users u ON u.id=c.user_id WHERE u.email=:e', { e: `or1${stamp}@example.com` }))[0];
-  if (!custA) { await api('GET', '/customer/profile', { tok: A }); custA = (await sql('SELECT c.id FROM customers c JOIN users u ON u.id=c.user_id WHERE u.email=:e', { e: `or1${stamp}@example.com` }))[0]; }
+  A = await register(1, 'company'); B = await register(2, 'individual'); custA = (await sql('SELECT c.id FROM customers c JOIN app_accounts u ON u.id=c.user_id WHERE u.email=:e', { e: `or1${stamp}@example.com` }))[0];
+  if (!custA) { await api('GET', '/customer/profile', { tok: A }); custA = (await sql('SELECT c.id FROM customers c JOIN app_accounts u ON u.id=c.user_id WHERE u.email=:e', { e: `or1${stamp}@example.com` }))[0]; }
 });
 test.after(async () => { server.close(); await models.sequelize.close(); });
 
@@ -97,7 +97,7 @@ test('IMPORT: create FMCG/electronics/car orders, docs, verification gate, quota
   const t = await models.Transporter.create({ code: 'OT' + stamp, name: 'Orders Transport ' + stamp, country: 'Cameroon', rating: 4, status: 'Active' });
   const v = await models.Vehicle.create({ plate: 'OR-' + stamp, type: 'Truck', transporter_id: t.id, capacity: '10 t', location: 'Douala', status: 'Available' }); const d = await models.Driver.create({ code: 'OD' + stamp, name: 'Orders Driver', phone: '+237611111113', licence: 'O' + stamp, rating: 4, status: 'Available' });
   const hooks = {
-    'Freight Booking': async (o) => { assert.equal((await ADM.call('POST', `/admin/orders-api/trade/${imp.id}/stage`, { stage: 'Freight Booking' })).status, 409, 'needs accepted quotation'); assert.equal((await ADM.call('POST', `/admin/workflow/bookings/${o.booking.id || (await sql('SELECT id FROM bookings WHERE number=:n', { n: o.booking.number }))[0].id}/quotation`, { lines: { freight: 500000, handling: 20000, customs: 50000, insurance: 10000, taxes: 30000 }, currency: 'XAF', valid_until: day(15), terms: 'Net 14' })).status, 201);
+    'Freight Booking': async (o) => { assert.equal((await ADM.call('POST', `/admin/orders-api/trade/${imp.id}/stage`, { stage: 'Freight Booking' })).status, 409, 'needs accepted quotation'); assert.equal((await ADM.call('POST', `/admin/workflow/bookings/${o.booking.id || (await sql('SELECT id FROM bookings WHERE number=:n', { n: o.booking.number }))[0].id}/quotation`, { lines: { freight: 500000, handling: 20000, customs: 50000, insurance: 10000, taxes: 30000 }, currency: 'USD', valid_until: day(15), terms: 'Net 14' })).status, 201);
       const q = (await ADM.call('GET', `/admin/orders-api/trade/${imp.id}`)).body.quotations[0]; assert.equal(q.amount, 610000); assert.equal((await api('POST', `/quotes/${q.id}/accept`, { tok: A, body: {} })).status, 200); },
     'Shipment Dispatched': async () => { assert.equal((await ADM.call('POST', `/admin/orders-api/trade/${imp.id}/freight`, { freight_ref: 'AWB-123', carrier: 'Air Test' })).status, 200); },
     'Customs Clearance': async () => { const c = await ADM.call('POST', `/admin/orders-api/trade/${imp.id}/customs`, { kind: 'import', border: 'Douala Airport' }); assert.equal(c.status, 201, JSON.stringify(c.body)); const row = (await sql('SELECT id FROM customs_declarations WHERE number=:n', { n: c.body.number }))[0];

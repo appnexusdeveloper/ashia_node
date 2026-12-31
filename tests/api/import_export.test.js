@@ -42,8 +42,8 @@ test.before(async () => {
   await models.sequelize.authenticate(); await require('../../src/middleware/session').init();
   server = http.createServer(app); await new Promise((r) => server.listen(0, '127.0.0.1', r)); base = `http://127.0.0.1:${server.address().port}`;
   ADM = await new Session().login('admin@ashialogistics.com', 'Admin@12345'); OPS = await mkUser('operations_manager');
-  A = await register(1, 'company'); B = await register(2, 'individual'); custA = (await sql('SELECT c.id FROM customers c JOIN users u ON u.id=c.user_id WHERE u.email=:e', { e: `or1${stamp}@example.com` }))[0];
-  if (!custA) { await api('GET', '/customer/profile', { tok: A }); custA = (await sql('SELECT c.id FROM customers c JOIN users u ON u.id=c.user_id WHERE u.email=:e', { e: `or1${stamp}@example.com` }))[0]; }
+  A = await register(1, 'company'); B = await register(2, 'individual'); custA = (await sql('SELECT c.id FROM customers c JOIN app_accounts u ON u.id=c.user_id WHERE u.email=:e', { e: `or1${stamp}@example.com` }))[0];
+  if (!custA) { await api('GET', '/customer/profile', { tok: A }); custA = (await sql('SELECT c.id FROM customers c JOIN app_accounts u ON u.id=c.user_id WHERE u.email=:e', { e: `or1${stamp}@example.com` }))[0]; }
 });
 test.after(async () => { server.close(); await models.sequelize.close(); });
 

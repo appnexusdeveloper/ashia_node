@@ -61,6 +61,10 @@ async function reverseFx(id, reason, user) {
 }
 const fxEntries = (bookingId) => q('SELECT * FROM xb_fx_entries WHERE booking_id = :b ORDER BY id', { b: bookingId });
 /** Provider-side view: own payouts only, in the payout currency; never customer price or margin. */
-const myPayouts = (transporterId) => q('SELECT leg_id, shipment_id, amount, currency, reimbursements, status, released_at FROM xb_provider_payables WHERE transporter_id = :t ORDER BY id DESC', { t: transporterId });
+const myPayouts = async (transporterId) => {
+  const rows = await q('SELECT leg_id, shipment_id, amount, currency, reimbursements, status, released_at FROM xb_provider_payables WHERE transporter_id = :t ORDER BY id DESC', { t: transporterId });
+  for (const r of rows) { const why = r.status === 'released' ? [] : await blockers(r.leg_id); r.hold_reasons = why; r.hold_reason = why.join(' ') || null; }
+  return rows;
+};
 
 module.exports = { createPayable, forShipment, setInvoice, blockers, release, reverseFx, fxEntries, myPayouts };

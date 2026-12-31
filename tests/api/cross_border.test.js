@@ -103,7 +103,7 @@ test('extra charges: evidence, admin decision, customer decision; duties pass-th
   const d = await CH.decide(c.id, { decision: 'approve', bearer: 'customer', reason: 'Customer cargo overweight' }, null); assert.equal(d.status, 'awaiting_customer');
   assert.equal((await CH.customerList(bookingId)).length >= 1, true);
   assert.equal((await CH.customerDecide(c.id, bookingId, { decision: 'approve', idempotency_key: 'cd-' + tag })).status, 'approved');
-  const p = await CH.recordPassThrough(shipmentId, { kind: 'duty', amount: '120000', currency: 'XAF', holds_delivery: true }, null); assert.ok(p.length >= 1);
+  const p = await CH.recordPassThrough(shipmentId, { kind: 'duty', amount: '120000', currency: 'XAF', holds_delivery: true, reference: 'ASM-1' }, null); assert.ok(p.length >= 1);
   await rejects(O.recordEvent(shipmentId, { type: 'DELIVERED', idempotency_key: 'dl-' + tag, admin_override: false }), /./);   // blocked (order/gates)
 });
 
@@ -202,4 +202,105 @@ test('FX settings drive quote validity/rounding; currency decimals; trip view', 
   await run("UPDATE currencies SET decimals = 0 WHERE code = 'XAF'");
   await rejects(QT.create(bookingId, { customer_currency: 'XAF', change_order_reason: 'test', items: [{ side: 'customer', kind: 'freight', amount: '100.50', currency: 'XAF' }, { side: 'provider', kind: 'freight', amount: '50', currency: 'XAF' }] }, null), /decimal/);
   await run("UPDATE currencies SET decimals = 2 WHERE code = 'XAF'");
+});
+
+const xbShipmentFor = async (number) => {
+  await run("INSERT INTO bookings (number, customer_id, service, origin, destination, pickup_date, amount, status, corridor_id, created_at, updated_at) VALUES (:n,:c,'international','N''Djamena','Douala','2027-01-10',0,'Pending',:k,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", { n: number, c: customerId, k: corridorId });
+  const bk = (await q('SELECT id FROM bookings WHERE number = :n', { n: number }))[0].id;
+  await run("INSERT INTO shipments (number, booking_id, customer_id, service, origin, destination, status, created_at, updated_at) VALUES (:n,:b,:c,'international','N''Djamena','Douala','Pending',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", { n: number, b: bk, c: customerId });
+  return (await q('SELECT id FROM shipments WHERE number = :n', { n: number }))[0].id;
+};
+
+test('guide: a driver customs release is evidence only until the office releases it', async () => {
+  const A = require('../../src/services/CrossBorderApp');
+  const id = await xbShipmentFor('XR-' + tag);
+  assert.equal((await A.customsRelease(id, { reference: 'REL-1' }, [])).status, 'pending_verification');
+  assert.equal(await A.customsReleased(id), false);
+  const [f] = await O.filings(id); assert.equal(f.status, 'submitted');
+  await O.saveFiling(id, { status: 'released' }, null, f.id);
+  assert.equal(await A.customsReleased(id), true);
+  assert.equal((await A.customsRelease(id, { reference: 'REL-2' }, [])).status, 'verified');   // cannot overwrite a release
+  assert.equal((await O.filings(id))[0].reference, 'REL-1');
+});
+
+test('guide: rules carry a source and only apply inside their effective dates', async () => {
+  const base = { doc_code: 'DATED_' + tag, name: 'Dated permit', provided_by: 'Shipper', needed_before: 'Pickup', reviewed_by: 'Documentation officer', source: 'Test circular', effective_from: '2027-06-01' };
+  await rejects(MS.save('document-requirements', null, { ...base, effective_from: 'soon' }), /must be a date/);
+  const row = await MS.save('document-requirements', null, base);
+  const has = async (on) => (await X.documentRequirements({ corridor: corridorId, on })).some((d) => d.doc_code === base.doc_code);
+  assert.equal(await has('2027-05-31'), false); assert.equal(await has('2027-06-01'), true);
+  await MS.remove('document-requirements', row.id);
+});
+
+test('guide: immigration is recorded and verified separately from customs', async () => {
+  const IM = require('../../src/services/CrossBorderImmigration');
+  const before = (await O.filings(shipmentId)).length;
+  const b = { direction: 'exit', country: 'TD', idempotency_key: 'im-' + tag };
+  const r = await IM.record(shipmentId, b); assert.equal(r.status, 'reported');
+  assert.equal((await IM.record(shipmentId, b)).id, r.id);
+  await rejects(IM.record(shipmentId, { ...b, country: 'NG', idempotency_key: 'im2-' + tag }), /country must be one of/);
+  await rejects(IM.review(r.id, { decision: 'verified' }), /reference or evidence/);
+  await rejects(IM.review(r.id, { decision: 'exception' }), /note is required/);
+  assert.equal((await IM.review(r.id, { decision: 'exception', note: 'No stamp' })).status, 'exception');
+  await rejects(IM.review(r.id, { decision: 'verified' }), /Already exception/);
+  assert.equal((await O.filings(shipmentId)).length, before);
+});
+
+test('guide: a transit corridor cannot skip the transit declaration', async () => {
+  await run("UPDATE xb_corridors SET transit_countries = 'CF' WHERE id = :i", { i: corridorId });
+  try {
+    const id = await xbShipmentFor('XT-' + tag);
+    await run("INSERT INTO xb_border_events (shipment_id, type, event_time, server_time, actor, idempotency_key, created_at, updated_at) VALUES (:s,'BORDER_DEPARTED_EXPORT',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'system',:k,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", { s: id, k: 'xt0-' + tag });
+    const ev = (type) => O.recordEvent(id, { type, idempotency_key: `xt-${tag}-${type}` }, 'admin');
+    await rejects(ev('BORDER_ARRIVED_IMPORT'), /expected TRANSIT_COUNTRY_ENTERED/);
+    await rejects(ev('TRANSIT_COUNTRY_ENTERED'), /transit declaration/);
+  } finally { await run('UPDATE xb_corridors SET transit_countries = NULL WHERE id = :i', { i: corridorId }); }
+});
+
+test('guide: duties need an assessment number and are recorded once', async () => {
+  const id = await xbShipmentFor('XD-' + tag); const b = { kind: 'duty', amount: '5000', currency: 'XAF' };
+  await rejects(CH.recordPassThrough(id, b, null), /assessment number/);
+  await CH.recordPassThrough(id, { ...b, reference: 'A-9' }, null);
+  assert.equal((await CH.recordPassThrough(id, { ...b, reference: 'A-9' }, null)).length, 1);
+  await rejects(CH.recordPassThrough(id, { ...b, reference: 'A-9', amount: '6000' }, null), /already recorded/);
+});
+
+test('guide: each transit country needs its own declaration', async () => {
+  await run("UPDATE xb_corridors SET transit_countries = 'CF,NG' WHERE id = :i", { i: corridorId });
+  try {
+    const id = await xbShipmentFor('XM-' + tag);
+    const approve = async (country) => { const f = (await O.saveFiling(id, { type: 'transit', country })).pop(); await O.saveFiling(id, { status: 'approved' }, null, f.id); };
+    await run("INSERT INTO xb_border_events (shipment_id, type, event_time, server_time, actor, idempotency_key, created_at, updated_at) VALUES (:s,'BORDER_DEPARTED_EXPORT',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'system',:k,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", { s: id, k: 'xm0-' + tag });
+    const enter = (n) => O.recordEvent(id, { type: 'TRANSIT_COUNTRY_ENTERED', idempotency_key: 'xm' + n + tag }, 'admin');
+    await approve('CF'); await rejects(enter(1), /for NG/);
+    await approve('NG'); assert.equal((await enter(2)).duplicate, false);
+  } finally { await run('UPDATE xb_corridors SET transit_countries = NULL WHERE id = :i', { i: corridorId }); }
+});
+
+test('guide: conditional and review routes warn, blocked routes refuse', async () => {
+  const check = () => X.validateBooking({ corridor_id: corridorId, documents: ['COMMERCIAL_INVOICE'] });
+  try {
+    for (const s of ['conditional', 'review']) { await X.setStatus('corridor', corridorId, s, 'Check first'); const r = await check(); assert.equal(r.ok, true); assert.ok(r.warnings.some((w) => w.code === 'CORRIDOR_' + s.toUpperCase())); }
+    await X.setStatus('corridor', corridorId, 'blocked', 'Closed'); assert.equal((await check()).ok, false);
+  } finally { await X.setStatus('corridor', corridorId, 'active', 'Reopened'); }
+});
+
+test('guide: the driver app cannot skip the inspection and loading checks mid-trip', async () => {
+  const A = require('../../src/services/CrossBorderApp'); const id = await xbShipmentFor('XG-' + tag);
+  await rejects(A.recordBorderEvent(id, { type: 'BORDER_ARRIVED', idempotency_key: 'xg-' + tag }, 'in_transit'), /checklist/i);
+  for (const item of ['seal', 'front', 'rear', 'left', 'right', 'cargo', 'documents']) await A.checklistSave(id, { item, evidence: item + '.jpg' });
+  await rejects(A.recordBorderEvent(id, { type: 'BORDER_ARRIVED', idempotency_key: 'xg-' + tag }, 'in_transit'), /before loading|cargo check/);
+  assert.ok(!(await O.events(id)).some((e) => e.type === 'PICKED_UP'));
+});
+
+test('guide: cargo rules apply to the export, transit and import country they are set for', async () => {
+  const kw = 'zzgood' + tag.toLowerCase(); const check = () => X.validateBooking({ corridor_id: corridorId, commodity: kw, documents: ['COMMERCIAL_INVOICE'] });
+  const add = (country, direction, rule) => MS.save('cargo-rules', null, { country, keyword: kw, rule, direction });
+  await run("UPDATE xb_corridors SET transit_countries = 'CF' WHERE id = :i", { i: corridorId });
+  const rows = [];
+  try {
+    rows.push(await add('TD', 'import', 'prohibited')); assert.equal((await check()).ok, true);   // import ban does not stop export from Chad
+    rows.push(await add('TD', 'export', 'restricted')); assert.ok((await check()).warnings.some((w) => w.code === 'LICENCE_CHECK'));
+    rows.push(await add('CF', 'transit', 'prohibited')); assert.ok((await check()).errors.some((e) => /transit in CF/.test(e.message)));
+  } finally { for (const r of rows) await MS.remove('cargo-rules', r.id); await run('UPDATE xb_corridors SET transit_countries = NULL WHERE id = :i', { i: corridorId }); }
 });

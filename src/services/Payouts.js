@@ -98,6 +98,8 @@ class Payouts {
       return p;
     }, outer);
     if (statusPush && !outer) require('./PartnerAppAdmin').pushEvent(statusPush.tid, { type: 'settlement', entity: 'settlement', id: statusPush.id, status: String(statusPush.status).toLowerCase() }, `Settlement ${statusPush.status}`, `Settlement ${statusPush.number} is now ${statusPush.status}.`).catch(() => {});
+    // a marketplace trip earning already released to the wallet is never credited a second time
+    if (walletCredit) { const [x] = await models.sequelize.query("SELECT COALESCE(SUM(t.amount),0) v FROM wallet_transactions t JOIN wallets w ON w.id = t.wallet_id WHERE w.owner_type = 'partner' AND w.owner_id = :p AND t.source = 'earning' AND t.mode = :m AND t.booking_id IN (SELECT s.booking_id FROM dispatches d JOIN shipments s ON s.id = d.shipment_id WHERE d.payout_id = :i)", { replacements: { p: walletCredit.partner, m: require('../support/PaymentMode').mode(), i: saved.id }, type: 'SELECT' }); walletCredit.amount = Math.max(0, Math.round((walletCredit.amount - Number(x.v)) * 100) / 100); }
     if (walletCredit && !outer && walletCredit.amount > 0) await require('./Wallets').move('partner', walletCredit.partner, 'credit', walletCredit.amount, { source: 'payout', reference: walletCredit.number, actor: { id: walletCredit.user && walletCredit.user.id, name: walletCredit.user && walletCredit.user.name, role: walletCredit.user && walletCredit.user.role }, note: `Payout ${walletCredit.number} paid` }).catch((e) => console.error('[wallet] payout credit failed', e.message));
     return saved;
   }

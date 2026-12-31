@@ -62,7 +62,11 @@ async function adminView(bookingId, version) {
   return { ...qt, fx_snapshot: JSON.parse(qt.fx_snapshot), items: await q('SELECT * FROM xb_quote_items WHERE quote_id = :i ORDER BY id', { i: qt.id }) };
 }
 const versions = (bookingId) => q('SELECT id, version, status, customer_currency, customer_total, margin_pct, fx_valid_until, created_at FROM xb_quotes WHERE booking_id = :b ORDER BY version DESC', { b: bookingId });
-async function send(bookingId, version) { const r = await run("UPDATE xb_quotes SET status = 'sent', updated_at = CURRENT_TIMESTAMP WHERE booking_id = :b AND version = :v AND status = 'draft'", { b: bookingId, v: version }); return adminView(bookingId, version); }
+async function send(bookingId, version) {
+  const [draft] = await q("SELECT 1 AS x FROM xb_quotes WHERE booking_id = :b AND version = :v AND status = 'draft'", { b: bookingId, v: version });
+  await run("UPDATE xb_quotes SET status = 'sent', updated_at = CURRENT_TIMESTAMP WHERE booking_id = :b AND version = :v AND status = 'draft'", { b: bookingId, v: version });
+  if (draft) { const [b] = await q('SELECT customer_id FROM bookings WHERE id = :b', { b: bookingId }); await require('./CrossBorderFlow').toCustomer(b && b.customer_id, 'Quote ready', 'Your cross-border quote is ready.', { code: 'quote_ready', booking_id: Number(bookingId), type: 'quote' }); }
+  return adminView(bookingId, version); }
 
 /** Customer-safe view: customer items, total, exclusions, rate and validity, transit range. Never provider cost, payout or margin. */
 async function customerView(bookingId) {

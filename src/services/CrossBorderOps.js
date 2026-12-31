@@ -35,8 +35,8 @@ async function saveFiling(shipmentId, b, user, id) {
   if (b.status && !ST.includes(b.status)) throw new HttpError(422, `status must be one of: ${ST.join(', ')}.`);
   if (b.status === 'rejected' && !String(b.rejection_reason || '').trim()) throw new HttpError(422, 'A rejection reason is required.');
   if (!id) {
-    await run(`INSERT INTO xb_customs_filings (shipment_id, border_post_id, type, responsible_party, broker_id, reference, status, created_at, updated_at) VALUES (:s,:bp,:t,:rp,:br,:ref,'pending',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
-      { s: shipmentId, bp: b.border_post_id || null, t: b.type, rp: b.responsible_party || 'broker', br: b.broker_id || null, ref: b.reference || null });
+    await run(`INSERT INTO xb_customs_filings (shipment_id, country, border_post_id, type, responsible_party, broker_id, reference, status, created_at, updated_at) VALUES (:s,:co,:bp,:t,:rp,:br,:ref,'pending',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+      { s: shipmentId, co: b.country ? String(b.country).toUpperCase().slice(0, 2) : null, bp: b.border_post_id || null, t: b.type, rp: b.responsible_party || 'broker', br: b.broker_id || null, ref: b.reference || null });
     return filings(shipmentId);
   }
   const [f] = await q('SELECT * FROM xb_customs_filings WHERE id = :id AND shipment_id = :s', { id, s: shipmentId }); if (!f) throw new HttpError(404, 'Filing not found.');
@@ -49,6 +49,17 @@ async function saveFiling(shipmentId, b, user, id) {
   return filings(shipmentId);
 }
 
+const transitCountries = async (shipmentId) => { const [r] = await q('SELECT c.transit_countries FROM shipments s JOIN bookings b ON b.id = s.booking_id JOIN xb_corridors c ON c.id = b.corridor_id WHERE s.id = :s', { s: shipmentId }); return String((r && r.transit_countries) || '').split(',').map((x) => x.trim().toUpperCase()).filter(Boolean); };
+/** Every transit country needs its own approved declaration (a filing without a country only counts when there is one transit country). */
+async function transitGate(shipmentId) {
+  const countries = await transitCountries(shipmentId);
+  const rows = await q("SELECT country, status FROM xb_customs_filings WHERE shipment_id = :s AND type = 'transit' ORDER BY id", { s: shipmentId });
+  for (const c of countries.length ? countries : [null]) {
+    const last = rows.filter((r) => r.country === c || (!r.country && countries.length <= 1)).pop();
+    if (!last || !['approved', 'released'].includes(last.status)) return `The transit declaration${c ? ' for ' + c : ''} must be approved before entering the transit country.`;
+  }
+  return null;
+}
 const gate = async (shipmentId, type, ev) => {
   const [exp] = await q("SELECT status FROM xb_customs_filings WHERE shipment_id = :s AND type = 'export' ORDER BY id DESC LIMIT 1", { s: shipmentId });
   const [imp] = await q("SELECT status, release_receipt FROM xb_customs_filings WHERE shipment_id = :s AND type = 'import' ORDER BY id DESC LIMIT 1", { s: shipmentId });
@@ -57,7 +68,7 @@ const gate = async (shipmentId, type, ev) => {
     const seal = await q("SELECT 1 FROM xb_border_events WHERE shipment_id = :s AND type = 'SEAL_CHECK' LIMIT 1", { s: shipmentId });
     if (!seal.length) return 'A seal record is required before crossing the border.';
   }
-  if (type === 'TRANSIT_COUNTRY_ENTERED') { const [tr] = await q("SELECT status FROM xb_customs_filings WHERE shipment_id = :s AND type = 'transit' ORDER BY id DESC LIMIT 1", { s: shipmentId }); if (tr && !['approved', 'released'].includes(tr.status)) return 'The transit declaration must be approved before entering the transit country.'; }
+  if (type === 'TRANSIT_COUNTRY_ENTERED') { const e = await transitGate(shipmentId); if (e) return e; }
   if (type === 'DELIVERED') {
     const e = await require('./CrossBorderExtra').openExceptionBlock(shipmentId); if (e) return e;
     const [sl] = await q("SELECT evidence FROM xb_border_events WHERE shipment_id = :s AND type = 'SEAL_CHECK' ORDER BY id DESC LIMIT 1", { s: shipmentId });
@@ -86,7 +97,7 @@ async function recordEvent(shipmentId, b, actor = 'driver') {
   const reject = async (reason) => { await run('INSERT INTO xb_rejected_events (shipment_id, type, reason, payload, created_at, updated_at) VALUES (:s,:t,:r,:p,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)', { s: shipmentId, t: type, r: reason, p: JSON.stringify(b).slice(0, 4000) }); throw new HttpError(422, reason); };
   const [sh] = await q('SELECT id FROM shipments WHERE id = :s', { s: shipmentId }); if (!sh) throw new HttpError(404, 'Shipment not found.');
   const ev = b.evidence || {};
-  const sigOk = require('./CrossBorderExtra').checkSignature(shipmentId, b);
+  const sigOk = ['system', 'admin'].includes(actor) ? null : require('./CrossBorderExtra').checkSignature(shipmentId, b);   // only device events are signed
   if (sigOk === false) await reject('Event signature is missing or invalid.');
   if (actor === 'driver') { const [dl] = await q("SELECT driver_id FROM xb_shipment_legs WHERE shipment_id = :s AND status <> 'done' AND driver_id IS NOT NULL ORDER BY seq LIMIT 1", { s: shipmentId }); const dc = dl && await require('./CrossBorderExtra').driverClearance(dl.driver_id); if (dc) await reject(dc); }
   const need = await evidenceFor(type);
@@ -95,7 +106,8 @@ async function recordEvent(shipmentId, b, actor = 'driver') {
   const [last] = await q("SELECT type FROM xb_border_events WHERE shipment_id = :s AND type IN (" + MILESTONES.map((m) => `'${m}'`).join(',') + ') ORDER BY id DESC LIMIT 1', { s: shipmentId });
   if (!REPEATABLE.has(type)) {
     const li = last ? MILESTONES.indexOf(last.type) : -1; const ti = MILESTONES.indexOf(type);
-    const skipped = MILESTONES.slice(li + 1, ti).filter((m) => !OPTIONAL.has(m));
+    const transits = (await transitCountries(shipmentId)).length > 0;   // a transit corridor cannot skip its transit steps
+    const skipped = MILESTONES.slice(li + 1, ti).filter((m) => !OPTIONAL.has(m) || (transits && m.startsWith('TRANSIT_')));
     if (ti <= li || (skipped.length && !b.admin_override)) await reject(ti <= li ? `${type} is out of order (already past it).` : `${type} is out of order; expected ${skipped[0]} first.`);
     if (b.admin_override && !String(b.override_reason || '').trim()) await reject('An admin override needs a reason.');
     const g = await gate(shipmentId, type, ev); if (g && !b.admin_override) await reject(g);

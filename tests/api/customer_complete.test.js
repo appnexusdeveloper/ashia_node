@@ -7,6 +7,7 @@ if (process.env.DB_DIALECT !== 'sqlite' && process.env.ALLOW_WRITE_TESTS !== '1'
   throw new Error('These tests create records. Run them with `npm test` (isolated SQLite) - refusing to write to the configured database.');
 }
 process.env.APP_ENV = process.env.APP_ENV || 'local';
+process.env.BIDDING_FLOW = 'admin';   // fixed tariff / admin quote flow; the default transporter-bidding flow is covered by bidding.test.js and road_auto_flow.test.js
 const app = require('../../src/app');
 const models = require('../../src/models');
 
@@ -267,8 +268,8 @@ test('statistics, announcements, refunds, dispute, confirm, policy, approval', a
   assert.equal((await api('GET', `/bookings/${bk.id}/cancellation-policy`, { token: A })).body.data.can_request_cancellation, false);
 
   await run("INSERT INTO booking_changes (booking_id, change_type, reason, fee, refund, status, created_at, updated_at) VALUES (:b,'Cancellation','Changed plans',50,400,'Refunded',:t,:t)", { b: bk.id, t: new Date() });
-  const rf = (await api('GET', '/customer/refunds', { token: A })).body.data; assert.equal(rf.length, 1); assert.equal(rf[0].refund, 400);
-  assert.equal((await api('GET', '/customer/refunds', { token: B })).body.data.length, 0);
+  const rf = (await api('GET', '/customer/refunds', { token: A })).body.data; assert.equal(rf.cancellation_refunds.length, 1); assert.equal(rf.cancellation_refunds[0].refund, 400);
+  const other = (await api('GET', '/customer/refunds', { token: B })).body.data; assert.equal(other.cancellation_refunds.length, 0); assert.equal(other.items.length, 0);
 
   const [inv] = await sql('SELECT id FROM invoices WHERE customer_id=:c LIMIT 1', { c: custA.id });
   await run("INSERT INTO payments (number, invoice_id, customer_id, method, amount, fee, paid_on, status, created_at, updated_at) VALUES (:n,:i,:c,'Card',900,0,:d,'Success',:t,:t)", { n: `PAY-CC${stamp}`, i: inv.id, c: custA.id, d: days(0), t: new Date() });

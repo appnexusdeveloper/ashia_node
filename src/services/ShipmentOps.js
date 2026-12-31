@@ -590,12 +590,15 @@ S.decideCancel = async (cid, b, c) => {
 /** Finance confirms a refund was actually paid out through the payment channel; the reference is stored and audited. Invoices/payments are not altered. */
 S.settleRefund = async (cid, b, c) => {
   b = b || {}; if (!String(b.reference || '').trim()) throw err(422, 'Enter the refund transaction reference.', { reference: 'Reference is required.' });
-  return sq.transaction(async (t) => {
+  const done = await sq.transaction(async (t) => {
     const x = await one("SELECT * FROM shipment_cancellations WHERE id = :id AND status = 'Approved' AND refund_status = 'Review Required'", { id: cid }, t); if (!x) throw err(404, 'No refund awaiting settlement for this cancellation.');
     await run("UPDATE shipment_cancellations SET refund_status='Refunded', refund_reference=:r, refunded_at=:at, refunded_by=:u, updated_at=:at WHERE id=:id", { r: String(b.reference).slice(0, 80), at: now(), u: c.user.id, id: cid }, t);
     await audit(t, x.shipment_id, 'Shipment Updated', c, { desc: `Refund of ${x.refund_amount} settled (ref ${b.reference})`, old: { refund_status: 'Review Required' }, new: { refund_status: 'Refunded', refund_reference: b.reference } });
-    return { id: x.shipment_id, refund_status: 'Refunded' };
+    return { id: x.shipment_id, refund_status: 'Refunded', _amount: Number(x.refund_amount) };
   });
+  const sh = await one('SELECT s.customer_id, s.booking_id, b.currency FROM shipments s LEFT JOIN bookings b ON b.id = s.booking_id WHERE s.id = :id', { id: done.id });
+  if (sh) await require('./Wallets').testMove('customer', sh.customer_id, 'credit', done._amount, sh.currency || 'XAF', { bookingId: sh.booking_id, source: 'refund', reference: String(b.reference).slice(0, 80), note: 'Refund of cancelled shipment' });
+  const { _amount, ...out } = done; return out;
 };
 
 S.reportFailure = async (id, b, c, file) => {

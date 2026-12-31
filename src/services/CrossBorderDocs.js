@@ -13,7 +13,7 @@ const custOf = async (bookingId) => ((await q('SELECT customer_id FROM bookings 
 async function upload(bookingId, b, uploader = 'customer') {
   const code = String(b.doc_code || '').toUpperCase(); if (!code) throw new HttpError(422, 'doc_code is required.');
   const [bk] = await q('SELECT id, corridor_id FROM bookings WHERE id = :b', { b: bookingId }); if (!bk) throw new HttpError(404, 'Booking not found.');
-  const reqs = await X.documentRequirements({ corridor: bk.corridor_id, cargo: b.cargo_category }); const rq = reqs.find((r) => r.doc_code === code);
+  const reqs = await X.documentRequirements({ corridor: bk.corridor_id, cargo: b.cargo_category, on: bk.pickup_date }); const rq = reqs.find((r) => r.doc_code === code);
   if (!rq && !b.allow_other) throw new HttpError(422, 'This document is not on the corridor checklist.');
   if (b.file_base64) b = { ...b, file_ref: require('./CrossBorderFlow').storeFile(b.file_name, b.file_base64) };   // private storage, served only through short-lived signed URLs
   if (!String(b.file_ref || '').trim()) throw new HttpError(422, 'file_ref or file_base64 is required.');
@@ -34,15 +34,15 @@ async function reviewDoc(id, b, user) {
   const reason = String(b.reason || '').trim(); if (dec !== 'approve' && reason.length < 3) throw new HttpError(422, 'A reason is required.');
   const due = dec === 'approve' ? null : new Date(Date.now() + (Number(b.due_hours) || 48) * 36e5).toISOString().slice(0, 19).replace('T', ' ');
   await run('UPDATE xb_booking_documents SET status = :s, reject_reason = :r, due_at = :d, reviewer_id = :u, reviewed_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = :i', { s: dec === 'approve' ? 'approved' : dec === 'reject' ? 'rejected' : 'correction', r: dec === 'approve' ? null : reason.slice(0, 255), d: due, u: user ? user.id : null, i: id });
-  if (dec !== 'approve') await notify(await custOf(d.booking_id), 'Document needs correction', `Please upload a corrected ${d.doc_code.replace(/_/g, ' ').toLowerCase()}: ${reason}`, { booking_id: d.booking_id, doc_code: d.doc_code });
+  if (dec !== 'approve') await notify(await custOf(d.booking_id), 'Document needs correction', `Please upload a corrected ${d.doc_code.replace(/_/g, ' ').toLowerCase()}: ${reason}`, { code: 'document_correction', booking_id: d.booking_id, doc_code: d.doc_code });
   return (await q('SELECT * FROM xb_booking_documents WHERE id = :i', { i: id }))[0];
 }
 /** Checklist with latest status per document: missing / under_review / approved / rejected (with reason). Customer sees only customer-visible items. */
 async function checklist(bookingId, { customer = false, cargo } = {}) {
   const [bk] = await q('SELECT corridor_id FROM bookings WHERE id = :b', { b: bookingId }); if (!bk) throw new HttpError(404, 'Booking not found.');
-  const reqs = await X.documentRequirements({ corridor: bk.corridor_id, cargo }); const out = [];
-  for (const r of reqs) { if (customer && !r.customer_visible) continue; const [d] = await q('SELECT version, status, reject_reason, due_at, file_ref FROM xb_booking_documents WHERE booking_id = :b AND doc_code = :c ORDER BY version DESC LIMIT 1', { b: bookingId, c: r.doc_code });
-    out.push({ doc_code: r.doc_code, name: r.name, provided_by: r.provided_by, needed_before: r.needed_before, mandatory: !!r.mandatory, status: d ? (d.status === 'correction' ? 'rejected' : d.status) : 'missing', reason: d ? d.reject_reason : null, due_at: d ? d.due_at : null, version: d ? d.version : 0, versions: d ? (await history(bookingId, r.doc_code)).length : 0 }); }
+  const reqs = await X.documentRequirements({ corridor: bk.corridor_id, cargo, on: bk.pickup_date }); const out = [];
+  for (const r of reqs) { if (customer && !r.customer_visible) continue; const [d] = await q('SELECT id, version, status, reject_reason, due_at, file_ref FROM xb_booking_documents WHERE booking_id = :b AND doc_code = :c ORDER BY version DESC LIMIT 1', { b: bookingId, c: r.doc_code });
+    out.push({ id: d ? d.id : null, doc_code: r.doc_code, name: r.name, provided_by: r.provided_by, needed_before: r.needed_before, mandatory: !!r.mandatory, status: d ? (d.status === 'correction' ? 'rejected' : d.status) : 'missing', reason: d ? d.reject_reason : null, due_at: d ? d.due_at : null, version: d ? d.version : 0, versions: d ? (await history(bookingId, r.doc_code)).length : 0 }); }
   return out;
 }
 

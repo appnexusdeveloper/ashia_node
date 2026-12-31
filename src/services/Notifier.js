@@ -16,7 +16,7 @@ async function pushData(type, data) {
   if (!shipmentId && (type === 'shipment' || d.shipment)) shipmentId = await find('shipments', d.shipment || d.reference);
   if (!customsId && (type === 'customs' || d.customs)) customsId = await find('customs_declarations', d.customs || d.reference);
   if (!customsId && type === 'customs' && d.customs) { const [r] = await q('SELECT declaration_id id FROM ie_clearances WHERE ref=:n', { n: String(d.customs) }).catch(() => []); customsId = r ? r.id : null; }
-  return { type: String(type), booking_id: bookingId == null ? '' : String(bookingId), reference: ref == null ? '' : String(ref), ...(quoteId ? { quote_id: String(quoteId) } : {}), ...(shipmentId ? { shipment_id: String(shipmentId) } : {}), ...(customsId ? { customs_id: String(customsId) } : {}), ...(d.status ? { status: String(d.status) } : {}) };
+  return { type: String(type), booking_id: bookingId == null ? '' : String(bookingId), reference: ref == null ? '' : String(ref), ...(quoteId ? { quote_id: String(quoteId) } : {}), ...(shipmentId ? { shipment_id: String(shipmentId) } : {}), ...(customsId ? { customs_id: String(customsId) } : {}), ...(d.status ? { status: String(d.status) } : {}), ...(d.code ? { code: String(d.code) } : {}) };
 }
 async function pushTo(customerId, type, title, body, data) {
   if (String(process.env.NOTIFY_PUSH || 'on').toLowerCase() === 'off') return;
@@ -24,6 +24,11 @@ async function pushTo(customerId, type, title, body, data) {
 }
 async function notify(customerId, type, title, body, data) {
   if (!customerId) return;
+  // every notification about a booking carries booking_id, so the app can open it
+  try {
+    if (data && !data.booking_id && data.booking) { const [b] = await q('SELECT id FROM bookings WHERE number = :n', { n: String(data.booking) }); if (b) data = { ...data, booking_id: b.id }; }
+    if (data && !data.booking_id && (data.shipment_id || data.shipment)) { const [s] = await q('SELECT booking_id FROM shipments WHERE id = :i OR number = :n', { i: Number(data.shipment_id) || 0, n: String(data.shipment || '') }); if (s && s.booking_id) data = { ...data, booking_id: s.booking_id }; }
+  } catch (e) { /* best effort */ }
   const t = new Date();
   try { await sequelize.query('INSERT INTO notifications (customer_id, type, title, body, data, created_at, updated_at) VALUES (:c,:ty,:ti,:b,:d,:t,:t)', { replacements: { c: customerId, ty: type, ti: String(title).slice(0, 120), b: String(body || '').slice(0, 255), d: JSON.stringify(data || {}), t } }); } catch (e) { /* in-app is best effort */ }
   try { await pushTo(customerId, type, title, body, data); } catch (e) { /* push is best effort */ }

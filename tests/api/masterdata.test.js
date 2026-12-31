@@ -180,11 +180,14 @@ test('global operations: exceptions are validated; delayed, at-risk and live lis
     return number;
   };
   const late = await mkShip('L', 'In Transit', -3); const soon = await mkShip('S', 'In Transit', 1); const fine = await mkShip('F', 'In Transit', 12); const done = await mkShip('D', 'Delivered', -5);
+  const board = JSON.parse(await (await req('/admin/smart-alert-api/delayed-at-risk', { headers: { accept: 'application/json' } })).text());   // the board is drawn in the browser from this feed
+  const inBucket = (b) => (board.items || board.data.items).filter((i) => i.bucket === b).map((i) => i.number);
   const page = await html('/admin/global-ops/delayed-at-risk');
-  assert.ok(page.includes(late), 'an overdue active shipment is listed as delayed'); assert.ok(page.includes(soon), 'a shipment due tomorrow is listed as at risk');
-  assert.ok(!page.includes(fine), 'an on-time shipment is not listed'); assert.ok(!page.includes(done), 'a delivered shipment is not listed'); assert.ok(!page.includes('TRP-78521'), 'no hard-coded demo rows');
+  assert.ok(inBucket('delayed').includes(late), 'an overdue active shipment is listed as delayed'); assert.ok(inBucket('at_risk').includes(soon), 'a shipment due tomorrow is listed as at risk');
+  const listed = [...inBucket('delayed'), ...inBucket('at_risk')]; assert.ok(!listed.includes(fine), 'an on-time shipment is not listed'); assert.ok(!listed.includes(done), 'a delivered shipment is not listed'); assert.ok(!page.includes('TRP-78521') && !listed.includes('TRP-78521'), 'no hard-coded demo rows');
   const live = await html('/admin/global-ops/live-tracking');
-  assert.ok(live.includes(late), 'live list shows real active shipments'); assert.ok(!live.includes('TRP-78532'), 'no hard-coded demo shipments on the live map');
+  assert.ok(live.includes('id="live-list"') && live.includes('/admin/smart-alert-api/live-positions'), 'the vehicle list is loaded from the live positions feed');
+  assert.equal((await req('/admin/smart-alert-api/live-positions', { headers: { accept: 'application/json' } })).status, 200); assert.ok(!live.includes('TRP-78532'), 'no hard-coded demo shipments on the live map');
   // exceptions
   const send = (a, extra = {}) => req('/admin/data/exceptions', { method: 'POST', body: new URLSearchParams({ _token: csrf, ...F(a), ...extra }).toString(), headers: H });
   const count = () => models.DatasetRecord.count({ where: { dataset: 'exceptions' } });
@@ -199,5 +202,5 @@ test('global operations: exceptions are validated; delayed, at-risk and live lis
   assert.equal((await models.DatasetRecord.findByPk(rec.id)).data[5], 'Resolved', 'can be resolved');
   await req(`/admin/data/exceptions/${rec.id}`, { method: 'POST', body: new URLSearchParams({ _token: csrf, _method: 'PUT', ...F([ok[0], late, 'Route deviation', 'High', ok[4], 'Open', off(0)]) }).toString(), headers: H });
   assert.equal((await models.DatasetRecord.findByPk(rec.id)).data[5], 'Resolved', 'a resolved exception cannot be reopened');
-  const kp = await html('/admin/global-ops/exceptions'); assert.ok(/Open Exceptions/.test(kp));
+  const kp = await html('/admin/global-ops/exceptions'); assert.ok(kp.includes('id="exboard"') && kp.includes('/admin/smart-alert-api/exceptions'), 'the screen is the live trip-exception board');
 });

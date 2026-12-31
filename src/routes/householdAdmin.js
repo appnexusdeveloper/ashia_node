@@ -3,6 +3,7 @@
 const Portal = require('../support/Portal');
 const P = require('../services/Pricing');
 const HH = require('../services/Household');
+const LM = require('../services/LocalMoves');
 const { sequelize } = require('../models');
 
 const BASE = '/admin/pricing/household-setup';
@@ -45,7 +46,9 @@ module.exports = (r, auth, gate) => {
       const items = await q('SELECT * FROM household_catalogue ORDER BY sort_order, id');
       const zones = (await q('SELECT * FROM service_zones ORDER BY id')).map((z) => ({ ...z, points: JSON.parse(z.polygon).map((p) => p.join(',')).join('\n') }));
       const [v] = await q('SELECT MAX(id) v FROM service_zone_versions');
-      return res.render('screens/household-setup', { module: 'pricing', mod: m, slug: 'household-setup', screen: { title: 'Household Setup' }, dash: null, items, zones, version: v && v.v, categories: HH.CATEGORIES, canWrite: P.can(req.user, 'tariff'), ok: str(req.query.ok), error: str(req.query.error) });
+      const local = { ...(await LM.settings()), bid_radius_km: (await require('../services/Bidding').cfg()).radius_km };
+      const classes = await q('SELECT id, name, country, capacity_kg, local_suitable FROM rp_vehicle_classes WHERE active = :a ORDER BY country, capacity_kg', { a: true });
+      return res.render('screens/household-setup', { local, classes, module: 'pricing', mod: m, slug: 'household-setup', screen: { title: 'Household Setup' }, dash: null, items, zones, version: v && v.v, categories: HH.CATEGORIES, canWrite: P.can(req.user, 'tariff'), ok: str(req.query.ok), error: str(req.query.error) });
     } catch (e) { return next(e); }
   });
 
@@ -54,6 +57,21 @@ module.exports = (r, auth, gate) => {
     const id = /^\d+$/.test(str(b.id)) ? Number(b.id) : null;
     if (!id) out.code = `${out.name_en.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 40)}_${Date.now().toString(36)}`;
     await save('household_catalogue', id, out); return back(res, 'Item saved.');
+  }));
+
+  r.post(`${BASE}/local`, auth, gate, write, wrap(async (req, res) => {
+    const b = req.body || {}; const put = {};
+    for (const k of [...Object.keys(LM.DEFAULTS), 'bid_radius_km']) { const v = Number(b[k]); if (!(v > 0 && v <= 2000)) return back(res, 'Radii and the waiting time must be numbers from 1 to 2000.', true); put[k] = String(v); }
+    if (!(Number(put.local_radius_1_km) < Number(put.local_radius_2_km) && Number(put.local_radius_2_km) < Number(put.local_radius_3_km))) return back(res, 'Each local radius must be larger than the one before it.', true);
+    const now = new Date();
+    for (const [name, value] of Object.entries(put)) {
+      if ((await q('SELECT name FROM smart_alert_settings WHERE name = :n', { n: name })).length) await run('UPDATE smart_alert_settings SET value = :v, updated_at = :t WHERE name = :n', { n: name, v: value, t: now });
+      else await run('INSERT INTO smart_alert_settings (name, value, created_at, updated_at) VALUES (:n,:v,:t,:t)', { n: name, v: value, t: now });
+    }
+    const ticked = [].concat(b.local_class || []).map(Number).filter((n) => n > 0);
+    await run('UPDATE rp_vehicle_classes SET local_suitable = :n', { n: false });
+    if (ticked.length) await run('UPDATE rp_vehicle_classes SET local_suitable = :y WHERE id IN (:ids)', { y: true, ids: ticked });
+    return back(res, 'Local move settings saved.');
   }));
 
   r.post(`${BASE}/zones`, auth, gate, write, wrap(async (req, res) => {

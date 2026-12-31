@@ -58,6 +58,8 @@ r.get('/loads/:id/bookings', wrap((req) => H.bookingsOf(U(req), req.params.id)))
 r.get('/loads/:id/shipments', wrap((req) => H.shipmentsOf(U(req), req.params.id)));
 r.get('/transporters/:id/profile', wrap((req) => H.transporterProfile(U(req), req.params.id)));
 
+// quotations on road bookings (bidding flow): listed beside marketplace bids; a transporter sees only their own
+r.get('/road-quotations', wrap(async (req) => { const a = await H.actor(U(req)); if (a.kind === 'shipper') return []; const rows = await require('../services/SmartAlert').allQuotations(); return a.kind === 'transporter' ? rows.filter((x) => String(x.transporter_id) === String(a.transporter_id)) : rows; }));
 r.get('/bids', wrap((req) => H.listBids(U(req), req.query)));
 r.get('/bids/:id', wrap((req) => H.bidDetail(U(req), req.params.id)));
 r.put('/bids/:id', wrap((req) => H.editBid(U(req), req.params.id, body(req))));

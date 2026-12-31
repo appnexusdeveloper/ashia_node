@@ -49,6 +49,7 @@ app.get('/up', (req, res) => {
 
 // Mobile/API routes (routes/api.php equivalent): no cookies, session or CSRF.
 app.use('/api', require('./middleware/apiTiming'));
+app.use('/api', require('./middleware/moneyMode'));
 app.use('/api/locations', require('./routes/locations'));   // public Country > State > City reference data
 app.get('/api/translations/:lang', require('./controllers/MasterConfigController').publicDictionary);   // public language dictionary (fallback applied)
 app.use('/api/gps', require('./routes/gpsIngest'));   // GPS tracker feed (shared-key auth, no session/CSRF)

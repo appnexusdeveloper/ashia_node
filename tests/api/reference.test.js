@@ -51,10 +51,14 @@ test('reference screens start empty (no demo rows) and KPIs follow user entries'
   let page;
 
   // taxes: [Tax, Rate, Applies To, Effective, Status]; currencies; api keys
-  await post('/admin/data/taxes', F(['VAT', '19.25%', 'All services', off(-100), 'Active']));
-  await post('/admin/data/taxes', F(['Export VAT', '0', 'Export', off(-100), 'Active']));
-  page = await html('/admin/master/tax-vat');
-  assert.equal(kpi(page, 'Tax Rules'), '2'); assert.equal(kpi(page, 'Exempt Services'), '1'); assert.equal(kpi(page, 'Default VAT'), '19.25%');
+  // tax-vat is a master-data screen now (master_items): its totals follow the rules the user enters there
+  const taxes = async () => (await (await req('/admin/master/items/tax-vat/data')).json());
+  const before = await taxes();
+  const tax = { tax_type: 'VAT', amount_type: 'Percentage', calc_method: 'On subtotal', effective_from: off(-100) };
+  for (const [name, country, rate] of [['Ref VAT CM', 'CM', '19.25'], ['Ref VAT GA', 'GA', '0']]) assert.ok((await post('/admin/master/items/tax-vat/save', { name, country, rate, ...tax })).status < 300, name);
+  const after = await taxes(); const kp = (j) => (j.data || j).kpi;
+  assert.equal(kp(after).total, kp(before).total + 2); assert.equal(kp(after).active, kp(before).active + 2);
+  assert.match(await html('/admin/master/tax-vat'), new RegExp(`<b>${kp(after).total}</b> total`));
   await post('/admin/data/apikeys', F(['Mobile app', 'ak_live_xxx', 'read', '1000/min', off(0), 'Active']));
   await post('/admin/data/apikeys', F(['Old key', 'ak_old_xxx', 'read', '100/min', off(-30), 'Revoked']));
   page = await html('/admin/integrations/api-keys');

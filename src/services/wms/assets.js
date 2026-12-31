@@ -132,10 +132,21 @@ async function incidentFromAlert(id, body, user) {
 
 // ───────────── sensors (real device readings only; manual entries are flagged source=manual)
 const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+/** A temperature breach puts the affected lots (sensor location and below; whole site for cold stores) On Hold for quality disposition. */
+async function holdAffected(t, s, temp) {
+  const w = await one('SELECT wtype FROM warehouses WHERE id=:i', { i: s.warehouse_id }, t);
+  if (!s.location_id && w?.wtype !== 'cold') return;
+  const loc = s.location_id ? await one('SELECT path FROM wms_locations WHERE id=:i', { i: s.location_id }, t) : null;
+  if (s.location_id && !loc) return;
+  await run(`UPDATE wms_stock SET status='On Hold', hold_reason=:h, updated_at=:n WHERE warehouse_id=:w AND deleted_at IS NULL AND quantity > 0 AND status IN ('Available','Reserved')
+    ${loc ? 'AND location_id IN (SELECT id FROM wms_locations WHERE path LIKE :p)' : ''}`, { h: `temperature ${temp}°C (${s.sensor_code})`, n: ts(), w: s.warehouse_id, p: loc && loc.path + '%' }, t);
+}
 async function evalSensor(t, s, temp, hum) {
   const wid = s.warehouse_id;
   if (temp != null && s.temp_max != null && temp > s.temp_max) await raise(t, { warehouse_id: wid, kind: 'temperature_high', severity: 'critical', ref_type: 'sensor', ref_id: s.id, message: `${s.sensor_code}: ${temp}°C above max ${s.temp_max}°C` });
   if (temp != null && s.temp_min != null && temp < s.temp_min) await raise(t, { warehouse_id: wid, kind: 'temperature_low', severity: 'critical', ref_type: 'sensor', ref_id: s.id, message: `${s.sensor_code}: ${temp}°C below min ${s.temp_min}°C` });
+  const breach = temp != null && ((s.temp_max != null && temp > s.temp_max) || (s.temp_min != null && temp < s.temp_min));
+  if (breach) await holdAffected(t, s, temp);
   if (hum != null && ((s.hum_max != null && hum > s.hum_max) || (s.hum_min != null && hum < s.hum_min))) await raise(t, { warehouse_id: wid, kind: 'humidity', severity: 'warning', ref_type: 'sensor', ref_id: s.id, message: `${s.sensor_code}: humidity ${hum}% out of range` });
 }
 async function recordReading(sensorId, { temperature, humidity, recorded_at }, source, user) {
@@ -184,9 +195,14 @@ async function registerDevice(body, user) {
   await insert('wms_device_logs', { device_id: d.id, message: 'Device registered (awaiting integration)' });
   return { ...(await C.get('wms_devices', d.id)), token_hash: undefined, device_token: token, note: 'Store this token now; it is shown once. Send it as X-Device-Token.' };
 }
+async function revokeDevice(id, user) {
+  await C.need(user, 'devices', 'w'); await C.get('wms_devices', id);
+  await update('wms_devices', id, { token_hash: null, connectivity: 'Disconnected' }); await audit(user, 'revoke_device', 'wms_devices', id, {});
+  return C.get('wms_devices', id);
+}
 async function rotateToken(id, user) {
   await C.need(user, 'devices', 'w'); await C.get('wms_devices', id);
-  const token = 'wd_' + crypto.randomBytes(24).toString('hex'); await update('wms_devices', id, { token_hash: sha(token) }); await audit(user, 'rotate_token', 'wms_devices', id, {});
+  const token = 'wd_' + crypto.randomBytes(24).toString('hex'); await update('wms_devices', id, { token_hash: sha(token), connectivity: 'Awaiting Integration' }); await audit(user, 'rotate_token', 'wms_devices', id, {});
   return { id, device_token: token };
 }
 /** Webhook/REST ingestion auth: per-device token or the global WMS_INGEST_TOKEN env secret. */
@@ -195,12 +211,19 @@ async function authDevice(tokenHeader, deviceCode) {
   const dev = deviceCode ? await one('SELECT * FROM wms_devices WHERE device_code=:c AND deleted_at IS NULL', { c: deviceCode }) : null;
   const g = process.env.WMS_INGEST_TOKEN;
   const okGlobal = g && tokenHeader.length === g.length && crypto.timingSafeEqual(Buffer.from(tokenHeader), Buffer.from(g));
+  if (dev && dev.connectivity === 'Disconnected') throw new C.WmsError(401, 'This device has been revoked.');
   if (dev && dev.token_hash && dev.token_hash === sha(tokenHeader)) return dev;
   if (okGlobal) { if (!dev) throw notFound('Unknown device_code.'); return dev; }
   throw new C.WmsError(401, 'Invalid device token.');
 }
 async function ingest(kind, tokenHeader, body) {
   const dev = await authDevice(tokenHeader, body.device_code);
+  // a buffered/resent event keeps its original event_id and is processed once
+  const eventKey = body.event_id ? sha(`event|${dev.id}|${body.event_id}`) : null;
+  if (eventKey) {
+    try { await run('INSERT INTO wms_idempotency (skey, code, created_at, updated_at) VALUES (:k,202,:n,:n)', { k: eventKey, n: ts() }); }
+    catch (e) { if (await one('SELECT id FROM wms_idempotency WHERE skey=:k', { k: eventKey })) return { accepted: true, duplicate: true }; throw e; }
+  }
   await run("UPDATE wms_devices SET last_seen_at=:n, connectivity='Online', health='OK', updated_at=:n WHERE id=:i", { n: ts(), i: dev.id });
   await insert('wms_device_logs', { device_id: dev.id, level: 'info', message: `${kind} payload received`, payload: JSON.stringify(body).slice(0, 2000) });
   if (kind === 'sensor') {
@@ -310,4 +333,4 @@ C.hooks.wms_sensors = { async before(data, cur) { for (const k of ['current_temp
 for (const n of ['wms_readings', 'wms_positions', 'wms_movements', 'wms_audit', 'wms_allocations', 'wms_reservations', 'wms_container_moves', 'wms_device_logs']) C.tbl(n).noCreate = true;
 C.hooks.wms_invoices = { before() { throw bad('Invoices are generated from billing.'); } }; C.tbl('wms_invoices').noCreate = true; C.tbl('wms_invoice_items').noCreate = true;
 
-module.exports = { setContainerStatus, containerDetail, authoriseRelease, containerCharge, palletDetail, addPalletItem, movePallet, ackAlert, incidentFromAlert, recordReading, checkOffline, sensorDetail, registerDevice, rotateToken, ingest, recordPosition, trackingOverview, visitorAction, restrictedAccess, uploadDocument, uploadProductImage, readProductImage, readDocument, raise, DEVICE_TYPES };
+module.exports = { revokeDevice, setContainerStatus, containerDetail, authoriseRelease, containerCharge, palletDetail, addPalletItem, movePallet, ackAlert, incidentFromAlert, recordReading, checkOffline, sensorDetail, registerDevice, rotateToken, ingest, recordPosition, trackingOverview, visitorAction, restrictedAccess, uploadDocument, uploadProductImage, readProductImage, readDocument, raise, DEVICE_TYPES };

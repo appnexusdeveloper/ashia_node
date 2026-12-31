@@ -15,6 +15,8 @@ const B = require('../services/wms/billing');
 const R = require('../services/wms/reports');
 const Integrations = require('../integrations/wms');
 const L = require('../services/wms/links');
+const Bk = require('../services/wms/bookings');
+const Ctl = require('../services/wms/controls');
 
 const h = (fn) => async (req, res, next) => {
   try { await fn(req, res, req.wmsUser); } catch (e) {
@@ -34,6 +36,7 @@ function build(attach) {
   const r = express.Router();
   const staff = (group, level) => async (req, res, next) => { try { await C.need(req.wmsUser, group, level); next(); } catch (e) { fail(req, res, e.status || 403, e.message); } };
   r.use(attach);
+  r.use(Ctl.idempotency);
 
   // ── meta
   r.get('/meta', h(async (req, res, u) => {
@@ -66,7 +69,7 @@ function build(attach) {
   r.post('/storage/override', h(async (req, res, u) => ok(res, await Inv.manualOverride(body(req), u), 'Allocation overridden (audited).')));
 
   // ── inventory
-  r.post('/inventory/:id/adjust', h(async (req, res, u) => ok(res, await Inv.adjustStock(id(req), body(req), u), 'Stock adjusted.')));
+  r.post('/inventory/:id/adjust', h(async (req, res, u) => { const s = await Inv.adjustStock(id(req), body(req), u); ok(res, s, s.pending_approval ? 'Large adjustment submitted for second approval.' : 'Stock adjusted.'); }));
   r.post('/inventory/:id/transfer', h(async (req, res, u) => ok(res, await Inv.transferStock(id(req), body(req), u), 'Stock transferred.')));
   r.get('/inventory/:id/history', staff('inventory', 'r'), h(async (req, res) => ok(res, await C.q('SELECT * FROM wms_movements WHERE stock_id=:i ORDER BY id DESC', { i: id(req) }))));
   r.get('/products/:id/history', staff('inventory', 'r'), h(async (req, res) => ok(res, await C.q('SELECT * FROM wms_movements WHERE product_id=:i ORDER BY id DESC LIMIT 500', { i: id(req) }))));
@@ -105,6 +108,37 @@ function build(attach) {
   r.post('/integrations/poll', staff('devices', 'w'), h(async (req, res) => ok(res, await Integrations.pollProvider())));
   r.get('/tracking', staff('monitoring', 'r'), h(async (req, res) => ok(res, await A.trackingOverview())));
   r.post('/tracking/position', staff('monitoring', 'w'), h(async (req, res) => ok(res, await A.recordPosition(body(req).asset_type, Number(body(req).asset_id), body(req), 'manual'), 'Position recorded (manual).')));
+
+  // ── storage bookings (staff)
+  r.post('/bookings', staff('warehouse', 'w'), h(async (req, res, u) => ok(res, await Bk.create(body(req), u), 'Booking submitted.', 201)));
+  r.get('/bookings/:id', staff('warehouse', 'r'), h(async (req, res) => ok(res, await Bk.detail(id(req)))));
+  r.post('/bookings/:id/quote', staff('warehouse', 'w'), h(async (req, res, u) => { const b = await Bk.quote(id(req), body(req), u); ok(res, b, b.status === 'REJECTED' ? 'Rejected: ' + b.reasons : 'Quote issued.'); }));
+  r.post('/bookings/:id/accept', staff('warehouse', 'w'), h(async (req, res, u) => ok(res, await Bk.accept(id(req), body(req), u), 'Capacity held; awaiting payment.')));
+  r.post('/bookings/:id/payments', staff('billing', 'w'), h(async (req, res, u) => ok(res, await Bk.submitPayment(id(req), body(req), u), 'Payment recorded; verify it to confirm.')));
+  r.post('/payments/:id/verify', h(async (req, res, u) => ok(res, await Bk.verifyPayment(id(req), body(req), u), 'Payment updated.')));
+  r.post('/bookings/:id/credit', h(async (req, res, u) => ok(res, await Bk.approveCredit(id(req), body(req), u), 'Booking confirmed on credit.')));
+  r.post('/bookings/:id/cancel', staff('warehouse', 'w'), h(async (req, res, u) => ok(res, await Bk.cancel(id(req), body(req), u), 'Booking cancelled.')));
+  r.post('/bookings/:id/refund', h(async (req, res, u) => ok(res, await Bk.refund(id(req), body(req), u), 'Refund recorded.')));
+  r.post('/bookings/:id/close', h(async (req, res, u) => ok(res, await Bk.close(id(req), u), 'Booking closed.')));
+
+  // ── release controls, exceptions, settlement
+  r.post('/collectors/:id/status', h(async (req, res, u) => ok(res, await Ctl.setCollectorStatus(id(req), body(req).status, u), 'Collector updated.')));
+  r.post('/discrepancies/:id/resolve', h(async (req, res, u) => ok(res, await Ctl.resolveDiscrepancy(id(req), body(req), u), 'Discrepancy resolved.')));
+  r.post('/adjustments/:id/decide', h(async (req, res, u) => ok(res, await Ctl.decideAdjustment(id(req), body(req), u), 'Adjustment decided.')));
+  r.post('/claims/:id/status', h(async (req, res, u) => ok(res, await Ctl.claimStatus(id(req), body(req), u), 'Claim updated.')));
+  r.post('/settlements', h(async (req, res, u) => ok(res, await Ctl.calculateSettlement(body(req), u), 'Settlement calculated.', 201)));
+  r.post('/settlements/:id/status', h(async (req, res, u) => ok(res, await Ctl.settlementStatus(id(req), body(req), u), 'Settlement updated.')));
+
+  // ── counts, recall, gate pass, returns, billing exceptions, device revocation
+  r.post('/inventory/recall', h(async (req, res, u) => ok(res, await Ctl.recallBatch(body(req), u), 'Batch placed on hold.')));
+  r.post('/inventory/:id/count', h(async (req, res, u) => { const x = await Ctl.countStock(id(req), body(req), u); ok(res, x, x.variance ? 'Variance recorded; awaiting second approval.' : 'Count matches.'); }));
+  r.get('/gate-pass/:no', h(async (req, res, u) => ok(res, await Ctl.verifyGatePass(req.params.no, u))));
+  r.post('/dispatches/:id/delivery-exception', h(async (req, res, u) => ok(res, await Ctl.deliveryException(id(req), body(req), u), 'Delivery exception recorded.')));
+  r.post('/dispatches/:id/return', h(async (req, res, u) => ok(res, await Ctl.createReturn(id(req), body(req), u), 'Return receipt created.', 201)));
+  r.post('/billing/invoices/:id/credit', h(async (req, res, u) => ok(res, await B.creditNote(id(req), body(req), u), 'Credit note applied.')));
+  r.post('/billing/invoices/:id/dispute', staff('billing', 'w'), h(async (req, res, u) => ok(res, await B.dispute(id(req), body(req), u), 'Dispute updated.')));
+  r.post('/bookings/from-app/:id', staff('warehouse', 'w'), h(async (req, res, u) => ok(res, await Bk.fromApp(id(req), body(req), u), 'Booking imported.', 201)));
+  r.post('/devices/:id/revoke', h(async (req, res, u) => ok(res, await A.revokeDevice(id(req), u), 'Device credentials revoked.')));
 
   // ── security
   r.post('/visitors/:id/:action', h(async (req, res, u) => ok(res, await A.visitorAction(id(req), req.params.action, u))));
@@ -169,9 +203,34 @@ function build(attach) {
   r.post('/customer/requests', h(async (req, res, u) => { const c = await R.customerOf(u); ok(res, await R.customerRequest(c, body(req)), 'Request submitted.', 201); }));
   r.get('/customer/documents/:id/download', h(async (req, res, u) => { const c = await R.customerOf(u); const d = await C.get('wms_documents', id(req), { customerId: c.id }); const f = A.readDocument(d); if (!f) throw C.notFound('No file attached to this document.'); res.type(f.mime).attachment(f.name).sendFile(f.full); }));
 
+  // customer self-service: every call is bound to the caller's own customer record
+  const own = (fn) => h(async (req, res, u) => { const c = await R.customerOf(u); await fn(c, req, res, u, { customerId: c.id }); });
+  r.get('/customer/bookings', own(async (c, req, res) => { await C.tx((t) => Bk.expireHolds(t)); ok(res, (await C.list('wms_bookings', req.query, { customerId: c.id })).rows); }));
+  r.get('/customer/bookings/:id', own(async (c, req, res, u, scope) => ok(res, await Bk.detail(id(req), scope))));
+  r.post('/customer/bookings', own(async (c, req, res, u, scope) => ok(res, await Bk.create(body(req), u, scope), 'Booking submitted.', 201)));
+  r.post('/customer/bookings/:id/quote', own(async (c, req, res, u, scope) => ok(res, await Bk.quote(id(req), body(req), u, scope), 'Quote updated.')));
+  r.post('/customer/bookings/:id/accept', own(async (c, req, res, u, scope) => ok(res, await Bk.accept(id(req), body(req), u, scope), 'Capacity held; awaiting payment.')));
+  r.post('/customer/bookings/:id/payments', own(async (c, req, res, u, scope) => ok(res, await Bk.submitPayment(id(req), body(req), u, scope), 'Payment submitted for verification.')));
+  r.post('/customer/bookings/:id/cancel', own(async (c, req, res, u, scope) => ok(res, await Bk.cancel(id(req), body(req), u, scope), 'Booking cancelled.')));
+  r.get('/customer/collectors', own(async (c, req, res) => ok(res, (await C.list('wms_collectors', req.query, { customerId: c.id })).rows)));
+  r.post('/customer/collectors', own(async (c, req, res, u) => ok(res, await C.create('wms_collectors', { ...body(req), customer_id: c.id }, u), 'Collector added; awaiting verification.', 201)));
+  r.put('/customer/collectors/:id', own(async (c, req, res, u, scope) => { await C.get('wms_collectors', id(req), scope); const b = body(req); ok(res, await C.edit('wms_collectors', id(req), { name: b.name, id_number: b.id_number, phone: b.phone }, u), 'Saved; awaiting re-verification.'); }));
+  r.delete('/customer/collectors/:id', own(async (c, req, res, u, scope) => { await C.get('wms_collectors', id(req), scope); ok(res, await C.archive('wms_collectors', id(req), u), 'Removed.'); }));
+  r.post('/customer/dispatches/:id/release-code', own(async (c, req, res) => ok(res, await Ctl.issueReleaseCode(id(req), c.id), 'Give this code to your collector.')));
+  r.get('/customer/discrepancies', own(async (c, req, res) => ok(res, (await C.list('wms_discrepancies', req.query, { customerId: c.id })).rows)));
+  r.post('/customer/discrepancies/:id/acknowledge', own(async (c, req, res, u, scope) => { await C.get('wms_discrepancies', id(req), scope); await C.update('wms_discrepancies', id(req), { acknowledged_at: C.ts(), note: body(req).note ? String(body(req).note).slice(0, 500) : undefined }); ok(res, await C.get('wms_discrepancies', id(req), scope), 'Acknowledged.'); }));
+  r.post('/customer/invoices/:id/dispute', own(async (c, req, res, u, scope) => ok(res, await B.dispute(id(req), { reason: body(req).reason }, u, scope), 'Dispute opened.')));
+  r.get('/customer/claims', own(async (c, req, res) => ok(res, (await C.list('wms_claims', req.query, { customerId: c.id })).rows)));
+  r.post('/customer/claims', own(async (c, req, res, u) => {
+    const b = body(req);
+    if (b.booking_id) await C.get('wms_bookings', Number(b.booking_id), { customerId: c.id });
+    const wh = b.booking_id ? (await C.get('wms_bookings', Number(b.booking_id))).warehouse_id : b.warehouse_id;
+    ok(res, await C.create('wms_claims', { kind: b.kind, description: b.description, amount: b.amount, booking_id: b.booking_id, warehouse_id: wh, customer_id: c.id }, u), 'Claim opened.', 201);
+  }));
+
   // ── dropdown options for forms (id + label), any signed-in staff member with some warehouse permission
-  const OPT = { warehouses: ['name', ''], customers: ['name', 'code'], wms_products: ['sku', 'name'], wms_locations: ['code', 'level'], wms_containers: ['container_no', ''], wms_pallets: ['pallet_code', ''], wms_sensors: ['sensor_code', ''], wms_devices: ['device_code', 'dtype'], wms_equipment: ['code', 'name'], wms_visitors: ['name', ''], bookings: ['number', 'status'], shipments: ['number', 'status'], transporters: ['name', 'code'], vehicles: ['plate', 'type'], drivers: ['name', 'code'] };
-  const EXT = ['warehouses', 'customers', 'wms_products', 'bookings', 'shipments', 'transporters', 'vehicles', 'drivers'];
+  const OPT = { warehouses: ['name', ''], customers: ['name', 'code'], wms_products: ['sku', 'name'], wms_locations: ['code', 'level'], wms_containers: ['container_no', ''], wms_pallets: ['pallet_code', ''], wms_sensors: ['sensor_code', ''], wms_devices: ['device_code', 'dtype'], wms_equipment: ['code', 'name'], wms_bookings: ['ref_no', 'status'], wms_collectors: ['name', 'id_number'], wms_receipts: ['ref_no', 'status'], wms_visitors: ['name', ''], bookings: ['number', 'status'], shipments: ['number', 'status'], transporters: ['name', 'code'], vehicles: ['plate', 'type'], drivers: ['name', 'code'] };
+  const EXT = ['warehouses', 'customers', 'wms_products', 'wms_collectors', 'bookings', 'shipments', 'transporters', 'vehicles', 'drivers'];
   // Bookings / shipments / transporters / vehicles / drivers from their own modules (read-only pick lists for the receiving & dispatch forms)
   r.get('/links/:kind', h(async (req, res, u) => { await C.need(u, 'warehouse', 'r'); ok(res, await L.sources(req.params.kind, { customer_id: Number(req.query.customer_id) || null, transporter_id: Number(req.query.transporter_id) || null })); }));
   r.get('/options/:name', h(async (req, res, u) => {
@@ -197,6 +256,7 @@ function build(attach) {
 function ingestRouter() {
   const r = express.Router();
   for (const kind of ['sensor', 'gps']) r.post('/ingest/' + kind, h(async (req, res) => ok(res, await A.ingest(kind, req.get('X-Device-Token'), req.body || {}), 'Accepted.', 202)));
+  r.post('/payments/webhook', h(async (req, res) => ok(res, await Bk.gatewayCallback(req.get('X-Signature'), req.rawBody, req.body || {}), 'Accepted.', 202)));
   return r;
 }
 module.exports = { build, ingestRouter };

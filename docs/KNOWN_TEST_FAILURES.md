@@ -113,3 +113,11 @@ Compared by test name, on copies without storage/, PDFs and reference screenshot
 * C. transfer, adjustment, damaged and expired stock stay consistent (same hook)
 
 One listed test no longer appears among the failures: tickets: linked to customer & shipment; dashboard KPIs come from the database.
+
+## Run of 31 December 2026 (uncommitted working copy)
+584 tests: 575 passed, 9 failed. All 13 tests in the two failing files passed when those files were run on their own.
+
+* 8 in `quote_workflow.test.js`: the server answered 503 `SERVER_BUSY` during a slow run (35 minutes)
+* 1 in `capture.test.js`: SMS campaigns (1 message received where 2 were expected)
+
+The lists above are from earlier runs and are out of date.

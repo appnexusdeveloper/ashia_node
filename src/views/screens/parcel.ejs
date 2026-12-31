@@ -1,0 +1,98 @@
+<% layout('layouts/admin') %>
+<% section('title', screen.title) %>
+<% begin('content', __output) %>
+<div class="crumbs"><%- icon('home', {style: 'width:14px;height:14px'}) %> Home <span>/</span> <%= mod['title'] %> <span>/</span> <b style="color:var(--blue)"><%= screen.title %></b></div>
+<div class="page-head"><div><h1><%= screen.title %></h1><p class="muted">Parcel bookings from payment to delivery or return. Status is changed only by the server.</p></div></div>
+<link rel="stylesheet" href="/book/book.css?v=2">
+<% if (ok) { %><div class="sh-card" style="border-color:#2e9e5b"><%= ok %></div><% } %>
+<% if (error) { %><div class="sh-card" style="border-color:#d64545"><%= error %></div><% } %>
+<% const base = '/admin/shipments/parcel-express'; %>
+
+<% if (detail) { const d = detail; const fb = d.otp_fallback_detail; %>
+<div class="card"><div class="card-b">
+  <h2><%= d.number %> <small class="muted"><%= d.status %><% if (d.previous_status) { %> (was <%= d.previous_status %>)<% } %></small></h2>
+  <p><%= d.sender.name %>, <%= d.sender.city %> → <%= d.receiver.name %>, <%= d.receiver.address %>, <%= d.receiver.city %><br>
+    <%= d.service_level %> · <%= d.pieces %> pc · <%= d.weight_kg %> kg · <%= d.amount %> <%= d.currency %> · route <%= d.route.join(' → ') %> · failed attempts <%= d.attempts %></p>
+  <% if (d.hold_reason) { %><p><b>On hold:</b> <%= d.hold_reason %></p><% } %>
+  <% if (d.revised_quote) { %><p><b>Revised quote:</b> <%= d.revised_quote.previous %> → <%= d.revised_quote.amount %> <%= d.currency %> (<%= d.revised_quote.state %>)</p><% } %>
+  <% if (d.refund) { %><p><b>Refund:</b> <%= d.refund.amount %> <%= d.currency %> (<%= d.refund.status %>)</p><% } %>
+  <% if (d.claim) { %><p><b>Claim:</b> <%= d.claim.status %> — <%= d.claim.note %></p><% } %>
+  <% if (d.settlement_status) { %><p><b>Transporter settlement:</b> <%= d.settlement_status %></p><% } %>
+  <% if (fb) { %><p><b>OTP fallback:</b> <%= fb.state %> — <%= fb.reason %> (<%= fb.id_type %> <%= fb.id_number %>)</p><% } %>
+  <% if (canWrite) {
+    const forms = [];
+    if (d.status === 'ON_HOLD' && !(d.revised_quote && d.revised_quote.state === 'awaiting_customer')) forms.push(['resolve-hold', 'Resolve hold', 'note', 'Note', [['outcome', ['resume', 'cancel', 'return']]]]);
+    if (fb && fb.state === 'requested') forms.push(['fallback', 'Record decision', 'note', 'What you checked', [['decision', ['approve', 'reject']]]]);
+    if (['PICKED_UP', 'AT_ORIGIN_HUB', 'AT_DESTINATION_HUB', 'FAILED_ATTEMPT'].includes(d.status)) forms.push(['authorize-return', 'Authorise return', 'note', 'Approved request', []]);
+    if (['BOOKED', 'PAYMENT_PENDING', 'PAYMENT_CONFIRMED', 'ASSIGNED', 'PICKUP_FAILED'].includes(d.status)) forms.push(['cancel', 'Cancel parcel', 'note', 'Reason', []]);
+    if (d.status === 'PAYMENT_CONFIRMED') forms.push(['reoffer', 'Offer to transporters again', null, '', []]);
+    if (d.refund && d.refund.status === 'Due') forms.push(['refunded', 'Record refund', 'reference', 'Payment reference', []]);
+    if (d.claim && d.claim.status === 'Open') forms.push(['settle-claim', 'Settle claim', 'note', 'Outcome', [['lost', ['', '1']]]]);
+    if (d.status === 'CLOSED') forms.push(['reopen', 'Reopen', 'note', 'Reason', []]);
+    for (const [path, label, field, hint, selects] of forms) { %>
+    <form method="post" action="<%= base %>/<%= d.id %>/<%= path %>" style="display:flex;flex-wrap:wrap;gap:6px;margin:6px 0">
+      <input type="hidden" name="_token" value="<%= csrf_token() %>">
+      <% for (const [name, opts] of selects) { %><select name="<%= name %>"><% for (const o of opts) { %><option value="<%= o %>"><%= name === 'lost' ? (o ? 'Parcel lost: close it' : 'Not lost') : o %></option><% } %></select><% } %>
+      <% if (field) { %><input name="<%= field %>" placeholder="<%= hint %>" style="min-width:260px"><% } %>
+      <button class="btn btn-primary"><%= label %></button>
+    </form>
+  <% } } %>
+  <h3>Timeline</h3>
+  <table class="table"><thead><tr><th>When</th><th>Action</th><th>Status</th><th>By</th><th>Note</th></tr></thead><tbody>
+    <% for (const e of d.timeline) { %><tr><td><%= new Date(e.created_at).toISOString().slice(0, 16).replace('T', ' ') %></td><td><%= e.action %><% if (e.conflict && e.conflict !== '0') { %> <b>(sync conflict, review)</b><% } %></td><td><%= e.to_status || '' %></td><td><%= e.actor_type %></td><td><%= e.note || '' %></td></tr><% } %>
+  </tbody></table>
+</div></div>
+<% } %>
+
+<div class="card"><div class="card-b" style="overflow-x:auto">
+  <p>
+    <a class="btn <%= !status ? 'btn-primary' : '' %>" href="<%= base %>">All</a>
+    <% for (const c of counts) { %><a class="btn <%= status === c.status ? 'btn-primary' : '' %>" href="<%= base %>?status=<%= c.status %>"><%= c.status %> (<%= c.n %>)</a> <% } %>
+  </p>
+  <table class="table"><thead><tr><th>Parcel</th><th>Route</th><th>Level</th><th>Amount</th><th>Status</th><th>Transporter</th><th>Refund / claim</th></tr></thead><tbody>
+    <% for (const p of rows) { %>
+      <tr><td><a href="<%= base %>?id=<%= p.id %>"><%= p.number %></a></td><td><%= p.origin %> → <%= p.destination %></td><td><%= p.level %></td><td><%= p.amount %> <%= p.currency %></td><td><%= p.status %></td><td><%= p.transporter_name || '—' %></td><td><%= [p.refund_status, p.claim_status && `claim ${p.claim_status}`].filter(Boolean).join(', ') %></td></tr>
+    <% } %>
+    <% if (!rows.length) { %><tr><td colspan="7" class="muted">No parcels yet. A parcel appears here when a customer submits a Parcel &amp; Express booking.</td></tr><% } %>
+  </tbody></table>
+</div></div>
+
+<% if (canWrite) { %>
+<div class="card"><div class="card-b">
+  <h2>Hub scan and manifest</h2>
+  <form method="post" action="<%= base %>/hub-scan" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
+    <input type="hidden" name="_token" value="<%= csrf_token() %>">
+    <input name="barcode" placeholder="Parcel barcode"><select name="hub_code"><% for (const h of hubs) { %><option value="<%= h.code %>"><%= h.code %> — <%= h.city %></option><% } %></select>
+    <select name="scan"><option>arrival</option><option>departure</option></select><input name="manifest_code" placeholder="Manifest (departure)"><button class="btn btn-primary">Record scan</button>
+  </form>
+  <form method="post" action="<%= base %>/manifest" style="display:flex;flex-wrap:wrap;gap:6px">
+    <input type="hidden" name="_token" value="<%= csrf_token() %>">
+    <input name="manifest_code" placeholder="Manifest code"><input name="barcodes" placeholder="Barcodes that arrived (space separated)" style="min-width:320px"><button class="btn">Reconcile arrival</button>
+  </form>
+</div></div>
+
+<div class="card"><div class="card-b">
+  <h2>Hubs</h2>
+  <% for (const h of hubs.concat([{ active: true }])) { %>
+    <form method="post" action="<%= base %>/hubs" style="display:flex;gap:6px;margin-bottom:6px">
+      <input type="hidden" name="_token" value="<%= csrf_token() %>">
+      <input name="code" placeholder="Code" value="<%= h.code || '' %>"><input name="name" placeholder="Name" value="<%= h.name || '' %>"><input name="city" placeholder="City" value="<%= h.city || '' %>">
+      <label><input type="checkbox" name="active" value="1" <%= h.active && h.active !== '0' ? 'checked' : '' %>> Active</label><button class="btn"><%= h.code ? 'Save' : 'Add hub' %></button>
+    </form>
+  <% } %>
+</div></div>
+
+<div class="card"><div class="card-b">
+  <h2>Rules</h2>
+  <form method="post" action="<%= base %>/settings" style="display:flex;flex-wrap:wrap;gap:8px;align-items:end">
+    <input type="hidden" name="_token" value="<%= csrf_token() %>">
+    <% for (const [k, label] of [['attempt_limit', 'Delivery attempt limit'], ['accept_timeout_minutes', 'Minutes to accept'], ['quote_validity_minutes', 'Quote valid (minutes)'], ['payment_timeout_minutes', 'Minutes to pay'], ['same_day_cutoff', 'Same-day cut-off'], ['cancellation_fee_percent', 'Cancellation fee %']]) { %>
+      <label style="font-size:12px"><%= label %><br><input name="<%= k %>" value="<%= settings[k] %>" style="width:130px"></label>
+    <% } %>
+    <label style="font-size:12px">Prohibited items<br><input name="prohibited_items" value="<%= settings.prohibited_items %>" style="width:420px"></label>
+    <label style="font-size:12px"><input type="checkbox" name="hubs_enabled" value="1" <%= settings.hubs_enabled === '1' ? 'checked' : '' %>> Route Standard and Economy parcels through hubs</label>
+    <button class="btn btn-primary">Save rules</button>
+  </form>
+</div></div>
+<% } %>
+<% __output = end(__output) %>

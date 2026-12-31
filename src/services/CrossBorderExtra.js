@@ -20,7 +20,7 @@ async function saveChecklist(shipmentId, items, actor = 'driver') {
 }
 async function checklist(shipmentId) { const rows = await q('SELECT item, passed, photo_ref, note, updated_at FROM xb_trip_checklist WHERE shipment_id = :s', { s: shipmentId }); return { required: CHECKLIST, items: rows, complete: CHECKLIST.every((c) => rows.some((r) => r.item === c && (r.passed === true || r.passed === 1))) }; }
 /** Gate used by INSPECTION_PASSED. */
-async function checklistGate(shipmentId) { const c = await checklist(shipmentId); if (c.complete) return null; const miss = CHECKLIST.filter((i) => !c.items.some((r) => r.item === i && (r.passed === true || r.passed === 1))); return `Pre-trip checklist incomplete or failed: ${miss.join(', ')}.`; }
+async function checklistGate(shipmentId) { const c = await checklist(shipmentId); if (c.complete || (await require('./CrossBorderApp').checklistGet(shipmentId)).complete) return null; const miss = CHECKLIST.filter((i) => !c.items.some((r) => r.item === i && (r.passed === true || r.passed === 1))); return `Pre-trip checklist incomplete or failed: ${miss.join(', ')}.`; }
 
 const rad = (d) => (d * Math.PI) / 180;
 const metres = (a, b, c, d) => { const x = rad(c - a), y = rad(d - b); const h = Math.sin(x / 2) ** 2 + Math.cos(rad(a)) * Math.cos(rad(c)) * Math.sin(y / 2) ** 2; return 6371000 * 2 * Math.asin(Math.sqrt(h)); };
@@ -48,7 +48,7 @@ async function incident(shipmentId, b) {
 }
 
 async function submitLegClosure(legId, note, partnerId) {
-  const [l] = await q('SELECT id, status FROM xb_shipment_legs WHERE id = :i', { i: legId }); if (!l) throw new HttpError(404, 'Leg not found.');
+  const [l] = await q('SELECT id, status, transporter_id FROM xb_shipment_legs WHERE id = :i', { i: legId }); if (!l || (partnerId && String(l.transporter_id) !== String(partnerId))) throw new HttpError(404, 'Leg not found.');
   await run("UPDATE xb_shipment_legs SET closure_status = 'submitted', closure_note = :n, updated_at = CURRENT_TIMESTAMP WHERE id = :i", { n: note ? String(note).slice(0, 255) : null, i: legId });
   return { id: Number(legId), closure_status: 'submitted' };
 }
@@ -65,7 +65,7 @@ async function reviewQueue() {
   const out = []; const rules = await q("SELECT keyword FROM xb_cargo_rules WHERE rule IN ('restricted','prohibited')");
   for (const b of rows) {
     const reasons = [];
-    if (b.corridor_status !== 'open') reasons.push(`corridor ${b.corridor_status}`);
+    if (b.corridor_status !== 'active') reasons.push(`corridor ${b.corridor_status}`);
     if (b.xb_review_flag === true || b.xb_review_flag === 1) reasons.push('flagged for review');
     const [m] = await q("SELECT COUNT(*) AS n FROM xb_booking_documents WHERE booking_id = :b AND status IN ('under_review','rejected')", { b: b.id }); if (Number(m.n)) reasons.push(`${m.n} document(s) awaiting review/rejected`);
     const desc = String(b.cargo_description || '').toLowerCase(); if (desc && rules.some((x) => desc.includes(String(x.keyword).toLowerCase()))) reasons.push('restricted cargo');
@@ -110,7 +110,7 @@ async function driverClearance(driverId) {
 const crypto = require('crypto');
 const secret = () => process.env.APP_KEY || process.env.SESSION_SECRET || 'xb-dev-secret';
 const tripKey = (shipmentId) => crypto.createHmac('sha256', secret()).update('trip:' + shipmentId).digest('hex');
-const eventSig = (shipmentId, b) => crypto.createHmac('sha256', tripKey(shipmentId)).update([b.idempotency_key, String(b.type || '').toUpperCase(), b.event_time || b.device_time || ''].join('|')).digest('hex');
+const eventSig = (shipmentId, b) => crypto.createHmac('sha256', tripKey(shipmentId)).update([b.idempotency_key, String(b.signed_type || b.type || '').toUpperCase(), b.event_time || b.device_time || ''].join('|')).digest('hex');
 /** Returns true/false when a signature is supplied; null when absent. XB_REQUIRE_SIGNED=1 makes it mandatory. */
 function checkSignature(shipmentId, b) { if (!b.signature) return process.env.XB_REQUIRE_SIGNED === '1' ? false : null; return crypto.timingSafeEqual(Buffer.from(String(b.signature).padEnd(64, '0').slice(0, 64)), Buffer.from(eventSig(shipmentId, b))); }
 

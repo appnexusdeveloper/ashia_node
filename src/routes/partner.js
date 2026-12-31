@@ -13,6 +13,7 @@ const inList = (b, f, l) => { if (!l.includes(b[f])) throw E(f, `The ${f.replace
 
 module.exports = (authApi, limit) => {
   const r = express.Router();
+  r.use(require('../services/CrossBorderView').partnerFields);   // corridor and transit declaration state on opportunities, legs, jobs and bookings
   const pub = (m, p, h) => r[m](p, wrap(h));
   // Phone OTP gate: onboarding writes, document/media uploads and KYC actions need a verified phone (POST /auth/otp/verify). Reads stay open so the app can show the verify screen.
   const GATED = /^\/(partner\/(onboarding\/|documents|kyc\/)|media\/uploads)/;
@@ -45,13 +46,19 @@ module.exports = (authApi, limit) => {
     sec('get', '/partner/cross-border/legs', async (q, s) => ok(s, await P.myLegs(await T(q))));
     sec('post', '/partner/cross-border/legs/:id/respond', async (q, s) => ok(s, await P.respondLeg(await T(q), q.params.id, body(q).decision, body(q).reason), 'Response recorded.'));
     sec('post', '/partner/cross-border/legs/:id/resources', async (q, s) => ok(s, await P.assignResources(await T(q), q.params.id, body(q)), 'Resources assigned.'));
+    { const A = require('../services/CrossBorderApp');
+      sec('get', '/partner/cross-border/permits', async (q, s) => ok(s, await A.providerPermits(await T(q))));
+      sec('get', '/partner/cross-border/vehicles/:id/permits', async (q, s) => ok(s, await A.vehiclePermits(await T(q), q.params.id)));
+      sec('get', '/partner/cross-border/drivers/:id/travel-documents', async (q, s) => ok(s, await A.driverDocs(await T(q), q.params.id))); }
     sec('get', '/partner/cross-border/payouts', async (q, s) => ok(s, await P.myPayouts(await T(q)))); }
   // Cross-border app endpoints (field names as the apps send them): corridors, permits, travel documents, legs, handover, extra charges, quote extras.
   require('./crossBorderApp').partner(sec, r, authApi, wrap, H);
+  require('./airFreight').partner(sec, H);
   const lim = (m, p, ...h) => r[m](p, limit, ...h.map(wrap));
 
   // Smart alerts: operating location, radius alerts, quotations (partner must be Active; /partner/smart/* is not in OPEN)
   const SA = require('../services/SmartAlert'); const tid = async (req) => (await H.partnerOf(req)).id; const sm = (fn) => async (req, res) => ok(res, await fn(req, await tid(req)));
+  require('./sharedTrips').partner(sec, tid);   // shared truck loading
   sec('put', '/partner/smart/location', sm((q, t) => SA.updateLocation(t, q.body || {}))); sec('put', '/partner/smart/base-location', sm((q, t) => SA.setBaseLocation(t, q.body || {})));
   sec('put', '/partner/smart/opt-out', sm((q, t) => SA.setOptOut(t, (q.body || {}).opt_out)));
   sec('get', '/partner/smart/location', sm((q, t) => SA.locationState(t)));

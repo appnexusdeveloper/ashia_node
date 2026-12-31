@@ -35,6 +35,7 @@ class ScreenController {
     const slug = req.params.slug || req.params.screen; const id = req.params.id; const key = I.SLUG_RESOURCE[slug];
     const m = await Portal.module('international'); const s = await Portal.screen('international', slug);
     if (!m || !s) return next(new HttpError(404, 'Page not found'));
+    if (slug === 'air-freight' && mode === 'list') return res.render('screens/air-freight', { module: 'international', mod: m, slug, screen: s, dash: null });
     if (mode !== 'list') {
       if (!key || slug === 'intl-overview') return next(new HttpError(404, 'Page not found'));
       if (id) { const row = await require('../models').sequelize.query('SELECT id FROM ' + require('../support/IntlConfig').R[key].table + ' WHERE id = :i', { replacements: { i: /^\d+$/.test(id) ? id : 0 }, type: 'SELECT' }); if (!row.length) return next(new HttpError(404, 'Record not found')); }
@@ -131,6 +132,7 @@ class ScreenController {
     const m = await Portal.module(module);
     let s = await Portal.screen(module, screen);
     abort_unless(m && s, 404);
+    if (module === 'global-ops' && screen === 'shared-trips') return res.render('screens/shared-trips', { module, mod: m, slug: screen, screen: s, dash: null });
     if (module === 'global-ops' && screen === 'active-trips') return res.render('screens/active-trips', { module, mod: m, slug: screen, screen: s, dash: null });
     if (module === 'payments' && screen === 'wallet-admin') return res.redirect('/admin/payments/wallets');
     if (module === 'customers') return res.render('screens/customers', { module, mod: m, slug: screen, screen: s, dash: null, mode: 'list', sid: null, auth_user: req.user });

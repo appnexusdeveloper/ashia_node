@@ -49,7 +49,8 @@ test('submit: transporters are alerted without any admin step', async () => {
   bid = await BD.latestBid(B); assert.equal(bid.status, 'BID_OPEN');
   assert.equal(await AF.isAuto(B), true);
   assert.ok(await listed(T.win)); assert.ok(await listed(T.lose));
-  assert.equal(await listed(T.tiny), undefined);   // 130: only a smaller vehicle, so not alerted
+  assert.ok(await listed(T.tiny));   // alerted like everyone in range; the vehicle is checked when it quotes
+  await assert.rejects(SA.submitQuotation(T.tiny, B, { amount: 1000 }), /below the 5,000 kg required|smaller than the requested/);
   assert.equal((await VC.bookingView(B)).vehicle_class.code, 'truck19');
   const d = await SA.bookingForTransporter(T.win, B); assert.deepEqual(d.eligible_vehicles.map((v) => v.id), [Number(vid)]);
 });
@@ -83,7 +84,8 @@ test('payment, vehicle, driver and trip run without any approval', async () => {
   await assert.rejects(SA.advanceTrip(B, 'VEHICLE_ASSIGNED', T.win, { vehicle_id: small }), (e) => e.status === 422);
   await SA.advanceTrip(B, 'VEHICLE_ASSIGNED', T.win, { vehicle_id: vid });
   await SA.advanceTrip(B, 'DRIVER_ASSIGNED', T.win, { driver_id: did });
-  for (const s of ['PICKED_UP', 'IN_TRANSIT', 'DELIVERED']) await SA.advanceTrip(B, s, T.win, {});
+  await assert.rejects(SA.advanceTrip(B, 'PICKED_UP', T.win, {}), (e) => e.code === 'DRIVER_ONLY');   // the transporter assigns; only the driver moves the trip
+  for (const s of ['PICKED_UP', 'IN_TRANSIT', 'DELIVERED']) await SA.driverMilestone(did, B, { status: s });
   assert.equal((await offer()).booking_status, 'DELIVERED');
 });
 

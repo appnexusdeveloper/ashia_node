@@ -111,8 +111,11 @@ const liveBase = async (bookingId, opts = {}) => {
   return base;
 };
 /** Is the trip's truck at the delivery point? { checked:false } when the booking has no delivery coordinates (cannot be verified); else { checked:true, ok, distance_m, radius_m }. radiusKm 0 = check is off. */
+F.deliveryCheckSkipped = () => process.env.SKIP_DELIVERY_GEOFENCE === '1' && ![process.env.APP_ENV, process.env.NODE_ENV].includes('production') && require('../support/PaymentMode').mode() !== 'live';
 F.deliveryCheck = async (bookingId, radiusKm) => {
   const rk = Number(radiusKm); if (!(rk > 0)) return { checked: false };
+  // local / test servers only: SKIP_DELIVERY_GEOFENCE=1 lets delivery and POD be tried from anywhere. Ignored on a production or live-payment server.
+  if (F.deliveryCheckSkipped()) return { checked: false };
   const b = await liveBase(bookingId, {}).catch(() => null); const de = b && b.delivery; if (!de || de.lat == null || de.lng == null) return { checked: false };
   const pos = b.lat != null ? { lat: b.lat, lng: b.lng } : (b.last_known || null); const radius_m = Math.round(rk * 1000);
   if (!pos) return { checked: true, ok: false, no_position: true, radius_m };
@@ -292,6 +295,6 @@ F.init = () => {
   const R = models.DriverRecord; if (!R || R.__geoHook) return; R.__geoHook = true;
   // Demo / QA: while an admin is driving a trip by hand (Live map > Manual trip control), the phone's own GPS pings for that trip are replaced by the demo position so every app shows the same truck spot
   R.addHook('beforeCreate', (r) => { try { if (r.kind !== 'location' || !r.dispatch_id) return; const x = J(r.data); if (x.simulated) return; const p = require('./DemoDrive').pinned(r.dispatch_id); if (p) r.data = { ...x, lat: p.lat, lng: p.lng, speed: p.speed, ...(p.heading != null ? { heading: p.heading } : {}), ...(p.admin_set ? { admin_set: true, label: p.label } : {}), accuracy: 8, simulated: true, pinned_by_admin_demo: true }; } catch (e) { /* never block a ping */ } });
-  R.addHook('afterCreate', (r) => { if (r.kind !== 'location') return; const x = J(r.data); if (x.lat === undefined || x.lng === undefined) return; if (r.dispatch_id) F.liveResumed(r.dispatch_id, x); if (r.dispatch_id) require('./TripGeo').process(r.dispatch_id, [x]).catch((e) => console.warn('[geofence]', e.message)); });   // TripGeo: 2-ping confirm, accuracy filter, mock filter, off-route / stopped alerts
+  R.addHook('afterCreate', (r) => { if (r.kind !== 'location') return; const x = J(r.data); if (x.lat === undefined || x.lng === undefined) return; if (r.dispatch_id) F.liveResumed(r.dispatch_id, x); if (!r.dispatch_id) F.onPosition(r.driver_id, x.lat, x.lng, r.createdAt).catch((e) => console.warn('[geofence]', e.message));   /* off-trip pings: depot enter/exit (trips are handled by TripGeo) */ if (r.dispatch_id) require('./TripGeo').process(r.dispatch_id, [x]).catch((e) => console.warn('[geofence]', e.message)); });   // TripGeo: 2-ping confirm, accuracy filter, mock filter, off-route / stopped alerts
 };
 module.exports = F;

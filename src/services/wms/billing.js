@@ -15,13 +15,16 @@ const D = 864e5; const day = (s) => new Date(s + 'T00:00:00Z');
 const daysBetween = (a, b) => Math.round((day(b) - day(a)) / D) + 1;
 
 /** Daily on-hand balance (units and tons) for a customer in a warehouse, rebuilt from the movement ledger. */
-async function dailyBalances(customer_id, warehouse_id, start, end) {
+async function dailyBalances(customer_id, warehouse_id, start, end, freeDays = 0) {
   const where = 'm.deleted_at IS NULL AND m.type IN (\'receipt\',\'dispatch\',\'adjust\') AND m.customer_id = :c' + (warehouse_id ? ' AND m.warehouse_id = :w' : '');
   const r = { c: customer_id, w: warehouse_id };
   const before = await one(`SELECT COALESCE(SUM(m.quantity),0) u, COALESCE(SUM(m.quantity * COALESCE(p.weight,0)),0) kg FROM wms_movements m LEFT JOIN wms_products p ON p.id=m.product_id WHERE ${where} AND m.created_at < :s`, { ...r, s: start + ' 00:00:00' });
   const mv = await q(`SELECT SUBSTR(CAST(m.created_at AS CHAR(30)),1,10) d, SUM(m.quantity) u, SUM(m.quantity * COALESCE(p.weight,0)) kg FROM wms_movements m LEFT JOIN wms_products p ON p.id=m.product_id WHERE ${where} AND m.created_at >= :s AND m.created_at <= :e GROUP BY SUBSTR(CAST(m.created_at AS CHAR(30)),1,10)`, { ...r, s: start + ' 00:00:00', e: end + ' 23:59:59' });
-  const byDay = Object.fromEntries(mv.map((x) => [x.d, x])); let u = Number(before.u); let kg = Number(before.kg); let unitDays = 0; let tonDays = 0;
-  for (let d = day(start); d <= day(end); d = new Date(+d + D)) { const k = d.toISOString().slice(0, 10); if (byDay[k]) { u += Number(byDay[k].u); kg += Number(byDay[k].kg); } unitDays += Math.max(0, u); tonDays += Math.max(0, kg) / 1000; }
+  const byDay = Object.fromEntries(mv.map((x) => [x.d, x]));
+  // free days: units received within the last N days are not yet chargeable
+  const recv = !freeDays ? [] : await q(`SELECT SUBSTR(CAST(m.created_at AS CHAR(30)),1,10) d, SUM(m.quantity) u, SUM(m.quantity * COALESCE(p.weight,0)) kg FROM wms_movements m LEFT JOIN wms_products p ON p.id=m.product_id WHERE ${where} AND m.type='receipt' AND m.created_at >= :s AND m.created_at <= :e GROUP BY SUBSTR(CAST(m.created_at AS CHAR(30)),1,10)`, { ...r, s: new Date(+day(start) - freeDays * D).toISOString().slice(0, 10) + ' 00:00:00', e: end + ' 23:59:59' });
+  const freeOn = (d, k) => recv.reduce((n, x) => { const age = (d - day(x.d)) / D; return age >= 0 && age < freeDays ? n + Number(x[k]) : n; }, 0); let u = Number(before.u); let kg = Number(before.kg); let unitDays = 0; let tonDays = 0;
+  for (let d = day(start); d <= day(end); d = new Date(+d + D)) { const k = d.toISOString().slice(0, 10); if (byDay[k]) { u += Number(byDay[k].u); kg += Number(byDay[k].kg); } unitDays += Math.max(0, u - freeOn(d, 'u')); tonDays += Math.max(0, kg - freeOn(d, 'kg')) / 1000; }
   return { unitDays, tonDays };
 }
 const overlapDays = (from, to, start, end) => { const a = from > start ? from : start; const b = to < end ? to : end; return a > b ? 0 : daysBetween(a, b); };
@@ -75,7 +78,8 @@ async function compute({ customer_id, warehouse_id, period_start, period_end, ex
   const ctx = { customer_id, warehouse_id: warehouse_id || null, start: period_start, end: period_end, days, bal: await dailyBalances(customer_id, warehouse_id || null, period_start, period_end) };
   const items = []; let subtotal = 0; let discount = 0; let tax = 0;
   for (const rule of await pickRules(customer_id, warehouse_id || null)) {
-    const qty = Math.round((await quantityFor(rule, ctx)) * 1000) / 1000; if (!(qty > 0)) continue;
+    const bal = Number(rule.free_days) > 0 ? await dailyBalances(customer_id, ctx.warehouse_id, period_start, period_end, Number(rule.free_days)) : ctx.bal;
+    const qty = Math.round((await quantityFor(rule, { ...ctx, bal })) * 1000) / 1000; if (!(qty > 0)) continue;
     let amount = Math.max(Number(rule.min_charge) || 0, qty * Number(rule.rate)); amount = Math.round(amount * 100) / 100;
     const disc = Math.round(amount * (rule.discount_pct || 0)) / 100; const tx_ = Math.round((amount - disc) * (rule.tax_pct || 0)) / 100;
     items.push({ description: `${rule.name} (${rule.basis.replace(/_/g, ' ')})`, charge_type: rule.charge_type, quantity: qty, unit_price: Number(rule.rate), amount }); subtotal += amount; discount += disc; tax += tx_;
@@ -96,6 +100,7 @@ async function generate(body, user) {
     const coreId = await insert('invoices', { number, customer_id: body.customer_id, issued_on: today(), due_on: ts(new Date(Date.now() + 30 * D)).slice(0, 10), amount: calc.total, paid: 0 }, t);
     const id = await insert('wms_invoices', { invoice_id: coreId, number, warehouse_id: body.warehouse_id || null, customer_id: body.customer_id, period_start: body.period_start, period_end: body.period_end, subtotal: calc.subtotal, discount: calc.discount, tax: calc.tax, total: calc.total, paid: 0, status: 'Unpaid', cycle: body.cycle || 'monthly' }, t);
     for (const it of calc.items) await insert('wms_invoice_items', { wms_invoice_id: id, ...it }, t);
+    await require('./bookings').applyDeposits(t, { customer_id: body.customer_id, warehouse_id: body.warehouse_id || null, invoice: { id, core_id: coreId, total: calc.total } });
     await insert('wms_documents', { warehouse_id: body.warehouse_id || null, customer_id: body.customer_id, ref_type: 'invoice', ref_id: id, doc_type: 'Invoice', title: `Invoice ${number}`, uploaded_by: user?.id }, t);
     await require('./inventory').notify(body.customer_id, 'Warehouse invoice', `Invoice ${number} for ${calc.total} XAF.`, t);
     await audit(user, 'invoice', 'wms_invoices', id, { number, total: calc.total });
@@ -105,7 +110,7 @@ async function generate(body, user) {
 async function invoiceDetail(id, scope = {}) {
   const i = await C.get('wms_invoices', id, scope);
   i.items = await q('SELECT * FROM wms_invoice_items WHERE wms_invoice_id=:i AND deleted_at IS NULL', { i: id });
-  i.outstanding = Math.round((Number(i.total) - Number(i.paid)) * 100) / 100;
+  i.outstanding = Math.round((Number(i.total) - Number(i.paid) - Number(i.credited || 0)) * 100) / 100;
   i.payments = i.invoice_id ? await q('SELECT number, method, amount, paid_on, status FROM payments WHERE invoice_id=:i ORDER BY id', { i: i.invoice_id }) : [];
   return i;
 }
@@ -115,8 +120,8 @@ async function recordPayment(id, { amount, method }, user) {
   return tx(async (t) => {
     const i = await one('SELECT * FROM wms_invoices WHERE id=:i AND deleted_at IS NULL', { i: id }, t); if (!i) throw notFound();
     if (i.status === 'Void') throw conflict('Invoice is void.');
-    const out = Math.round((i.total - i.paid) * 100) / 100; if (a > out) throw conflict(`Payment exceeds outstanding balance (${out}).`);
-    const paid = Math.round((Number(i.paid) + a) * 100) / 100; const status = paid >= i.total ? 'Paid' : 'Partial';
+    const out = Math.round((i.total - i.paid - (i.credited || 0)) * 100) / 100; if (a > out) throw conflict(`Payment exceeds outstanding balance (${out}).`);
+    const paid = Math.round((Number(i.paid) + a) * 100) / 100; const status = paid + Number(i.credited || 0) >= i.total ? 'Paid' : 'Partial';
     const pn = 'WP' + Date.now().toString(36).toUpperCase().slice(-8) + Math.floor(Math.random() * 90 + 10);
     await insert('payments', { number: pn, invoice_id: i.invoice_id, customer_id: i.customer_id, method: String(method || 'Bank Transfer').slice(0, 30), amount: a, fee: 0, paid_on: today(), status: 'Success' }, t);
     await run('UPDATE invoices SET paid = :p, updated_at=:n WHERE id=:i', { p: paid, n: ts(), i: i.invoice_id }, t);
@@ -128,6 +133,30 @@ async function voidInvoice(id, user) {
   await C.need(user, 'billing', 'a'); const i = await C.get('wms_invoices', id);
   if (Number(i.paid) > 0) throw conflict('Invoices with payments cannot be voided.');
   await update('wms_invoices', id, { status: 'Void' }); await run('UPDATE invoices SET amount=0, updated_at=:n WHERE id=:i', { n: ts(), i: i.invoice_id }); return invoiceDetail(id);
+}
+/** Credit note against the outstanding balance; the original invoice lines are kept. */
+async function creditNote(id, { amount, reason }, user) {
+  await C.need(user, 'billing', 'a');
+  const a = Math.round(Number(amount) * 100) / 100;
+  if (!(a > 0) || !reason) throw bad('Amount and reason are required.', { amount: 'Required.' });
+  await tx(async (t) => {
+    const i = await one('SELECT * FROM wms_invoices WHERE id=:i AND deleted_at IS NULL', { i: id }, t); if (!i) throw notFound();
+    const out = Math.round((i.total - i.paid - (i.credited || 0)) * 100) / 100;
+    if (i.status === 'Void' || a > out) throw conflict(`A credit note cannot exceed the outstanding balance (${out}).`);
+    await update('wms_invoices', id, { credited: Math.round((Number(i.credited || 0) + a) * 100) / 100, status: a === out ? 'Paid' : i.status, dispute_status: i.dispute_status === 'Open' ? 'Resolved' : i.dispute_status }, t);
+    await run('UPDATE invoices SET amount = amount - :a, updated_at=:n WHERE id=:i', { a, n: ts(), i: i.invoice_id }, t);
+    await audit(user, 'credit_note', 'wms_invoices', id, { amount: a, reason });
+  });
+  return invoiceDetail(id);
+}
+async function dispute(id, { reason, resolve }, user, scope = {}) {
+  const i = await C.get('wms_invoices', id, scope);
+  if (!reason) throw bad('A reason is required.', { reason: 'Required.' });
+  if (resolve) await C.need(user, 'billing', 'w');
+  else if (i.status === 'Void' || i.dispute_status === 'Open') throw conflict('This invoice cannot be disputed now.');
+  await update('wms_invoices', id, { dispute_status: resolve ? 'Resolved' : 'Open', dispute_reason: String(reason).slice(0, 1000) });
+  await audit(user, resolve ? 'dispute_resolved' : 'dispute_opened', 'wms_invoices', id, { reason });
+  return invoiceDetail(id, scope);
 }
 /** Automated billing: for every active customer-warehouse link, bill the last completed month once (generate() blocks duplicates). */
 async function runScheduled(user, asOf) {
@@ -145,4 +174,4 @@ function startScheduler() {
   if (process.env.WMS_AUTO_BILLING !== 'true') return null;
   return setInterval(async () => { const d = new Date(); if (d.getUTCDate() !== 1 || d.getUTCHours() !== 2) return; try { await runScheduled({ id: null, role: 'super_admin', is_active: true }); } catch (e) { console.error('[wms] scheduled billing failed:', e.message); } }, 3600e3);
 }
-module.exports = { runScheduled, startScheduler, compute, generate, invoiceDetail, recordPayment, voidInvoice, BASES, TYPES };
+module.exports = { creditNote, dispute, pickRules, runScheduled, startScheduler, compute, generate, invoiceDetail, recordPayment, voidInvoice, BASES, TYPES };

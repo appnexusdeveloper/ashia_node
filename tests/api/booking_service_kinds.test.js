@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 if (process.env.DB_DIALECT !== 'sqlite' && process.env.ALLOW_WRITE_TESTS !== '1') throw new Error('Run with `npm test` (isolated SQLite).');
 process.env.APP_ENV = process.env.APP_ENV || 'local';
+process.env.BIDDING_FLOW = 'admin';   // fixed tariff / admin quote flow; the default transporter-bidding flow is covered by bidding.test.js and road_auto_flow.test.js
 const app = require('../../src/app');
 const models = require('../../src/models');
 const BO = require('../../src/services/BookingOps');

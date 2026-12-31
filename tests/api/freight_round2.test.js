@@ -112,8 +112,14 @@ test('payments: mode flag, mobile-money payer validation, card / bank responses'
   const inv = await models.sequelize.query('SELECT id FROM invoices WHERE booking_id=:b', { replacements: { b: bk.id }, type: 'SELECT' });
   // approve the booking so an invoice exists
   await models.sequelize.query("UPDATE bookings SET status='Approved' WHERE id=:b", { replacements: { b: bk.id } }); await require('../../src/services/FreightAdminSync').raiseInvoiceIfReady(bk.id); void inv;
-  let r = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'mobile_money', phone: '12', operator: 'bogus' } });
+  // currency rule: Mobile Money cannot pay a USD booking
+  let r = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'mobile_money', phone: '+237670000001', operator: 'mtn' } });
+  assert.equal(r.status, 422); assert.ok(r.body.error.field_errors.method, JSON.stringify(r.body));
+  const setCurrency = async (cu) => { await models.sequelize.query('UPDATE bookings SET currency=:cu WHERE id=:b', { replacements: { cu, b: bk.id } }); await models.sequelize.query('UPDATE invoices SET currency=:cu WHERE booking_id=:b', { replacements: { cu, b: bk.id } }); };
+  await setCurrency('XAF');   // the payer (phone / operator) validation applies where Mobile Money is allowed
+  r = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'mobile_money', phone: '12', operator: 'bogus' } });
   assert.equal(r.status, 422); assert.ok(r.body.error.field_errors.phone && r.body.error.field_errors.operator, JSON.stringify(r.body));
+  await setCurrency('USD');
   r = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'bank_transfer' } });
   assert.equal(r.status, 201, JSON.stringify(r.body)); assert.equal(r.body.data.mode, 'live'); assert.ok(r.body.data.reference); assert.ok('bank_details' in r.body.data); assert.equal(r.body.data.checkout_url, null);
   process.env.PAYMENT_MODE = prev;

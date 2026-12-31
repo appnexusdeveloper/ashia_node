@@ -86,8 +86,9 @@ async function estimate(items = [], country) {
   const r2 = (x) => Math.round(x * 100) / 100; let vehicles = [];
   if (counted) {
     const all = await q('SELECT * FROM rp_vehicle_classes WHERE active = :a ORDER BY capacity_kg, capacity_m3', { a: true }).catch(() => []);
-    const local = all.filter((c) => String(c.country || '').toLowerCase() === String(country || '').toLowerCase());
-    vehicles = (local.length ? local : all).filter((c) => Number(c.capacity_kg) >= w[1] && Number(c.capacity_m3) >= v[1]).slice(0, 3)
+    const usable = all.filter((c) => !c.local_only || Number(c.local_only) === 0);
+    const local = usable.filter((c) => String(c.country || '').toLowerCase() === String(country || '').toLowerCase());
+    vehicles = (local.length ? local : usable).filter((c) => Number(c.capacity_kg) >= w[1] && Number(c.capacity_m3) >= v[1]).slice(0, 3)
       .map((c) => ({ code: c.code, name: c.name, payload_kg: Number(c.capacity_kg), volume_m3: Number(c.capacity_m3) }));
   }
   return { is_estimate: true, complete: counted > 0 && !missing.length, weight_kg: counted ? { min: r2(w[0]), max: r2(w[1]) } : null, volume_m3: counted ? { min: r2(v[0]), max: r2(v[1]) } : null, suggested_vehicles: vehicles, items_without_estimate: missing, review_reasons: [...reasons] };
@@ -112,7 +113,12 @@ async function classify(pickup, delivery, t) {
     return zones.filter((z) => inside(Number(p.lat), Number(p.lng), parse(z.polygon) || [])).map((z) => Number(z.id));
   };
   const a = at(pickup); const b = at(delivery);
-  if (!a.length || !b.length) return base;
+  if (!a.length || !b.length) {   // a point outside every zone: straight line up to 50 km is local
+    const set = (p) => p && p.lat != null && p.lng != null && p.lat !== '' && p.lng !== '';
+    if (!set(pickup) || !set(delivery)) return base;
+    const km = require('./SmartAlert').distanceKm(Number(pickup.lat), Number(pickup.lng), Number(delivery.lat), Number(delivery.lng));
+    return { ...base, service_type: km <= 50 ? 'intracity' : 'intercity' };
+  }
   return { ...base, outside: false, service_type: a.some((id) => b.includes(id)) ? 'intracity' : 'intercity' };
 }
 /** "lat,lng" per line, 3 points or more. */
@@ -130,7 +136,7 @@ async function onSubmit(t, bookingId, draft) {
   const pick = (type) => pts.find((p) => p.type === type);
   const z = await classify(pick('Pickup'), pick('Delivery'), t);
   const reasons = new Set();
-  if (z.outside && (z.configured || household)) reasons.add('outside_zones');
+  if (z.outside && household) reasons.add('outside_zones');
   let details = null;
   if (household) {
     const items = draft.items || []; const now = new Date();
@@ -141,7 +147,7 @@ async function onSubmit(t, bookingId, draft) {
     details = JSON.stringify({ description: draft.description || null, access: draft.access || {}, estimate: est });
   }
   const out = { booking_type: household ? 'household' : 'goods', service_type: z.service_type, needs_review: reasons.size > 0 };
-  await run('UPDATE bookings SET load_kind = :k, needs_review = :n, review_reasons = :r, service_type = :s, zone_version = :v, household_details = :d WHERE id = :i',
+  await run('UPDATE bookings SET load_kind = :k, needs_review = :n, review_reasons = :r, move_type = :s, zone_version = :v, household_details = :d WHERE id = :i',
     { k: out.booking_type, n: out.needs_review, r: [...reasons].join(',').slice(0, 255) || null, s: z.service_type, v: z.zone_version, d: details, i: bookingId }, t);
   return out;
 }
@@ -151,7 +157,7 @@ const appBase = () => String(process.env.APP_URL && !/127\.0\.0\.1|localhost/.te
 async function view(bookingId) {
   try {
     if (!bookingId) return {};
-    const [b] = await q('SELECT load_kind, needs_review, review_reasons, service_type, zone_version, household_details FROM bookings WHERE id = :i', { i: bookingId });
+    const [b] = await q('SELECT load_kind, needs_review, review_reasons, move_type, zone_version, household_details FROM bookings WHERE id = :i', { i: bookingId });
     if (!b) return {};
     const vehicle = await require('./VehicleClasses').bookingView(bookingId);
     const d = parse(b.household_details) || {};
@@ -162,7 +168,7 @@ async function view(bookingId) {
     const req = { protocol: base.protocol.replace(':', ''), get: () => base.host };
     return {
       ...vehicle,
-      booking_type: b.load_kind || 'goods', service_type: b.service_type || null, zone_version: b.zone_version == null ? null : Number(b.zone_version),
+      booking_type: b.load_kind || 'goods', service_type: b.move_type || null, zone_version: b.zone_version == null ? null : Number(b.zone_version),
       needs_review: !!b.needs_review, review_reasons: b.review_reasons ? b.review_reasons.split(',') : [],
       items: items.map((x) => ({ id: Number(x.id), catalogue_item_id: x.catalogue_item_id == null ? null : Number(x.catalogue_item_id), custom_name: x.custom_name || null, name: x.name_en || x.custom_name, name_en: x.name_en || null, name_fr: x.name_fr || null, name_ar: x.name_ar || null, image: x.image || null, quantity: Number(x.quantity), fragile: !!x.fragile, oversized: !!x.oversized })),
       photos: files.map((f) => ({ id: Number(f.id), name: f.original_name, ...link(req, `file-${f.id}`, 3600) })),

@@ -31,7 +31,7 @@ function coerce(T, body, { partial = false } = {}) {
     let v = body[f.name];
     if (v === undefined) { if (!partial && f.required) errs[f.name] = 'Required.'; continue; }
     if (v === '' || v === null) { if (f.required) errs[f.name] = 'Required.'; out[f.name] = null; continue; }
-    switch (f.type[0]) {
+    switch (f.type === 'da' || f.type === 'dt' ? 's' : f.type[0]) {   // 'da'/'dt' are dates, not decimals
       case 'i': case '@': { const n = Number(v); if (!Number.isFinite(n) || (f.type === 'i' && !Number.isInteger(n))) errs[f.name] = 'Must be a whole number.'; else out[f.name] = n; break; }
       case 'd': case 'f': { const n = Number(v); if (!Number.isFinite(n)) errs[f.name] = 'Must be a number.'; else out[f.name] = n; break; }
       case 'b': out[f.name] = (v === true || v === 1 || v === '1' || v === 'true' || v === 'on') ? 1 : 0; break;
@@ -129,7 +129,7 @@ async function list(name, query = {}, scope = {}) {
   const rows = await q(`SELECT * FROM ${name} WHERE ${where.join(' AND ')} ORDER BY ${sort} ${dir} LIMIT ${per} OFFSET ${(page - 1) * per}`, r);
   return { rows: rows.map(parseJson(T)), meta: { page, per_page: per, total, pages: Math.max(1, Math.ceil(total / per)) } };
 }
-const parseJson = (T) => (row) => { delete row.token_hash; for (const f of T.fields) if (f.type === 'j' && typeof row[f.name] === 'string') { try { row[f.name] = JSON.parse(row[f.name]); } catch (_) { /* keep */ } } return row; };
+const parseJson = (T) => (row) => { delete row.token_hash; delete row.release_code_hash; for (const f of T.fields) if (f.type === 'j' && typeof row[f.name] === 'string') { try { row[f.name] = JSON.parse(row[f.name]); } catch (_) { /* keep */ } } return row; };
 async function get(name, id, scope = {}, t) {
   const T = tbl(name);
   const row = await one(`SELECT * FROM ${name} WHERE id = :id AND deleted_at IS NULL${T.cust && scope.customerId ? ` AND ${T.cust} = :c` : ''}`, { id, c: scope.customerId }, t);
@@ -151,14 +151,16 @@ async function create(name, body, user) {
   return get(name, id);
 }
 async function edit(name, id, body, user) {
-  const T = tbl(name); const cur = await get(name, id);
+  const T = tbl(name); if (T.locked) throw forbid(LOCKED); const cur = await get(name, id);
   let data = coerce(T, body, { partial: true });
   if (hooks[name]?.before) data = await hooks[name].before(data, cur, user, body);
   await tx(async (t) => { await update(name, id, data, t); if (hooks[name]?.afterUpdate) await hooks[name].afterUpdate(id, data, cur, user, t); });
   await audit(user, 'update', name, id, data);
   return get(name, id);
 }
+const LOCKED = 'This record is part of the audited ledger or a workflow; it cannot be edited or archived directly. Use the workflow actions or a compensating movement.';
 async function archive(name, id, user) {
+  if (tbl(name).locked) throw forbid(LOCKED);
   await get(name, id);
   if (hooks[name]?.beforeDelete) await hooks[name].beforeDelete(id);
   await run(`UPDATE ${name} SET deleted_at = :n, updated_at = :n WHERE id = :id`, { n: ts(), id });

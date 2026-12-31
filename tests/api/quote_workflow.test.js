@@ -111,7 +111,7 @@ test('6-12 draft is invisible; finalize sends one numbered quotation; customer s
   const dup = await adm('POST', `/${r.id}/finalize`, roadForm()); assert.equal(dup.s, 409, 'double click / repeat is rejected'); assert.equal(dup.j.code, 'DUPLICATE');
   cq = (await api('GET', `/quotes/${r.id}`, { tok: A })).body.data;
   assert.equal(cq.amount, 137138); assert.equal(cq.currency, 'XAF'); assert.equal(cq.quotation_number, fin.d.quotation_number); assert.equal(cq.revision, 1); assert.equal(cq.status, 'Quoted'); assert.equal(cq.subtotal, 115000); assert.equal(cq.tax_total, 22138); assert.equal(cq.rounding, 0);
-  assert.equal(cq.line_items.reduce((s, x) => s + x.amount, 0), cq.amount, 'itemised lines add up to the quoted total'); assert.equal(cq.pricing_under_review, false); assert.ok(cq.line_items.some((x) => x.label === 'Toll Charges')); assert.ok(!cq.line_items.some((x) => /packing/i.test(x.label)), 'not-applicable charges are not shown');
+  assert.equal(cq.line_items.reduce((s, x) => s + x.amount, 0) + cq.tax_total + cq.rounding, cq.amount, 'itemised lines plus tax add up to the quoted total'); assert.ok(!cq.line_items.some((x) => x.code === 'tax'), 'tax is returned once, in taxes[]'); assert.equal(cq.pricing_under_review, false); assert.ok(cq.line_items.some((x) => x.label === 'Toll Charges')); assert.ok(!cq.line_items.some((x) => /packing/i.test(x.label)), 'not-applicable charges are not shown');
   assert.equal((await api('GET', `/quotes/${r.id}/terms`, { tok: A })).body.data.currency, 'XAF');
   assert.equal((await api('GET', `/quotes/${r.id}`, { tok: B })).status, 404, 'another customer cannot read it');
   assert.equal((await api('POST', `/quotes/${r.id}/accept`, { tok: B })).status, 404);
@@ -168,7 +168,7 @@ test('18-19 currency rule and freight-type components: INR domestic, USD interna
   assert.equal((await adm('POST', `/${inr.id}/finalize`, { ...body, currency: 'XAF' })).s, 422, 'XAF is refused on an INR booking');
   const fin = await adm('POST', `/${inr.id}/finalize`, body); assert.equal(fin.s, 200, JSON.stringify(fin.j)); assert.equal(fin.d.currency, 'INR'); assert.equal(fin.d.total, '20638.85');   // 17490.55 + 2 x 1574.15 (9%)
   const cq = (await api('GET', `/quotes/${inr.id}`, { tok: A })).body.data; assert.equal(cq.currency, 'INR'); assert.equal(cq.subtotal, 17490.55); assert.equal(cq.taxes.length, 2); assert.equal(cq.currency_symbol, '₹');
-  assert.equal(Math.round(cq.line_items.reduce((s, x) => s + x.amount, 0) * 100), 2063885);
+  assert.equal(Math.round((cq.line_items.reduce((s, x) => s + x.amount, 0) + cq.tax_total + cq.rounding) * 100), 2063885);
   const air = await makeRequest({ service: 'Air Freight', scope: 'international', mode: 'air', origin: 'Douala', destination: 'Paris', currency: 'USD' });
   const ca = (await adm('GET', `/${air.id}`)).d; assert.deepEqual(ca.currency_rule.allowed, ['USD', 'EUR', 'CNY']); assert.deepEqual(ca.form.components.map((c) => c.code), ['base_freight', 'fuel_adjustment', 'packing', 'sms_alerts', 'cargo_insurance'], 'road-only charges are not forced on air freight');
   assert.ok(ca.components_catalogue.find((c) => c.code === 'toll' && !c.relevant), 'toll stays available as an optional component');

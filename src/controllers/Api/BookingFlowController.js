@@ -11,6 +11,7 @@ const { customerOf } = require('./CustomerAppController');
 const R = require('../../support/MobileReference');
 const GP = require('../../services/GeoPoints');
 const HH = require('../../services/Household');
+const LM = require('../../services/LocalMoves');
 
 const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
 /** Volumetric kg per m3 used only when the pricing engine gives no chargeable weight; derived from the single Admin factor, Road Pricing Setup > Settings > density_factor (cm3 per kg; 5000 = 200 kg per m3); the old smart_alert_settings value is only a last fallback. */
@@ -114,16 +115,47 @@ async function loadDraft(req, c, open = true) {
   if (open && d.status !== 'Draft') throw new ApiError(409, 'This booking has already been submitted.', {}, 'CONFLICT');
   return { ...d, data: parse(d.data) };
 }
+/** The draft's move type from its map points (null until both are pinned, or for a non-road service). */
+const draftMoveType = async (data) => {
+  const r = data.route || {}; const svc = CATALOGUE.find((s) => s.id === r.service);
+  if (!svc || !LM.isRoad(svc.name)) return null;
+  return LM.classify(LM.point(r.pickup_lat, r.pickup_lng), LM.point(r.delivery_lat, r.delivery_lng));
+};
+const pickupOf = (data) => LM.point((data.route || {}).pickup_lat, (data.route || {}).pickup_lng);
+/** Pickup point and move type from a /schedule query string. */
+async function scheduleQuery(s) {
+  const from = LM.point(s.pickup_lat, s.pickup_lng);
+  const local = s.service_type === 'intracity' || await LM.classify(from, LM.point(s.delivery_lat, s.delivery_lng)) === 'intracity';
+  return { from, type: local ? 'intracity' : 'intercity' };
+}
+/** Road moves, local and intercity: a slot that has already started at the pickup location is refused. */
+async function assertSlotOpen(data, date, slot) {
+  const svc = CATALOGUE.find((s) => s.id === (data.route || {}).service);
+  if (!svc || !LM.isRoad(svc.name)) return;   // air, sea, rail, warehousing and international keep their own rules
+  const now = LM.localNow(LM.timezoneFor(pickupOf(data)));
+  if (date < now.date) throw E('pickup_date', 'The pickup date cannot be in the past.');
+  if (LM.slotPassed(date, slot, now)) throw E('slot', 'This time slot has already passed. Choose a later slot.');
+}
+/** Road freight may start and end in the same city, as long as the two places differ. */
+const samePlace = (r) => {
+  if (!r.pickup_address || !r.delivery_address || norm(r.pickup_address) !== norm(r.delivery_address)) return false;
+  return !(r.pickup_lat != null && r.delivery_lat != null && (Number(r.pickup_lat) !== Number(r.delivery_lat) || Number(r.pickup_lng) !== Number(r.delivery_lng)));
+};
 const saveDraft = async (d, patch) => {
   const data = { ...d.data, ...patch };
   await sequelize.query('UPDATE booking_drafts SET data=:j, updated_at=:t WHERE id=:i', { replacements: { j: JSON.stringify(data), t: new Date(), i: d.id } });
-  return { id: d.id, status: d.status, sections_done: sectionList(data).filter((s) => data[s]), data };
+  return { id: d.id, status: d.status, service_type: await draftMoveType(data), sections_done: sectionList(data).filter((s) => data[s]), data };
 };
 const PR = require('../../support/ParcelRates');
+const PF = require('../../services/ParcelFlow');
 const ps = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 async function distanceKm(origin, destination) {
   for (const k of Object.keys(VEHICLE_CLASSES)) { try { return Number((await findTariff(origin, destination, k)).distance_km); } catch (e) { /* next class */ } }
   return null;
+}
+/** Domestic jobs outside the XAF countries are priced in their own currency; the price list itself is in XAF. */
+function parcelCurrency(origin, destination) {
+  try { const d = CR.decide({ origin, destination }); return d.scope === 'domestic' && d.currency !== 'XAF' ? { code: d.currency, rate: 0 } : { code: 'XAF', rate: 1 }; } catch (e) { return { code: 'XAF', rate: 1 }; }
 }
 /** Parcel price with an add-on list; throws a 422 ApiError when there is no route distance (manual quote) or the level is not offered. */
 async function parcelPrice({ origin, destination, weight_kg, dimensions, service_level, addons = [] }) {
@@ -132,7 +164,11 @@ async function parcelPrice({ origin, destination, weight_kg, dimensions, service
   let r; try { r = PR.price({ km, weight_kg, dimensions, service_level }); } catch (e) { throw E('service_level', e.message); }
   const bad = addons.filter((a) => !ADDONS[a]); if (bad.length) throw E('addons', `Unknown add-on(s): ${bad.join(', ')}.`);
   const extras = [...new Set(addons)].map((a) => ({ id: a, name: ADDONS[a][0], amount: ADDONS[a][1] }));
-  return { currency: 'XAF', pricing_model: 'parcel', distance_km: km, zone: r.zone, weight_band_kg: r.band_kg, chargeable_kg: r.chargeable_kg, service_level, base_rate: r.base, level_multiplier: r.multiplier, freight: r.freight, addons: extras, total: r.freight + extras.reduce((t, x) => t + x.amount, 0), tariff_id: null, source: 'parcel' };
+  const cur = parcelCurrency(origin, destination);
+  const fx = cur.rate === 1 ? 1 : await Fx.convert(1000000, 'XAF', cur.code).then((v) => v / 1000000).catch(() => null);
+  const code = fx === null ? 'XAF' : cur.code; const rate = fx === null ? 1 : fx; const conv = (v) => CR.round(v * rate, code);   // no stored exchange rate: stay in XAF and say so
+  extras.forEach((x) => { x.amount = conv(x.amount); });
+  return { currency: code, fx_rate: rate, base_freight_xaf: r.freight, pricing_model: 'parcel', distance_km: km, zone: r.zone, weight_band_kg: r.band_kg, chargeable_kg: r.chargeable_kg, service_level, base_rate: conv(r.base), level_multiplier: r.multiplier, freight: conv(r.freight), addons: extras, total: CR.round(conv(r.freight) + extras.reduce((t, x) => t + x.amount, 0), code), tariff_id: null, source: 'parcel' };
 }
 /**
  * Project/Heavy, Specialised/Hazardous and Bulk: PATCH { request: {origin, destination, pickup_date, cargo_description, weight_kg, contact_name,
@@ -191,23 +227,27 @@ async function draftPrice(data) {
   if (data.parcel || (data.route && data.route.service === 'parcel_express')) {   // parcels never use the truck tariff, whichever steps the app used to fill the draft
     const pc = data.parcel || {}; const pk = (data.cargo && data.cargo.packages && data.cargo.packages[0]) || {};
     const dimensions = pc.dimensions || { length_cm: ps(pk.length_m) * 100, width_cm: ps(pk.width_m) * 100, height_cm: ps(pk.height_m) * 100 };
-    return parcelPrice({ origin: data.route.origin, destination: data.route.destination, weight_kg: pc.weight_kg !== undefined ? pc.weight_kg : (data.cargo && data.cargo.weight_kg), dimensions, service_level: pc.service_level || (data.schedule && data.schedule.service_level) || 'standard', addons: data.addons || [] });
+    const args = { origin: data.route.origin, destination: data.route.destination, weight_kg: pc.weight_kg !== undefined ? pc.weight_kg : (data.cargo && data.cargo.weight_kg), dimensions, service_level: pc.service_level || (data.schedule && data.schedule.service_level) || 'standard', addons: data.addons || [] };
+    if (pc.quote_id) return PF.lockedPrice(pc.quote_id, PF.quoteInputs(args));
+    return parcelPrice(args);
   }
   return price(data.route.origin, data.route.destination, ((v) => v.tariff_class || v.vehicle_class)(data.vehicle || DEFAULT_VEHICLE), data.addons || []);
 }
 
 function routeSection(b, prev = {}) {
   const m = { ...prev, ...b }; const pickup = { ...(prev.pickup || {}), ...(b.pickup || {}) }; const delivery = { ...(prev.delivery || {}), ...(b.delivery || {}) };
+  if (m.service === 'express_parcel') m.service = 'parcel_express';   // one service code (older builds send the reversed name)
   need(m, 'service');                                   // origin / destination may be added later via PATCH (pickup is captured first)
   if (!CATALOGUE.some((s) => s.id === m.service)) throw E('service', 'Unknown service.');
   const origin = str(b.origin || b.pickup_city || pickup.city || prev.origin); const destination = str(b.destination || b.delivery_city || delivery.city || prev.destination);
-  if (origin && destination && norm(origin) === norm(destination)) throw E('destination', 'The destination must differ from the origin.');
+  const sameCity = !!origin && !!destination && norm(origin) === norm(destination);
+  if (sameCity && !HH.SERVICES.includes(m.service)) throw E('destination', 'The destination must differ from the origin.');
   const dt = m.delivery_type || 'door_to_door';
   const pt = (side, o, text) => { const lat = b[`${side}_lat`]; if (lat !== undefined) return { [`${side}_lat`]: lat, [`${side}_lng`]: b[`${side}_lng`], [`${side}_geo_source`]: b[`${side}_geo_source`] || 'device' };
     return prev[`${side}_lat`] != null && (!text || text === prev[`${side}_address`]) ? { [`${side}_lat`]: prev[`${side}_lat`], [`${side}_lng`]: prev[`${side}_lng`], [`${side}_geo_source`]: prev[`${side}_geo_source`] || null } : {}; };   // a changed address text drops the old point
   const pts = { ...pt('pickup', pickup, str(b.pickup_address || pickup.address)), ...pt('delivery', delivery, str(b.delivery_address || delivery.address)) };
   if (!META['delivery-types'].some((x) => x.id === dt)) throw E('delivery_type', 'Unknown delivery type.');
-  return {
+  const route = {
     service: m.service,
     origin,
     destination,
@@ -227,6 +267,8 @@ function routeSection(b, prev = {}) {
     delivery_building: str(b.delivery_building || delivery.building || prev.delivery_building), delivery_landmark: str(b.delivery_landmark || delivery.landmark || prev.delivery_landmark), delivery_postal_code: str(b.delivery_postal_code || delivery.postal_code || prev.delivery_postal_code),
     ...currencyOf(b, prev, origin, destination, pickup, delivery),
   };
+  if (sameCity && samePlace(route)) throw E('destination', 'The pickup and delivery places must differ.');
+  return route;
 }
 
 /** Currency rule: domestic = the country's own currency, international = USD / EUR / CNY (USD when not chosen).
@@ -309,6 +351,26 @@ async function persistWarehousing(tx, customerId, x, p, svc) {
   return { id, number, status: 'Submitted', amount: p.total, currency: p.currency, service: svc.name };
 }
 
+/** Shared truck loading: load_type "full" (default) or "shared", with volume (given, or from package sizes) and date_flex_days 0-2. */
+const SHARED_LOCAL = 'Shared truck loading is not available for local moves yet. Book a full truck.';
+function sharedFields(b, cargo, data) {
+  const type = String(b.load_type || 'full').toLowerCase();
+  if (!['full', 'shared'].includes(type)) throw E('load_type', 'load_type must be "full" or "shared".');
+  if (type === 'full') return { load_type: 'full' };
+  assertShareable(cargo, data);
+  const flex = b.date_flex_days === undefined || b.date_flex_days === '' ? 0 : Number(b.date_flex_days);
+  if (![0, 1, 2].includes(flex)) throw E('date_flex_days', 'date_flex_days must be 0, 1 or 2.');
+  const sized = (cargo.packages || []).length && cargo.packages.every((p) => Number(p.length_m) > 0 && Number(p.width_m) > 0 && Number(p.height_m) > 0);
+  const volume = Number(cargo.volume_m3) > 0 ? Number(cargo.volume_m3) : sized ? +cargo.packages.reduce((s, p) => s + Number(p.length_m) * Number(p.width_m) * Number(p.height_m) * (Number(p.quantity) > 0 ? Number(p.quantity) : 1), 0).toFixed(3) : 0;
+  if (!(volume > 0)) throw E('volume_m3', 'For a shared booking send volume_m3, or packages[] with quantity, length_m, width_m and height_m.');
+  return { load_type: 'shared', date_flex_days: flex, volume_m3: volume };
+}
+function assertShareable(cargo, data) {
+  const service = String((data.route || {}).service || '');
+  if (!/road_freight/.test(service)) throw E('load_type', 'Only road freight bookings can share a truck.');
+  if (data.hazardous || data.specialized || (cargo.special_handling || []).includes('hazardous') || HAZ.test([cargo.category, cargo.nature, cargo.description].join(' ').replace(/non[- ]?(hazardous|dangerous|explosive|flammable|toxic)/gi, ''))) throw E('load_type', 'Hazardous goods cannot share a truck. Book a full truck.');
+}
+
 async function persistBooking(tx, customerId, x, p, svc) {
   const t = new Date();
   const [{ n }] = await q('SELECT COALESCE(MAX(id), 0) n FROM bookings'); // MAX(id), never COUNT: counts shrink after deletes and would reuse numbers
@@ -350,7 +412,7 @@ async function persistBooking(tx, customerId, x, p, svc) {
   { transaction: tx, replacements: { id, description: cargo.description, category: cargo.category, quantity: cargo.quantity, weight: cargo.weight_kg,
     l: dimsM[0], w: dimsM[1], h: dimsM[2], vol, dv: numOrNull(cargo.declared_value) ?? 0, fr: sh.includes('fragile') || sh.includes('this_way_up'), ins: insured || sh.includes('insurance'),
     lr: handling.loading || null, ur: handling.unloading || null,
-    extra: JSON.stringify({ nature: cargo.nature, special_handling: cargo.special_handling, packages: cargo.packages, service_details: x.project || x.hazardous || x.bulk || null, parcel: x.parcel || null, pricing: p.pricing_model === 'parcel' ? { service_level: p.service_level, zone: p.zone, weight_band_kg: p.weight_band_kg, chargeable_kg: p.chargeable_kg, distance_km: p.distance_km, base_rate: p.base_rate, level_multiplier: p.level_multiplier, freight: p.freight } : null }), t } });
+    extra: JSON.stringify({ nature: cargo.nature, special_handling: cargo.special_handling, packages: cargo.packages, service_details: x.project || x.hazardous || x.bulk || null, parcel: x.parcel || null, pricing: p.pricing_model === 'parcel' ? { fx_rate: p.fx_rate, base_freight_xaf: p.base_freight_xaf, quote_id: p.quote_id || null, service_level: p.service_level, zone: p.zone, weight_band_kg: p.weight_band_kg, chargeable_kg: p.chargeable_kg, distance_km: p.distance_km, base_rate: p.base_rate, level_multiplier: p.level_multiplier, freight: p.freight } : null }), t } });
   await sequelize.query(`INSERT INTO booking_transport_requirements (booking_id,transport_mode,vehicle_type,vehicle_class_code,load_type,handling,loading_equipment,unloading_equipment,created_at,updated_at)
     VALUES (:id,:mode,:vehicle,:class_code,:load_type,:handling,:loading,:unloading,:t,:t)`,
   { transaction: tx, replacements: { id, mode, vehicle: x.vehicle ? String(vehicle.name).slice(0, 30) : null, class_code: x.vehicle ? vehicle.code || vehicle.vehicle_class : null, load_type: (vehicle.tariff_class || vehicle.vehicle_class) === 'light' ? 'LTL' : 'FTL',
@@ -363,9 +425,15 @@ async function persistBooking(tx, customerId, x, p, svc) {
     await sequelize.query('UPDATE booking_addresses SET scheduled_time=:time, updated_at=:t WHERE booking_id=:id AND type=:type',
       { transaction: tx, replacements: { time: schedule.slot.split('-')[0], t, id, type: 'Pickup' } });
   }
+  if (cargo.load_type === 'shared') {
+    assertShareable({ ...cargo, special_handling: [...sh, ...((x.handling || {}).special_handling || [])] }, x);
+    await sequelize.query("UPDATE bookings SET sharing_mode='shared', date_flex_days=:f, load_volume_m3=:v WHERE id=:id", { transaction: tx, replacements: { f: cargo.date_flex_days, v: cargo.volume_m3, id } });
+  }
   if (x.id) await sequelize.query("UPDATE booking_drafts SET status='Submitted', booking_id=:b, updated_at=:t WHERE id=:i",
     { transaction: tx, replacements: { b: id, t, i: x.id } });
-  return { id, number, status, amount: Number(p.total), currency: p.currency };
+  const serviceType = await LM.setMoveType(id, tx);
+  if (serviceType === 'intracity' && cargo.load_type === 'shared') throw E('load_type', SHARED_LOCAL);
+  return { id, number, status, amount: Number(p.total), currency: p.currency, service_type: serviceType };
 }
 
 /** The class the customer asked for, checked against the cargo weight. */
@@ -392,7 +460,10 @@ async function householdCargo(data) {
 module.exports = { localize,
   price, META,
   async meta(req, res) {
-    if (req.params.key === 'vehicle-types') return ok(res, await VC.list(req.query.country));   // item 128: the Admin's classes
+    if (req.params.key === 'vehicle-types') {
+      const s = req.query; const local = s.service_type === 'intracity' || await LM.classify(LM.point(s.pickup_lat, s.pickup_lng), LM.point(s.delivery_lat, s.delivery_lng)) === 'intracity';
+      return ok(res, await VC.list(s.country, { local }));
+    }   // item 128: the Admin's classes
     if (req.params.key === 'additional-services') { try { const cat = await require('../../services/RoadPricing').servicesCatalogue({ ...req.query, ...(req.body || {}) }, ADDONS); const sq = norm(req.query.search); return ok(res, sq ? cat.filter((r) => norm(r.name).includes(sq) || norm(r.id).includes(sq)) : cat); } catch (e) { /* fall back to the static list below */ } }
     let rows = META[req.params.key];
     if (!rows) throw new ApiError(404, 'Unknown lookup.');
@@ -422,18 +493,28 @@ module.exports = { localize,
     const levels = b.service_level ? [str(b.service_level)] : Object.keys(PR.LEVELS); const out = [];
     for (const id of levels) {
       if (!PR.LEVELS[id]) throw E('service_level', `The service level must be one of: ${Object.keys(PR.LEVELS).join(', ')}.`);
-      try { const p = await parcelPrice({ origin: str(b.origin), destination: str(b.destination), weight_kg: ps(b.weight_kg), dimensions, service_level: id, addons: Array.isArray(b.addons) ? b.addons : [] }); out.push({ service_level: id, name: PR.LEVELS[id].name, eta: PR.LEVELS[id].days, available: true, ...p }); }
+      try {
+        const args = { origin: str(b.origin), destination: str(b.destination), weight_kg: ps(b.weight_kg), dimensions, service_level: id, addons: Array.isArray(b.addons) ? b.addons : [] };
+        const p = await parcelPrice(args); const closed = await PF.cutoffReason(id, str(b.pickup_date), p.currency);
+        if (closed) { if (b.service_level) throw E('service_level', closed); out.push({ service_level: id, name: PR.LEVELS[id].name, eta: PR.LEVELS[id].days, available: false, reason: closed }); continue; }
+        out.push({ service_level: id, name: PR.LEVELS[id].name, eta: PR.LEVELS[id].days, available: true, ...p, ...(await PF.saveQuote(PF.quoteInputs(args), p)) });
+      }
       catch (e) { if (b.service_level || !(e instanceof ApiError) || e.status !== 422 || (e.fieldErrors && e.fieldErrors.route)) throw e; out.push({ service_level: id, name: PR.LEVELS[id].name, eta: PR.LEVELS[id].days, available: false, reason: (e.fieldErrors && e.fieldErrors.service_level && e.fieldErrors.service_level[0]) || e.message }); }
     }
-    ok(res, { origin: str(b.origin), destination: str(b.destination), weight_kg: ps(b.weight_kg), chargeable_kg: Math.round(PR.chargeable(ps(b.weight_kg), dimensions) * 100) / 100, currency: 'XAF', levels: out });
+    ok(res, { origin: str(b.origin), destination: str(b.destination), weight_kg: ps(b.weight_kg), chargeable_kg: Math.round(PR.chargeable(ps(b.weight_kg), dimensions) * 100) / 100, currency: (out.find((x) => x.available) || {}).currency || 'XAF', levels: out });
   },
 
   async routeCalc(req, res) {
     const b = req.body || {}; need(b, 'origin', 'destination');
+    const side = (p, alias) => { const o = b[p] && typeof b[p] === 'object' ? b[p] : {}; return LM.point(b[`${p}_lat`] ?? b[`${alias}_lat`] ?? o.lat, b[`${p}_lng`] ?? b[`${alias}_lng`] ?? o.lng); };
+    const from = side('pickup', 'origin'); const to = side('delivery', 'destination');
+    const type = await LM.classify(from, to); const figures = type ? await LM.routeFigures(from, to, type) : null;
+    if (type === 'intracity') return ok(res, { origin: str(b.origin), destination: str(b.destination), service_type: type, ...figures, eta_hours: Math.ceil(figures.duration_minutes / 60), transit_days: 0, stops: [], price_on_request: true, reason: 'Transporters quote the price after you submit.', estimated_price: null, currency: CR.decide({ origin: b.origin, destination: b.destination, originCountry: isoCountry(GP.countryOf(from.lat, from.lng)) }).currency });
+    if (!type && norm(b.origin) === norm(b.destination)) throw new ApiError(422, 'The given data was invalid.', { pickup_lat: ['Send pickup_lat, pickup_lng, delivery_lat and delivery_lng for a move inside one city.'] });
     const t = await findTariff(b.origin, b.destination, b.vehicle_class || 'heavy').catch(async () => { for (const k of Object.keys(VEHICLE_CLASSES)) { try { return await findTariff(b.origin, b.destination, k); } catch (e) { /* next */ } } return null; });
-    if (!t) { const RP = require('../../services/RoadPricing'); const r = await RP.estimate({ ...b, pickup: b.pickup || { city: b.origin, state: b.origin_state, lat: b.origin_lat, lng: b.origin_lng }, delivery: b.delivery || { city: b.destination, state: b.destination_state, lat: b.destination_lat, lng: b.destination_lng } }, { persist: false }); return ok(res, { origin: str(b.origin), destination: str(b.destination), distance_km: (r.route || {}).distance_km || null, price_on_request: true, reason: r.price_on_request ? r.reason : 'No tariff row for this lane; use the pricing estimate.', estimated_price: null, currency: r.currency || null, stops: stopsFor(b.origin, b.destination) }); }
+    if (!t) { const RP = require('../../services/RoadPricing'); const r = await RP.estimate({ ...b, pickup: b.pickup || { city: b.origin, state: b.origin_state, lat: b.origin_lat, lng: b.origin_lng }, delivery: b.delivery || { city: b.destination, state: b.destination_state, lat: b.destination_lat, lng: b.destination_lng } }, { persist: false }); return ok(res, { origin: str(b.origin), destination: str(b.destination), service_type: type, distance_km: (r.route || {}).distance_km || (figures && figures.distance_km) || null, duration_minutes: figures && figures.duration_minutes, price_on_request: true, reason: r.price_on_request ? r.reason : 'No tariff row for this lane; use the pricing estimate.', estimated_price: null, currency: r.currency || null, stops: stopsFor(b.origin, b.destination) }); }
     const km = Number(t.distance_km);
-    ok(res, { origin: str(b.origin), destination: str(b.destination), distance_km: km, eta_hours: Math.ceil(km / 50), transit_days: Math.max(1, Math.ceil(km / 400)), stops: stopsFor(b.origin, b.destination), base_price: Number(t.base_rate), per_km: Number(t.per_km), estimated_price: Number(t.base_rate) + Number(t.per_km) * km, currency: 'XAF', tariff_id: t.id });
+    ok(res, { origin: str(b.origin), destination: str(b.destination), service_type: type, distance_km: km, duration_minutes: figures ? figures.duration_minutes : Math.round((km / 45) * 60), eta_hours: Math.ceil(km / 50), transit_days: Math.max(1, Math.ceil(km / 400)), stops: stopsFor(b.origin, b.destination), base_price: Number(t.base_rate), per_km: Number(t.per_km), estimated_price: Number(t.base_rate) + Number(t.per_km) * km, currency: 'XAF', tariff_id: t.id });
   },
 
   async cargoCalc(req, res) {
@@ -453,13 +534,19 @@ module.exports = { localize,
     ok(res, Object.entries(VEHICLE_CLASSES).map(([id, [name, cap]]) => ({ id, name, capacity_tonnes: cap, available: rows.filter((r) => norm(r.type).includes(norm(name))).reduce((s, r) => s + Number(r.n), 0) })));
   },
 
-  slots(req, res) {
+  async slots(req, res) {
     const date = str(req.query.date);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) throw E('date', 'A valid date (YYYY-MM-DD) is required.');
-    const now = new Date(); const today = now.toISOString().slice(0, 10);
-    if (date < today) throw E('date', 'The date cannot be in the past.');
-    const all = [['08:00', '10:00'], ['10:00', '12:00'], ['13:00', '15:00'], ['15:00', '17:00']];
-    ok(res, { date, slots: all.filter(([s]) => date > today || Number(s.slice(0, 2)) > now.getUTCHours()).map(([from, to]) => ({ id: `${from}-${to}`, from, to })) });
+    const { from, type } = await scheduleQuery(req.query);
+    if (type === 'intracity') {
+      if (!from) throw E('pickup_lat', 'Send pickup_lat and pickup_lng so the slots use the pickup location time.');
+      const { past_date: past, ...out } = LM.slotsFor(date, from);
+      if (past) throw E('date', 'The date cannot be in the past.');
+      return ok(res, out);
+    }
+    const now = LM.localNow(LM.timezoneFor(from));
+    if (date < now.date) throw E('date', 'The date cannot be in the past.');
+    ok(res, { date, slots: LM.openSlots(date, type, now) });
   },
 
   async quoteCalc(req, res) {
@@ -500,7 +587,7 @@ module.exports = { localize,
     const t = new Date();
     await sequelize.query("INSERT INTO booking_drafts (customer_id, status, data, created_at, updated_at) VALUES (:c,'Draft',:j,:t,:t)", { replacements: { c: c.id, j: JSON.stringify({ route, booking_type: kind }), t } });
     const [d] = await q('SELECT id FROM booking_drafts WHERE customer_id=:c ORDER BY id DESC LIMIT 1', { c: c.id });
-    ok(res, { id: d.id, status: 'Draft', sections_done: ['route'], data: { route, booking_type: kind } }, 'Draft created.', 201);
+    ok(res, { id: d.id, status: 'Draft', service_type: await draftMoveType({ route }), sections_done: ['route'], data: { route, booking_type: kind } }, 'Draft created.', 201);
   }),
 
   listDrafts: wrap(async (req, res, c) => {
@@ -512,7 +599,7 @@ module.exports = { localize,
     }));
   }),
 
-  getDraft: wrap(async (req, res, c) => { const d = await loadDraft(req, c, false); ok(res, { id: d.id, status: d.status, sections_done: sectionList(d.data).filter((s) => d.data[s]), data: d.data }); }),
+  getDraft: wrap(async (req, res, c) => { const d = await loadDraft(req, c, false); ok(res, { id: d.id, status: d.status, service_type: await draftMoveType(d.data), sections_done: sectionList(d.data).filter((s) => d.data[s]), data: d.data }); }),
 
   updateDraft: wrap(async (req, res, c) => {
     const d = await loadDraft(req, c); const b = req.body || {};
@@ -586,6 +673,8 @@ module.exports = { localize,
     const cargo = { category: b.category, nature: b.nature || null, description: str(b.description).slice(0, 255), weight_kg: Number(b.weight_kg), quantity: Number(quantity), special_handling: sh, packages: pk,
       declared_value: (() => { if (b.declared_value === undefined || b.declared_value === null || b.declared_value === '') return null; const n = Number(b.declared_value); if (!Number.isFinite(n) || n < 0) throw E('declared_value', 'The declared goods value must be a valid number.'); return n || null; })(),
       volume_m3: Number(b.volume_m3) > 0 ? Number(b.volume_m3) : null };
+    Object.assign(cargo, sharedFields(b, cargo, d.data));
+    if (cargo.load_type === 'shared' && await draftMoveType(d.data) === 'intracity') throw E('load_type', SHARED_LOCAL);
     if (d.data.vehicle && cargo.weight_kg > (d.data.vehicle.capacity_kg || VEHICLE_CLASSES[d.data.vehicle.vehicle_class][1] * 1000)) throw E('weight_kg', 'The weight exceeds the capacity of the selected vehicle; change the vehicle first.');
     ok(res, await saveDraft(d, { cargo }), 'Cargo saved.');
   }),
@@ -619,9 +708,10 @@ module.exports = { localize,
     const route = routeSection({ service: prev.service || str(b.service) || 'parcel_express', origin, destination, pickup_address: pickupAddr, delivery_address: deliveryAddr, delivery_type: prev.delivery_type || 'door_to_door', ...(await pointsOf(c, b)) }, prev);
     Object.assign(route, { pickup_contact_name: str(b.sender_name) || prev.pickup_contact_name || c.name || 'Sender', pickup_contact_phone: str(b.sender_phone) || prev.pickup_contact_phone || c.phone || str(b.receiver_phone), delivery_contact_name: str(b.receiver_name), delivery_contact_phone: str(b.receiver_phone) });
     const cargo = { category: str(b.category), nature: 'boxed', description: str(b.description).slice(0, 255) || `Parcel (${str(b.category)})`, weight_kg: w, quantity: qty, special_handling: Array.isArray(b.special_handling) ? b.special_handling : [], packages: [{ quantity: qty, weight_kg: w, length_m: dims.length_cm / 100, width_m: dims.width_cm / 100, height_m: dims.height_cm / 100 }] };
-    const parcel = { receiver_name: route.delivery_contact_name, receiver_phone: route.delivery_contact_phone, category: cargo.category, weight_kg: w, dimensions: dims, service_level: level, declaration: true, declared_value: Number(b.declared_value) > 0 ? Number(b.declared_value) : null, accepted_at: new Date().toISOString() };
+    const parcel = { receiver_name: route.delivery_contact_name, receiver_phone: route.delivery_contact_phone, category: cargo.category, weight_kg: w, dimensions: dims, service_level: level, declaration: true, declared_value: Number(b.declared_value) > 0 ? Number(b.declared_value) : null, accepted_at: new Date().toISOString(), quote_id: str(b.quote_id) || null };
     let pricing = null;
-    try { pricing = await parcelPrice({ origin, destination, weight_kg: w, dimensions: dims, service_level: level, addons: d.data.addons || [] }); } catch (x) { if (!(x instanceof ApiError) || !(x.fieldErrors && x.fieldErrors.route)) throw x; }   // no route tariff -> manual quote at submit
+    const args = { origin, destination, weight_kg: w, dimensions: dims, service_level: level, addons: d.data.addons || [] };
+    try { pricing = parcel.quote_id ? await PF.lockedPrice(parcel.quote_id, PF.quoteInputs(args)) : await parcelPrice(args); const closed = await PF.cutoffReason(level, pickup, pricing.currency); if (closed) throw E('service_level', closed); } catch (x) { if (!(x instanceof ApiError) || !(x.fieldErrors && x.fieldErrors.route)) throw x; }   // no route tariff -> manual quote at submit
     const saved = await saveDraft(d, { route, cargo, vehicle: { vehicle_class: 'light', name: VEHICLE_CLASSES.light[0] }, schedule: { pickup_date: pickup, slot: str(b.slot) || null, service_level: level }, handling: { loading: 'manual', unloading: 'manual', instructions: str(b.instructions).slice(0, 255) }, parcel });
     ok(res, { ...saved, pricing }, 'Parcel details saved.');
   }),
@@ -643,8 +733,9 @@ module.exports = { localize,
     need(b, 'pickup_date', 'slot');
     const date = str(b.pickup_date);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) throw E('pickup_date', 'A valid pickup_date (YYYY-MM-DD) is required.');
-    if (date < new Date().toISOString().slice(0, 10)) throw E('pickup_date', 'The pickup date cannot be in the past.');
+    if (date < new Date().toISOString().slice(0, 10) && await draftMoveType(d.data) !== 'intracity') throw E('pickup_date', 'The pickup date cannot be in the past.');
     if (!/^\d{2}:\d{2}-\d{2}:\d{2}$/.test(str(b.slot))) throw E('slot', 'The slot must look like 08:00-10:00.');
+    await assertSlotOpen(d.data, date, str(b.slot));
     ok(res, await saveDraft(d, { schedule: { pickup_date: date, slot: str(b.slot) } }), 'Schedule saved.');
   }),
 
@@ -691,7 +782,7 @@ module.exports = { localize,
       const reasons = [...new Set([...est.review_reasons, ...((d.data.items || []).length ? [] : ['no_items']), ...(z.outside ? ['outside_zones'] : [])])];
       household = { estimate: est, service_type: z.service_type, needs_review: reasons.length > 0, review_reasons: reasons };
     }
-    ok(res, { ...household, id: d.id, status: d.status, ...d.data, files, missing_documents, missing_sections: m, missing_fields, pricing, pricing_error, pricing_errors, requires_quote: priced_manually, is_estimate: true, ready_to_submit: !m.length && !Object.keys(missing_fields).length && ((!!pricing && pricing.total > 0) || priced_manually) });
+    ok(res, { ...household, service_type: await draftMoveType(d.data), id: d.id, status: d.status, ...d.data, files, missing_documents, missing_sections: m, missing_fields, pricing, pricing_error, pricing_errors, requires_quote: priced_manually, is_estimate: true, ready_to_submit: !m.length && !Object.keys(missing_fields).length && ((!!pricing && pricing.total > 0) || priced_manually) });
   }),
 
   submit: wrap(async (req, res, c) => {
@@ -727,8 +818,12 @@ module.exports = { localize,
       return ok(res, { ...created, payment_status: 'unpaid', invoice: invoiceResponse, requires_quote: false, is_estimate: true, quote_id: null, quote: null, pricing: p }, 'Booking submitted for approval.', 201);
     }
     const m = missing(d.data);
+    if (d.data.parcel) { const pc = d.data.parcel; const closed = await PF.cutoffReason(pc.service_level, d.data.schedule && d.data.schedule.pickup_date); if (closed) throw E('service_level', closed);
+      if (pc.quote_id) await draftPrice(d.data); }   // an expired or changed quote stops the submit instead of turning into a manual quote request
     const x = { ...d.data, id: d.id }; const household = isHousehold(x); const fields = requiredErrors(x, household ? await photoCount(d.id) : 0); { const pe = await pickupError(x); if (pe) fields.pickup_latitude = [pe]; }
     if (Object.keys(fields).length || m.length) throw new ApiError(422, 'The booking is incomplete.', { ...fields, sections: m });
+    if (x.schedule && x.schedule.pickup_date) await assertSlotOpen(x, x.schedule.pickup_date, x.schedule.slot);
+    if (norm(x.route.origin) === norm(x.route.destination) && !QUOTE_ONLY[x.route.service] && !LM.point(x.route.delivery_lat, x.route.delivery_lng)) throw E('delivery_latitude', 'Pin the delivery point on the map: pickup and delivery are in the same city.');
     if (household) { householdService(x.route.service); x.cargo = await householdCargo(x); x.addons = []; }
     // Cross-border (SRS v2): validate against the corridor on the server; the app never decides.
     const xb = x.cross_border || (req.body || {}).cross_border || null;
@@ -765,6 +860,7 @@ module.exports = { localize,
     if (invoice && invoice.created) await require('../../services/Notifier').notify(c.id, 'booking', 'Invoice ready', `Booking ${created.number}: invoice ${invoice.number} is ready for ${invoice.amount} ${invoice.currency}.`, { booking_id: created.id, invoice_id: invoice.id, invoice_number: invoice.number, screen: 'payment' });
     require('../../services/FreightAdminSync').logEvent(created.id, 'Booking submitted', `Booking ${created.number} submitted by the customer.`, { id: req.apiUser && req.apiUser.id, name: c.name || 'Customer', role: 'customer', kind: 'status' }).catch(() => {});
     require('../../services/Notifier').notify(c.id, 'booking', 'Booking submitted', direct ? `Booking ${created.number} was submitted. We are contacting nearby transporters.` : `Booking ${created.number} was submitted and is awaiting review.`, { booking_id: created.id }).catch(() => {});
+    if (x.parcel) await PF.onSubmitted(created.id).catch((e) => console.error('[parcel] onSubmitted', e.message));
     let quote = null;
     const published = direct ? await Bd.autoPublish(created.id) : null;
     const nobody = published && published.zero_matches ? { code: 'NO_ELIGIBLE_TRANSPORTERS' } : {};
@@ -774,6 +870,10 @@ module.exports = { localize,
   }),
 };
 module.exports.price = price;
+module.exports.parcelDistanceKm = distanceKm;
 module.exports.findTariff = findTariff;
 module.exports.VEHICLE_CLASSES = VEHICLE_CLASSES;
 module.exports.persistBooking = persistBooking;
+module.exports.pointsOf = pointsOf;
+module.exports.assertSlotOpen = assertSlotOpen;
+module.exports.scheduleQuery = scheduleQuery;

@@ -60,13 +60,13 @@ const faqShape = (rows) => (rows || []).map((r) => { const qq = r.q || r.questio
 
 /* ---------- 2. corridors, documents, permit types ---------- */
 async function corridorsList(query = {}) {
-  const rows = await X.corridors({ status: 'active', origin: query.origin, destination: query.destination });
+  const rows = (await X.corridors({ origin: query.origin, destination: query.destination })).filter((c) => ['active', 'conditional', 'review'].includes(c.status));
   const imp = await q("SELECT DISTINCT corridor_id FROM xb_document_requirements WHERE corridor_id IS NOT NULL AND (doc_code LIKE 'IMPORT%' OR doc_code LIKE '%IMPORT_PERMIT%' OR doc_code LIKE '%IMPORT_LICEN%')");
   const needs = new Set(imp.map((r) => String(r.corridor_id)));
-  return rows.map((c) => ({ id: c.id, name: c.name, origin_country: c.origin_country, destination_country: c.destination_country, requires_import_permit: !!c.requires_import_permit || needs.has(String(c.id)) }));
+  return rows.map((c) => ({ id: c.id, name: c.name, origin_country: c.origin_country, destination_country: c.destination_country, status: c.status, status_reason: c.status === 'active' ? null : c.status_reason || null, requires_import_permit: !!c.requires_import_permit || needs.has(String(c.id)) }));
 }
 async function documentRequirements({ corridor, cargo }) {
-  return (await X.documentRequirements({ corridor, cargo })).map((r) => ({ code: r.doc_code, name: r.name, required: !!r.mandatory }));
+  return (await X.documentRequirements({ corridor, cargo })).map((r) => ({ code: r.doc_code, name: r.name, required: !!r.mandatory, source: r.source || null, authority: r.authority || null, effective_from: ymd(r.effective_from), last_verified_on: ymd(r.last_verified_on) }));
 }
 const permitTypes = async () => (await X.permitTypes()).map((t) => ({ code: t.code, name: t.name }));
 
@@ -180,6 +180,7 @@ function normalizeQuote(b) {
   out.xb_extras = { execution_pattern: out.pattern || null, relay_handover_point: out.handover_point || null, partner_transporter: b.partner_transporter || null, lines: items, free_days_per_border: b.free_days_per_border ?? null, transit_days: b.transit_days ?? null, border_dwell_days: b.border_dwell_days ?? null, validity_date: b.validity_date || null, waiting_rate_per_day: b.waiting_rate_per_day || null };
   return out;
 }
+const closureOf = (l) => ({ closure_status: l.closure_status || null, closure_rejection_reason: l.closure_status === 'rejected' ? l.closure_note || null : null });
 /** Job (marketplace load) of this transporter -> shipment id. */
 async function jobShipment(tid, jobId) {
   const [l] = await q('SELECT l.shipment_id, l.booking_id FROM marketplace_loads l JOIN marketplace_bids b ON b.id = l.awarded_bid_id WHERE l.id = :i AND b.transporter_id = :t', { i: jobId, t: tid }); if (!l) throw new ApiError(404, 'Job not found.');
@@ -190,7 +191,7 @@ async function legOwned(tid, legId) { const [l] = await q('SELECT l.*, s.booking
 async function legsOfJob(tid, jobId) {
   const sid = await jobShipment(tid, jobId); if (!sid) return [];
   const rows = await q(`SELECT l.*, p.name AS post_name, v.plate AS vplate, d.name AS dname FROM xb_shipment_legs l LEFT JOIN xb_border_posts p ON p.id = l.border_post_id LEFT JOIN vehicles v ON v.id = l.vehicle_id LEFT JOIN drivers d ON d.id = l.driver_id WHERE l.shipment_id = :s ORDER BY l.seq`, { s: sid });
-  return rows.map((l) => { const mine = String(l.transporter_id) === String(tid); return { id: l.id, leg_type: l.leg_type, from: l.from_location, to: l.to_location, border_post: l.post_name || null, status: mine ? (l.assignment_status === 'pending' ? 'pending' : (l.assignment_status === 'unassigned' ? l.status : l.assignment_status === 'accepted' && l.status !== 'active' && l.status !== 'done' ? 'accepted' : l.status)) : l.status, assignment_status: mine ? l.assignment_status : null, mine, payout_amount: mine && l.payout_amount != null ? Number(l.payout_amount) : null, payout_currency: mine ? l.payout_currency : null, vehicle_plate: mine ? l.vplate || null : null, driver_name: mine ? l.dname || null : null, trailer_plate: mine ? l.trailer_ref || null : null, can_accept: mine && l.assignment_status === 'pending' }; });
+  return rows.map((l) => { const mine = String(l.transporter_id) === String(tid); return { id: l.id, leg_type: l.leg_type, from: l.from_location, to: l.to_location, border_post: l.post_name || null, status: mine ? (l.assignment_status === 'pending' ? 'pending' : (l.assignment_status === 'unassigned' ? l.status : l.assignment_status === 'accepted' && l.status !== 'active' && l.status !== 'done' ? 'accepted' : l.status)) : l.status, assignment_status: mine ? l.assignment_status : null, mine, payout_amount: mine && l.payout_amount != null ? Number(l.payout_amount) : null, payout_currency: mine ? l.payout_currency : null, vehicle_plate: mine ? l.vplate || null : null, driver_name: mine ? l.dname || null : null, trailer_plate: mine ? l.trailer_ref || null : null, can_accept: mine && l.assignment_status === 'pending', ...(mine ? closureOf(l) : { closure_status: null, closure_rejection_reason: null }) }; });
 }
 async function legAssignment(tid, legId, b) {
   const action = String(b.action || b.decision || '');
@@ -204,7 +205,7 @@ async function legAssignment(tid, legId, b) {
 }
 async function legsByIds(tid, ids) {
   const rows = await q(`SELECT l.*, p.name AS post_name, v.plate AS vplate, d.name AS dname FROM xb_shipment_legs l LEFT JOIN xb_border_posts p ON p.id = l.border_post_id LEFT JOIN vehicles v ON v.id = l.vehicle_id LEFT JOIN drivers d ON d.id = l.driver_id WHERE l.id IN (${ids.map(Number).join(',')}) AND l.transporter_id = :t`, { t: tid });
-  return rows.map((l) => ({ id: l.id, leg_type: l.leg_type, from: l.from_location, to: l.to_location, border_post: l.post_name || null, status: l.status, assignment_status: l.assignment_status, payout_amount: l.payout_amount != null ? Number(l.payout_amount) : null, payout_currency: l.payout_currency, vehicle_plate: l.vplate || null, driver_name: l.dname || null, trailer_plate: l.trailer_ref || null, can_accept: l.assignment_status === 'pending' }));
+  return rows.map((l) => ({ id: l.id, leg_type: l.leg_type, from: l.from_location, to: l.to_location, border_post: l.post_name || null, status: l.status, assignment_status: l.assignment_status, payout_amount: l.payout_amount != null ? Number(l.payout_amount) : null, payout_currency: l.payout_currency, vehicle_plate: l.vplate || null, driver_name: l.dname || null, trailer_plate: l.trailer_ref || null, can_accept: l.assignment_status === 'pending', ...closureOf(l) }));
 }
 async function availableResources(tid, legId) {
   await legOwned(tid, legId);
@@ -243,11 +244,11 @@ async function legPayouts(tid) {
 }
 
 /* ---------- driver: border events, checklist, customs release, handover ---------- */
-const GENERIC = { BORDER_ARRIVED: 'BORDER_ARRIVED', DOCS_SUBMITTED: 'DOCS_SUBMITTED', CUSTOMS_HOLD: 'CUSTOMS_HOLD', SEAL_CHECK: 'SEAL_CHECK', FEE_PAID: 'FEE_PAID', CLEARED: 'CLEARED', BORDER_DEPARTED: 'BORDER_DEPARTED' };
+const GENERIC = { BORDER_ARRIVED: 'BORDER_ARRIVED', DOCS_SUBMITTED: 'DOCS_SUBMITTED', CUSTOMS_HOLD: 'CUSTOMS_HOLD', SEAL_CHECK: 'SEAL_CHECK', FEE_PAID: 'FEE_PAID', CLEARANCE_RECEIPT: 'CLEARANCE_RECEIPT', CLEARED: 'CLEARED', BORDER_DEPARTED: 'BORDER_DEPARTED' };
 const SIDED = { BORDER_ARRIVED: 'BORDER_ARRIVED', DOCS_SUBMITTED: 'DOCS_SUBMITTED', CLEARED: 'CLEARED', BORDER_DEPARTED: 'BORDER_DEPARTED' };
 const BORDER_STAGE = { BORDER_ARRIVED_EXPORT: 'border_arrived', BORDER_ARRIVED_IMPORT: 'border_arrived', EXPORT_DOCS_SUBMITTED: 'docs_submitted', IMPORT_DOCS_SUBMITTED: 'docs_submitted', EXPORT_CLEARED: 'border_cleared', IMPORT_CLEARED: 'border_cleared', BORDER_DEPARTED_EXPORT: 'border_departed', BORDER_DEPARTED_IMPORT: 'border_departed', CUSTOMS_HOLD: 'customs_hold', SEAL_CHECK: 'seal_check', FEE_PAID: 'fee_paid', TRANSIT_COUNTRY_ENTERED: 'transit_entered', TRANSIT_CLEARED: 'transit_cleared', RELAY_HANDOVER_DONE: 'relay_handover_done' };
 const genericOf = (t) => (/^BORDER_ARRIVED/.test(t) ? 'BORDER_ARRIVED' : /DOCS_SUBMITTED$/.test(t) ? 'DOCS_SUBMITTED' : /_CLEARED$/.test(t) && /^(EXPORT|IMPORT)/.test(t) ? 'CLEARED' : /^BORDER_DEPARTED/.test(t) ? 'BORDER_DEPARTED' : t);
-const LABELS = { BORDER_ARRIVED: 'Arrived at the border', DOCS_SUBMITTED: 'Customs documents submitted', CUSTOMS_HOLD: 'Held for customs inspection', SEAL_CHECK: 'Seal checked', FEE_PAID: 'Border fee paid', CLEARED: 'Cleared customs', BORDER_DEPARTED: 'Left the border' };
+const LABELS = { BORDER_ARRIVED: 'Arrived at the border', DOCS_SUBMITTED: 'Customs documents submitted', CUSTOMS_HOLD: 'Held for customs inspection', SEAL_CHECK: 'Seal checked', FEE_PAID: 'Border fee paid', CLEARANCE_RECEIPT: 'Clearance receipt sent', CLEARED: 'Cleared customs', BORDER_DEPARTED: 'Left the border' };
 const stageOf = (t) => BORDER_STAGE[t] || null;
 /** Which side of the corridor the vehicle is at: export until it has departed the export border, import afterwards. */
 async function sideOf(shipmentId) {
@@ -255,13 +256,13 @@ async function sideOf(shipmentId) {
   const rows = await q('SELECT type FROM xb_border_events WHERE shipment_id = :s', { s: shipmentId });
   return rows.some((r) => { const i = O.MILESTONES.indexOf(r.type); return i >= idx; }) ? 'IMPORT' : 'EXPORT';
 }
-/** The driver app only sends the border steps: mark the earlier trip milestones (pickup...in transit) as done by the system, so the ordered state machine accepts the first border event. */
+/** The driver app only sends the border steps: the system records the earlier trip milestones, but never past a failed inspection or loading check. */
 async function ensurePreBorder(shipmentId, tripState) {
   if (!['in_transit', 'at_delivery', 'delivered', 'closed'].includes(tripState)) return;
   const target = O.MILESTONES.indexOf('IN_TRANSIT_ORIGIN');
   const [last] = await q("SELECT type FROM xb_border_events WHERE shipment_id = :s AND type IN (" + O.MILESTONES.map((m) => `'${m}'`).join(',') + ') ORDER BY id DESC LIMIT 1', { s: shipmentId });
   const li = last ? O.MILESTONES.indexOf(last.type) : -1; if (li >= target) return;
-  for (const t of O.MILESTONES.slice(li + 1, target + 1)) { try { await O.recordEvent(shipmentId, { type: t, idempotency_key: `auto-${shipmentId}-${t}`, admin_override: true, override_reason: 'Trip in progress (recorded by the driver app).', evidence: { auto: true } }, 'system'); } catch (e) { /* a gate refusal here is reported by the border event itself */ } }
+  for (const t of O.MILESTONES.slice(li + 1, target + 1)) { await guard(() => O.recordEvent(shipmentId, { type: t, idempotency_key: `auto-${shipmentId}-${t}`, evidence: { auto: true } }, 'system')); }
 }
 async function recordBorderEvent(shipmentId, b, tripState) {
   const gen = String(b.type || '').toUpperCase(); if (!GENERIC[gen]) throw new ApiError(422, 'The given data was invalid.', { type: [`type must be one of: ${Object.keys(GENERIC).join(', ')}.`] });
@@ -274,7 +275,7 @@ async function recordBorderEvent(shipmentId, b, tripState) {
   if (type === 'CUSTOMS_HOLD' && b.hold_minutes != null) ev.hold_minutes = Number(b.hold_minutes);
   for (const k of Object.keys(ev)) if (ev[k] === undefined) delete ev[k];
   await ensurePreBorder(shipmentId, tripState);
-  const r = await guard(() => O.recordEvent(shipmentId, { type, border_post_id: b.border_post_id || null, event_time: b.event_time, device_time: b.device_time, lat: b.lat, lng: b.lng, idempotency_key: key, evidence: ev, admin_override: false }, 'driver'));
+  const r = await guard(() => O.recordEvent(shipmentId, { type, border_post_id: b.border_post_id || null, event_time: b.event_time, device_time: b.device_time, lat: b.lat, lng: b.lng, idempotency_key: key, evidence: ev, signature: b.signature || undefined, signed_type: gen, admin_override: false }, 'driver'));
   return { event: eventOut(r.event), duplicate: !!r.duplicate };
 }
 const eventOut = (e) => { const ev = parse(e.evidence, {}); return { id: e.id, type: genericOf(e.type), code: e.type, status_key: stageOf(e.type) || String(e.type).toLowerCase(), border_post_id: e.border_post_id || null, event_time: e.event_time, device_time: e.device_time || null, reference: ev.reference || null, reason: ev.reason || null, amount: ev.amount != null ? { amount: ev.amount, currency: ev.currency || 'XAF' } : null, seal_before: ev.seal_before || null, seal_after: ev.seal_after || null, new_seal_number: ev.new_seal_number || null, officer: ev.officer || null, evidence: ev.files || [], idempotency_key: e.idempotency_key }; };
@@ -294,17 +295,23 @@ async function customsRelease(shipmentId, b, files) {
   const ev = files && files[0] ? files[0].ref : (Array.isArray(b.evidence) ? b.evidence[0] : b.evidence) || null;
   const data = { reference, evidence: ev ? String(ev) : null, event_time: b.event_time || new Date().toISOString(), saved_at: new Date().toISOString() };
   await recSet('customs_release', 'shipment', shipmentId, data);
-  let [f] = await q("SELECT id FROM xb_customs_filings WHERE shipment_id = :s AND type = 'import' ORDER BY id DESC LIMIT 1", { s: shipmentId });
-  if (!f) { await O.saveFiling(shipmentId, { type: 'import', responsible_party: 'driver', reference }); [f] = await q("SELECT id FROM xb_customs_filings WHERE shipment_id = :s AND type = 'import' ORDER BY id DESC LIMIT 1", { s: shipmentId }); }
-  await guard(() => O.saveFiling(shipmentId, { status: 'released', reference, release_receipt: reference }, null, f.id));
-  return data;
+  // A driver's upload is evidence only: the office releases the import filing after checking it.
+  if (await customsReleased(shipmentId)) return { ...data, status: 'verified' };
+  const latest = () => q("SELECT id, status FROM xb_customs_filings WHERE shipment_id = :s AND type = 'import' ORDER BY id DESC LIMIT 1", { s: shipmentId });
+  let [f] = await latest();
+  if (!f) { await O.saveFiling(shipmentId, { type: 'import', responsible_party: 'driver', reference }); [f] = await latest(); }
+  if (!['approved', 'released'].includes(f.status)) await guard(() => O.saveFiling(shipmentId, { status: 'submitted', reference, release_receipt: reference }, null, f.id));
+  const [s] = await q('SELECT number, booking_id FROM shipments WHERE id = :s', { s: shipmentId });
+  require('./CrossBorderFlow').toAdmins('Customs release to verify', `Shipment ${s.number}: the driver submitted release reference ${reference}.`, s.booking_id);
+  return { ...data, status: 'pending_verification' };
 }
-async function customsReleased(shipmentId) { return !!(await recGet('customs_release', 'shipment', shipmentId)); }
+/** True only once the office (or a trusted integration) has released the import filing with a receipt. */
+async function customsReleased(shipmentId) { const [f] = await q("SELECT status, release_receipt FROM xb_customs_filings WHERE shipment_id = :s AND type = 'import' ORDER BY id DESC LIMIT 1", { s: shipmentId }); return !!(f && ['approved', 'released'].includes(f.status) && f.release_receipt); }
 async function isCrossBorder(shipmentId) { const [r] = await q('SELECT b.corridor_id FROM shipments s JOIN bookings b ON b.id = s.booking_id WHERE s.id = :s', { s: shipmentId }); return !!(r && r.corridor_id); }
 async function corridorOfShipment(shipmentId) {
-  if (!shipmentId) return null; const [r] = await q('SELECT c.id, c.name, c.origin_country, c.destination_country FROM shipments s JOIN bookings b ON b.id = s.booking_id JOIN xb_corridors c ON c.id = b.corridor_id WHERE s.id = :s', { s: shipmentId }); if (!r) return null;
+  if (!shipmentId) return null; const [r] = await q('SELECT c.id, c.name, c.origin_country, c.destination_country, c.transit_countries FROM shipments s JOIN bookings b ON b.id = s.booking_id JOIN xb_corridors c ON c.id = b.corridor_id WHERE s.id = :s', { s: shipmentId }); if (!r) return null;
   const posts = await q('SELECT p.id, p.name, l.seq FROM xb_corridor_border_posts l JOIN xb_border_posts p ON p.id = l.border_post_id WHERE l.corridor_id = :c ORDER BY l.seq', { c: r.id });
-  return { id: r.id, name: r.name, origin_country: r.origin_country, destination_country: r.destination_country, border_posts: posts };
+  return { id: r.id, name: r.name, origin_country: r.origin_country, destination_country: r.destination_country, transit_countries: String(r.transit_countries || '').split(',').map((x) => x.trim()).filter(Boolean), border_posts: posts };
 }
 /** A driver's own leg (assigned driver_id = the app driver). */
 async function driverLeg(driverId, legId) { const [l] = await q('SELECT * FROM xb_shipment_legs WHERE id = :i', { i: legId }); if (!l || String(l.driver_id) !== String(driverId)) throw new ApiError(404, 'Leg not found.'); return l; }

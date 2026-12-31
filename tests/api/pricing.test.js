@@ -38,7 +38,7 @@ const mk = async (a, body, activate = true) => { const r = await a.api('POST', '
 
 test('screens: all 9 pricing routes render, detail/create pages work, invalid ones are real 404s, anonymous is blocked', async () => {
   S.admin = client(); await S.admin.login('admin@ashialogistics.com', 'Admin@12345');
-  for (const s of ['pricing-dashboard', 'domestic-tariffs', 'intl-pricing', 'ftl-ltl', 'air-pricing', 'sea-pricing', 'heavy-pricing', 'contract-rates', 'quotation-approval']) { const r = await S.admin.page('/admin/pricing/' + s); assert.equal(r.s, 200, s); assert.ok(r.t.includes('/pricing/pricing.js'), s + ' loads the pricing UI'); assert.ok(r.t.includes('data-cfg'), s); assert.equal((await S.admin.page(`/admin/pricing/${s}/new`)).s, 200, s + '/new'); assert.equal((await S.admin.page(`/admin/pricing/${s}/1`)).s, 200, s + '/1'); }
+  for (const s of ['pricing-dashboard', 'domestic-tariffs', 'intl-pricing', 'ftl-ltl', 'air-pricing', 'sea-pricing', 'heavy-pricing', 'contract-rates', 'quotation-approval']) { const r = await S.admin.page('/admin/pricing/' + s); assert.equal(r.s, 200, s); assert.ok(r.t.includes('/pricing/pricing.js'), s + ' loads the pricing UI'); assert.ok(r.t.includes('data-cfg'), s); assert.equal((await S.admin.page(`/admin/pricing/${s}/new`)).s, 200, s + '/new'); assert.equal((await S.admin.page(`/admin/pricing/${s}/1`)).s, s === 'quotation-approval' ? 302 : 200, s + '/1'); }   // quotation-approval/{id} deep-links into the Price & Send form
   assert.equal((await S.admin.page('/admin/pricing/not-a-screen')).s, 404);
   assert.equal((await S.admin.page('/admin/pricing/domestic-tariffs/abc')).s, 404);
   assert.equal((await S.admin.api('GET', '/nope')).s, 404);

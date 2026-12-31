@@ -40,11 +40,13 @@ async function addDriverDoc(tid, driverId, b) {
 async function addPartner(tid, b) { req(b, 'kind', 'name'); if (!['transporter', 'broker', 'agent'].includes(b.kind)) throw new HttpError(422, 'kind must be transporter, broker or agent.'); await run('INSERT INTO xb_partner_links (transporter_id, kind, name, country, contact, created_at, updated_at) VALUES (:t,:k,:n,:c,:ct,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)', { t: tid, k: b.kind, n: String(b.name).slice(0, 120), c: b.country ? String(b.country).toUpperCase().slice(0, 2) : null, ct: b.contact || null }); return myCompliance(tid); }
 const stamp = (rows) => rows.map((r) => { const d = Math.ceil((new Date(String(r.expires_on).slice(0, 10)) - new Date(today())) / 864e5); return { ...r, days_left: d, expired: d < 0 }; });
 async function myCompliance(tid) {
+  const vehicles = new Map((await q('SELECT id, plate FROM vehicles WHERE transporter_id = :t', { t: tid })).map((v) => [Number(v.id), v.plate]));
+  const drivers = new Map((await q('SELECT id, name FROM drivers WHERE transporter_id = :t', { t: tid })).map((d) => [Number(d.id), d.name]));
   return {
     corridors: await q('SELECT pc.*, c.code, c.name FROM xb_provider_corridors pc JOIN xb_corridors c ON c.id = pc.corridor_id WHERE pc.transporter_id = :t', { t: tid }),
-    permits: stamp(await q('SELECT pp.*, t.name AS type_name FROM xb_provider_permits pp JOIN xb_permit_types t ON t.id = pp.permit_type_id WHERE pp.transporter_id = :t ORDER BY pp.expires_on', { t: tid })),
-    vehicle_permits: stamp(await q('SELECT vp.*, t.name AS type_name FROM xb_vehicle_permits vp JOIN xb_permit_types t ON t.id = vp.permit_type_id WHERE vp.transporter_id = :t ORDER BY vp.expires_on', { t: tid })),
-    driver_docs: stamp((await q('SELECT * FROM xb_driver_docs WHERE transporter_id = :t ORDER BY expires_on', { t: tid })).map((d) => ({ ...d, number: F.mask(d.number) }))),   // identity numbers are encrypted at rest and masked in lists
+    permits: stamp(await q('SELECT pp.*, t.name AS type_name FROM xb_provider_permits pp JOIN xb_permit_types t ON t.id = pp.permit_type_id WHERE pp.transporter_id = :t ORDER BY pp.expires_on', { t: tid })).map((r) => ({ ...r, document_type: r.type_name, driver_name: null, vehicle_plate: null })),
+    vehicle_permits: stamp(await q('SELECT vp.*, t.name AS type_name FROM xb_vehicle_permits vp JOIN xb_permit_types t ON t.id = vp.permit_type_id WHERE vp.transporter_id = :t ORDER BY vp.expires_on', { t: tid })).map((r) => ({ ...r, document_type: r.type_name, driver_name: null, vehicle_plate: vehicles.get(Number(r.vehicle_id)) || null })),
+    driver_docs: stamp((await q('SELECT * FROM xb_driver_docs WHERE transporter_id = :t ORDER BY expires_on', { t: tid })).map((d) => ({ ...d, number: F.mask(d.number), document_type: d.doc_type, driver_name: drivers.get(Number(d.driver_id)) || null, vehicle_plate: null }))),   // identity numbers are encrypted at rest and masked in lists
     partners: await q('SELECT * FROM xb_partner_links WHERE transporter_id = :t', { t: tid }),
   };
 }
@@ -121,7 +123,7 @@ async function assignResources(tid, legId, b) {
   await run('UPDATE xb_shipment_legs SET vehicle_id = :v, driver_id = :d, trailer_ref = :t, status = :s, updated_at = CURRENT_TIMESTAMP WHERE id = :i', { v: b.vehicle_id, d: b.driver_id, t: b.trailer_ref || null, s: 'active', i: legId });
   return legOf(legId);
 }
-const myLegs = (tid) => q("SELECT id, shipment_id, seq, leg_type, from_location, to_location, payout_amount, payout_currency, assignment_status, response_due, vehicle_id, driver_id, status, leg_end FROM xb_shipment_legs WHERE transporter_id = :t ORDER BY id DESC", { t: tid });
+const myLegs = async (tid) => (await q("SELECT closure_status, closure_note, id, shipment_id, seq, leg_type, from_location, to_location, payout_amount, payout_currency, assignment_status, response_due, vehicle_id, driver_id, status, leg_end FROM xb_shipment_legs WHERE transporter_id = :t ORDER BY id DESC", { t: tid })).map(({ closure_note: note, ...l }) => ({ ...l, closure_rejection_reason: l.closure_status === 'rejected' ? note || null : null }));
 
 /* ---------- sourcing ---------- */
 async function recommend(bookingId) {

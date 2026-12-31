@@ -27,8 +27,26 @@
 </div></div>
 
 <div class="card"><div class="card-b">
+  <h2>Local moves</h2>
+  <p class="muted">A local move alerts transporters near the pickup first and widens the circle while there is no quotation. Intercity uses one radius.</p>
+  <form method="post" action="/admin/pricing/household-setup/local">
+    <input type="hidden" name="_token" value="<%= csrf_token() %>">
+    <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+      <% for (const [k, label] of [['local_radius_1_km', 'First radius (km)'], ['local_radius_2_km', 'Second radius (km)'], ['local_radius_3_km', 'Third radius (km)'], ['local_widen_minutes', 'Minutes before widening'], ['bid_radius_km', 'Intercity radius (km)']]) { %>
+        <label style="font-size:12px"><%= label %><br><input type="number" min="1" max="2000" name="<%= k %>" value="<%= local[k] %>" style="width:120px"></label>
+      <% } %>
+    </div>
+    <p class="muted">Vehicles listed first for local moves:</p>
+    <% for (const c of classes) { %>
+      <label style="font-size:12px;display:inline-block;margin:0 12px 6px 0"><input type="checkbox" name="local_class" value="<%= c.id %>" <%= c.local_suitable ? 'checked' : '' %>> <%= c.name %> (<%= c.country %>)</label>
+    <% } %>
+    <div><% if (canWrite) { %><button class="btn btn-primary">Save local move settings</button><% } %></div>
+  </form>
+</div></div>
+
+<div class="card"><div class="card-b">
   <h2>Service zones <small class="muted">version <%= version || '—' %></small></h2>
-  <p class="muted">Pickup and delivery in the same zone = intracity, in different zones = intercity. A point outside every zone is marked for review.</p>
+  <p class="muted">Pickup and delivery in the same zone = intracity, in different zones = intercity. A point outside every zone counts as intracity up to 50 km in a straight line, else intercity (household bookings are also marked for review).</p>
   <% for (const z of zones.concat([{ active: true }])) { %>
     <form method="post" action="/admin/pricing/household-setup/zones" style="display:flex;flex-wrap:wrap;gap:8px;align-items:end;border-bottom:1px solid #e5e9f0;padding:8px 0">
       <input type="hidden" name="_token" value="<%= csrf_token() %>">

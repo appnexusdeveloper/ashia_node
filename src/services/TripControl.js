@@ -295,6 +295,7 @@ const notePartner = async (bookingId, state) => { const s = PTR_STAGE[state]; if
 const noteOffer = async (bookingId, offerStatus, actor) => {
   const s = OFFER_STAGE[offerStatus]; if (!s || offerStatus === 'DRIVER_ASSIGNED' || offerStatus === 'CONFIRMED') return null; actor = actor || 'transporter';
   const skip = []; if (actor === 'transporter' || actor === 'driver') skip.push(actor);
+  if (actor === 'driver' && ['PICKED_UP', 'IN_TRANSIT', 'DELIVERED'].includes(offerStatus)) skip.push('transporter');   // driverMilestone tells the transporter
   if (['PICKED_UP', 'IN_TRANSIT', 'DELIVERED'].includes(offerStatus)) skip.push('customer');   // SmartAlert already told the customer for these
   return noteExternal(bookingId, s, actor, { skip });
 };

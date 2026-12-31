@@ -23,7 +23,7 @@ test.before(async () => {
   await models.sequelize.authenticate(); await require('../../src/middleware/session').init();
   server = http.createServer(app); await new Promise((r) => server.listen(0, '127.0.0.1', r)); base = `http://127.0.0.1:${server.address().port}`;
   const stamp = Date.now().toString().slice(-6);
-  usr = await models.User.create({ name: 'Web Partner', phone: `+23767${stamp}1`, email: `wp${stamp}@example.com`, password: 'Passw0rd!x', role: 'transporter', account_type: 'transporter', is_active: true, partner_status: 'pending' });
+  usr = await models.AppUser.create({ name: 'Web Partner', phone: `+23767${stamp}1`, email: `wp${stamp}@example.com`, password: 'Passw0rd!x', role: 'transporter', account_type: 'transporter', is_active: true, partner_status: 'pending' });
   tr = await models.Transporter.create({ code: `TRW${stamp}`, name: `Web Transport ${stamp}`, status: 'Pending', user_id: usr.id });
   const mk = (kind, status, data) => models.PartnerRecord.create({ transporter_id: tr.id, kind, status, data });
   await mk('registration', 'pending_review', {}); await mk('document', 'pending_review', { type: 'insurance' });

@@ -37,12 +37,13 @@ const setting = async (name, v) => { await R('DELETE FROM smart_alert_settings W
 test.before(async () => {
   await sequelize.authenticate(); const now = new Date();
   await setting('bidding_required', '1');
+  await setting('bid_selection', 'admin');   // this file covers the quotation-first flow; the default is now 'customer' (bids open at booking creation, the customer selects)
   await R("INSERT INTO customers (code, name, email, status, created_at, updated_at) VALUES (:c,'BD Cust',:e,'Active',:n,:n)", { c: `BC${n}`, e: `bd${n}@example.com`, n: now });
   cid = (await Q('SELECT id FROM customers ORDER BY id DESC LIMIT 1'))[0].id;
   await mkTransporter('near', at(10, 0)); await mkTransporter('mid', at(85, 90)); await mkTransporter('far', at(120, 180)); await mkTransporter('novehicle', at(20, 45), { vehicle: false }); await mkTransporter('susp', at(15, 270), { status: 'Suspended' });
   B1 = await mkBooking('b1', P, `BD1-${n}`);
 });
-test.after(async () => { await R("DELETE FROM smart_alert_settings WHERE name = 'bidding_required'"); });
+test.after(async () => { await R("DELETE FROM smart_alert_settings WHERE name IN ('bidding_required','bid_selection')"); });
 
 test('approval never alerts transporters; bid is blocked until the customer accepts the quotation', async () => {
   SA.distributeAfterApproval(B1, ctx); await new Promise((r) => setTimeout(r, 400));
@@ -61,15 +62,15 @@ test('transporters cannot accept directly or quote before a bid is open', async 
   await assert.rejects(SA.acceptBooking(T.near, B1, {}), /Direct acceptance is disabled/);
   await assert.rejects(SA.submitQuotation(T.near, B1, { amount: 1000 }), /No open bid/i);
 });
-test('create + publish: 90 km default, only eligible transporters (vehicle, status, radius), no duplicate bid', async () => {
+test('create + publish: 90 km default, every approved transporter in range (vehicles are not looked at), no duplicate bid', async () => {
   const bid = await BD.createBid(B1, { quote_hours: 24 }, ctx); assert.equal(bid.status, 'BID_CREATED'); assert.equal(Number(bid.radius_km), 90);
   assert.equal(await BD.lifecycle(B1), 'BID_CREATED');
   await assert.rejects(BD.createBid(B1, {}, ctx), /active bid already exists/);
   assert.equal((await Q('SELECT COUNT(*) c FROM booking_distributions WHERE booking_id = :b', { b: B1 }))[0].c, 0);   // nobody alerted before publish
   const pub = await BD.publish(bid.id, {}, ctx); assert.equal(pub.status, 'BID_OPEN');
   const d = await SA.distributionOf(B1); const el = d.recipients.filter((r) => r.eligible).map((r) => r.transporter_id);
-  assert.ok(el.includes(T.near) && el.includes(T.mid)); for (const t of ['far', 'novehicle', 'susp']) assert.ok(!el.includes(T[t]), `${t} excluded`);
-  assert.equal(d.recipients.find((r) => r.transporter_id === T.novehicle).exclusion_reason, 'no_vehicle'); assert.equal(d.recipients.find((r) => r.transporter_id === T.far).exclusion_reason, 'outside_radius');
+  assert.ok(el.includes(T.near) && el.includes(T.mid) && el.includes(T.novehicle)); for (const t of ['far', 'susp']) assert.ok(!el.includes(T[t]), `${t} excluded`);
+  assert.equal(d.recipients.find((r) => r.transporter_id === T.far).exclusion_reason, 'outside_radius');
   assert.equal(Number(d.distributions[0].radius_km), 90); assert.equal(Number(d.distributions[0].bid_id), Number(bid.id));
   assert.equal(Number((await Q("SELECT COUNT(*) c FROM partner_records WHERE scope = 'booking_alert' AND ref_id = :b AND transporter_id = :t", { b: B1, t: T.near }))[0].c), 1);
   assert.equal((await BD.publish(bid.id, {}, ctx)).status, 'BID_OPEN');   // republish (OPEN -> OPEN) is allowed but must not re-alert
@@ -81,7 +82,8 @@ test('widening the radius reaches the 120 km transporter and still does not re-a
   assert.equal(Number((await Q("SELECT COUNT(*) c FROM partner_records WHERE scope = 'booking_alert' AND ref_id = :b AND transporter_id = :t", { b: B1, t: T.near }))[0].c), 1);
 });
 test('transporter quotations: private, total = charge + additional, edit, withdraw, duplicate, ineligible', async () => {
-  await assert.rejects(SA.submitQuotation(T.novehicle, B1, { amount: 1000 }), /offered to you/);
+  await assert.rejects(SA.submitQuotation(T.novehicle, B1, { amount: 1000 }), /no vehicle registered/);   // the vehicle is checked here, with the reason
+  await assert.rejects(SA.submitQuotation(T.susp, B1, { amount: 1000 }), /offered to you/);
   await assert.rejects(SA.submitQuotation(T.near, B1, { amount: 100, additional_charges: -5 }), /Invalid/);
   await SA.submitQuotation(T.near, B1, { amount: 300000, additional_charges: 20000, vehicle_details: 'Truck 10t', delivery_hours: 30, comments: 'ok' });
   await SA.submitQuotation(T.mid, B1, { amount: 280000, additional_charges: 30000 });

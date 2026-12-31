@@ -6,6 +6,7 @@
  */
 const crypto = require('node:crypto');
 const models = require('../models');
+const { Op } = require('sequelize');
 const Sms = require('./Sms');
 const Push = require('./Push');
 
@@ -22,7 +23,7 @@ const Campaigns = {
     setTimeout(async () => {
       try {
         const limit = Number(c.audience) > 0 ? Number(c.audience) : undefined;
-        const customers = await models.Customer.findAll({ where: { status: 'Active' }, order: [['id', 'ASC']], limit, transaction: null });
+        const customers = await models.Customer.findAll({ where: { status: 'Active', ...(c.channel === 'SMS' ? { phone: { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: '' }] } } : {}) }, order: [['id', 'ASC']], limit, transaction: null });   // an SMS audience counts only customers who can receive it
         const text = c.message || c.name;
         for (const cu of customers) {
           if (/SMS/.test(c.channel) && cu.phone) {

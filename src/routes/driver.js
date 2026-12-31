@@ -230,21 +230,27 @@ module.exports = (authApi, limit) => {
   { const E = () => require('../services/CrossBorderExtra');
     sec('get', '/trips/:id/checklist', async (q, s) => ok(s, await E().checklist(await xbShipment(q))));
     sec('post', '/trips/:id/checklist', async (q, s) => ok(s, await E().saveChecklist(await xbShipment(q), (q.body || {}).items), 'Checklist saved.'));
+    const IM = require('../services/CrossBorderImmigration');
+    sec('get', '/trips/:id/immigration', async (q, s) => ok(s, await IM.list(await xbShipment(q))));
+    sec('post', '/trips/:id/immigration', async (q, s) => ok(s, await IM.record(await xbShipment(q), q.body || {}, 'driver'), 'Immigration step reported.', 201));
     sec('get', '/trips/:id/signing-key', async (q, s) => ok(s, { key: E().tripKey(await xbShipment(q)), algorithm: 'HMAC-SHA256', message: 'idempotency_key|TYPE|event_time' }));
     sec('post', '/trips/:id/positions', async (q, s) => ok(s, await E().recordPosition(await xbShipment(q), q.body || {})));
     sec('post', '/trips/:id/incidents', async (q, s) => ok(s, await E().incident(await xbShipment(q), q.body || {}), 'Incident reported.', 201)); }
   sec('get', '/trips/:id/handover', async (q, s) => { const h = await require('../services/CrossBorderOps').handoverOf(await xbShipment(q)); ok(s, h ? { ...h, handover_code: undefined } : null); });  // the code is only returned to the giving driver by POST /handover/giver
   sec('post', '/trips/:id/handover/giver', async (q, s) => ok(s, await require('../services/CrossBorderOps').confirmHandover(await xbShipment(q), 'giver', q.body || {}), 'Handover recorded; waiting for the receiving driver.'));
   sec('post', '/trips/:id/handover/receiver', async (q, s) => ok(s, await require('../services/CrossBorderOps').confirmHandover(await xbShipment(q), 'receiver', q.body || {}), 'Handover confirmed.'));
-  sec('post', '/trips/:id/extra-charges', async (q, s) => ok(s, await require('../services/CrossBorderCharges').request(await xbShipment(q), q.body || {}, 'driver'), 'Extra charge submitted for Admin approval.', 201));
+  sec('post', '/trips/:id/extra-charges', async (q, s) => ok(s, await require('../services/CrossBorderCharges').request(await xbShipment(q), { ...(q.body || {}), idempotency_key: (q.body || {}).idempotency_key || q.get('Idempotency-Key') }, 'driver'), 'Extra charge submitted for Admin approval.', 201));
   sec('get', '/trips/:id/extra-charges', async (q, s) => ok(s, (await require('../services/CrossBorderCharges').list(await xbShipment(q))).map(({ id, type, amount, currency, status, reason }) => ({ id, type, amount, currency, status, reason }))));
   sec('post', '/trips/:id/delivery-lines', async (q, s) => ok(s, await require('../services/CrossBorderExceptions').recordDelivery(await xbShipment(q), (q.body || {}).lines, null), 'Delivery recorded.', 201));
   sec('get', '/trips/:id/border-languages', async (q, s) => { const sid = await xbShipment(q); const [c] = await require('../models').sequelize.query('SELECT co.languages FROM shipments sh JOIN bookings b ON b.id = sh.booking_id JOIN xb_corridors c ON c.id = b.corridor_id JOIN xb_countries co ON co.code = c.destination_country WHERE sh.id = :s', { replacements: { s: sid }, type: 'SELECT' }); ok(s, { languages: c ? String(c.languages).split(',') : [] }); });
   require('./crossBorderApp').driver(sec, H);
+  require('./airFreight').driver(sec);
+  require('./sharedTrips').driver(sec, H);   // shared truck loading: stop list
   sec('post', '/trips/:id/border-events/sync', async (q, s) => { const a = await H.asg(q); if (!a.shipment_id) throw new ApiError(422, 'This trip has no shipment.'); const XA = require('../services/CrossBorderApp'); const list = Array.isArray((q.body || {}).events) ? q.body.events.slice(0, 100) : []; const out = []; for (const b of list) { try { const r = await XA.recordBorderEvent(a.shipment_id, b, await H.stateOf(a)); out.push({ idempotency_key: b.idempotency_key, status: r.duplicate ? 'duplicate' : 'accepted', event: r.event }); } catch (e) { if (e.status && e.status < 500) out.push({ idempotency_key: b.idempotency_key, status: 'rejected', message: e.message }); else throw e; } } ok(s, { results: out }); });
   // 17 Earnings
   sec('get', '/earnings/summary', H.earningsSummary); sec('get', '/earnings/trips', H.earningsTrips); sec('get', '/earnings/trips/:id', H.earningsTrip); sec('get', '/allowances', H.allowances);
   sec('get', '/payments/pending', H.paymentsPending); sec('get', '/payments/history', H.paymentsHistory); sec('get', '/payments/:id', H.paymentShow);
+  { const WC = require('../controllers/Api/WalletController').driver; sec('get', '/wallet', WC.show); sec('get', '/wallet/transactions', WC.transactions); }
   sec('post', '/advances', H.moneyRequest('advance', ['reason'])); sec('get', '/advances', H.lister('advance', 'd'));
   sec('post', '/reimbursements', H.moneyRequest('reimbursement', ['assignment_id'])); sec('get', '/reimbursements', H.lister('reimbursement', 'd'));
   sec('post', '/settlements/request', H.moneyRequest('settlement')); sec('get', '/settlements', H.lister('settlement', 'd'));

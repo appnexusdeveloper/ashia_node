@@ -54,11 +54,12 @@ test('outbound e-mail is logged and feeds the channels dashboard', async () => {
   await OpsLog.message('Email', 'bad@example.com', 'Test', 'Failed', 'SMTP refused');
   const rows = await sql("SELECT * FROM message_log WHERE channel = 'Email'");
   assert.equal(rows.length, before + 2);
-  const page = await html('/admin/crm/channels');
+  assert.match(await html('/admin/crm/channels'), /id="cr-root"/, 'CRM screen loads');
+  const channels = require('../../src/support/DatasetMetrics').KPI['crm/channels'];
   const smsSent = Number((await sql("SELECT COUNT(*) AS c FROM message_log WHERE channel = 'SMS' AND status IN ('Sent', 'Delivered')"))[0].c);
-  assert.equal(Number(kpi(page, 'SMS Sent').replace(/,/g, '')), smsSent, 'SMS Sent equals the logged sends (a real count, not a placeholder)');
-  assert.match(kpi(page, 'Delivery Rate'), /%$/);
-  assert.ok(Number(kpi(page, 'Emails Sent').replace(/,/g, '')) >= 1);
+  assert.equal(Number((await channels['SMS Sent']()).replace(/,/g, '')), smsSent, 'SMS Sent equals the logged sends (a real count, not a placeholder)');
+  assert.match(await channels['Delivery Rate'](), /%$/);
+  assert.ok(Number((await channels['Emails Sent']()).replace(/,/g, '')) >= 1);
 });
 
 test('API requests are recorded with status and latency', async () => {
@@ -133,7 +134,7 @@ test('department headcount drives vacancies', async () => {
   const staff = Number((await sql('SELECT COUNT(*) AS c FROM employees WHERE department_id = :d', { d: dep.id }))[0].c); assert.equal(staff, 2);
   const all = await sql("SELECT d.headcount AS h, (SELECT COUNT(*) FROM employees e WHERE e.department_id = d.id AND e.deleted_at IS NULL AND e.status IN ('Active','On Leave')) AS s FROM departments d WHERE d.deleted_at IS NULL AND d.status = 'Active'");
   const expected = all.reduce((a, x) => a + Math.max(0, Number(x.h) - Number(x.s)), 0);
-  assert.equal(Number(kpi(await html('/admin/hr/departments'), 'Vacancies').replace(/,/g, '')), expected);
+  assert.equal(Number((await require('../../src/support/DatasetMetrics').KPI['hr/departments'].Vacancies()).replace(/,/g, '')), expected);
 });
 
 test('failed and successful sign-ins are recorded', async () => {
@@ -143,8 +144,8 @@ test('failed and successful sign-ins are recorded', async () => {
   await fetch(base + '/login', { method: 'POST', redirect: 'manual', headers: { cookie: ck, ...FORM }, body: new URLSearchParams({ _token: tk, email: 'admin@ashialogistics.com', password: 'wrong-password' }).toString() });
   assert.equal(Number((await sql("SELECT COUNT(*) AS c FROM action_log WHERE event = 'login_failed'"))[0].c), before + 1, 'failed attempt stored');
   assert.ok(Number((await sql("SELECT COUNT(*) AS c FROM action_log WHERE event = 'login'"))[0].c) >= 1, 'successful sign-in stored');
-  const page = await html('/admin/users/login-sessions');
-  assert.ok(Number(kpi(page, 'Failed Attempts')) >= 1);
+  const sum = await (await req('/admin/iam-api/summary')).json();
+  assert.ok(Number(sum.data.failed_24h) >= 1, 'the Users module counts the failed attempt: ' + JSON.stringify(sum));
 });
 
 test('customer profile shows real figures for the chosen customer', async () => {

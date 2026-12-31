@@ -73,15 +73,16 @@ test('tracking links give open rate and conversions; push goes through its gatew
   await sleep(1100); await fetch(base + '/t/' + rcp.code, { redirect: 'manual' });
   assert.equal((await sql('SELECT clicked_at FROM campaign_recipients WHERE id = :i', { i: rcp.id }))[0].clicked_at, first, 'only the first click is stamped');
   await post('/admin/workflow/bookings', { customer_id: c1.id, service: 'Road Freight', origin: 'Douala', destination: 'Kribi', pickup_date: off(2), amount: 1000 });
-  const pg = await html('/admin/crm/campaigns');
-  assert.ok(pg.includes('100%'), 'open rate 1 of 1'); assert.equal(Number(kpi(pg, 'Conversions')), 1, 'the clicker went on to book');
+  const camp = require('../../src/support/DatasetMetrics').KPI['crm/campaigns'];
+  const [open] = await sql('SELECT COUNT(sent_at) AS s, COUNT(clicked_at) AS k FROM campaign_recipients WHERE campaign_id = :c', { c: cp.id });   // this campaign only: earlier test files send campaigns too
+  assert.deepEqual([Number(open.s), Number(open.k)], [1, 1], 'open rate 1 of 1'); assert.match(String(await camp['Avg. Open Rate']()), /%$/); assert.equal(Number(await camp.Conversions()), 1, 'the clicker went on to book');
 
   assert.equal((await post('/admin/workflow/devices', { customer_id: c1.id, token: 'tok-' + u + '-abcdef', platform: 'android' })).status, 201);
   assert.equal((await post('/admin/workflow/devices', { customer_id: c1.id, token: 'x' })).status, 422, 'short token refused');
   await run('Push');
   for (let i = 0; i < 40 && !pushGot.length; i++) await sleep(100);
   assert.equal(pushGot.length, 1); assert.equal(pushGot[0].token, 'tok-' + u + '-abcdef'); assert.equal(pushGot[0].title, name + 'Push');
-  assert.ok(Number(kpi(await html('/admin/crm/channels'), 'Push Sent')) >= 1);
+  assert.ok(Number(await require('../../src/support/DatasetMetrics').KPI['crm/channels']['Push Sent']()) >= 1);
   sms.close(); push.close(); for (const k of ['SMS_GATEWAY_URL', 'PUSH_GATEWAY_URL', 'CAMPAIGN_LANDING_URL']) delete process.env[k];
   if (parked.length) await models.sequelize.query(`UPDATE customers SET status = 'Active' WHERE id IN (${parked.join(',')})`);   // restore the other customers
 });

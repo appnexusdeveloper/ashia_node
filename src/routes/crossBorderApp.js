@@ -82,12 +82,12 @@ function driver(sec, H) {
   sec('post', '/trips/:id/border-events/evidence', async (req, res) => { await trip(req); const f = A.saveFiles(req, { optional: false, scope: 'xb/border' }); ok(res, { files: f.map(({ ref, name, size }) => ({ ref, name, size })), evidence: f.map((x) => x.ref) }, 'Evidence uploaded.', 201); });
   sec('get', '/trips/:id/cross-border-checklist', async (req, res) => ok(res, await A.checklistGet((await xbTrip(req)).shipment_id)));
   sec('post', '/trips/:id/cross-border-checklist', async (req, res) => ok(res, await A.checklistSave((await xbTrip(req)).shipment_id, body(req), A.saveFiles(req, { scope: 'xb/checklist' })), 'Checklist item saved.', 201));
-  sec('post', '/trips/:id/customs-release', async (req, res) => ok(res, await A.customsRelease((await xbTrip(req)).shipment_id, body(req), A.saveFiles(req, { scope: 'xb/release' })), 'Customs release saved.', 201));
+  sec('post', '/trips/:id/customs-release', async (req, res) => ok(res, await A.customsRelease((await xbTrip(req)).shipment_id, body(req), A.saveFiles(req, { scope: 'xb/release' })), 'Customs release submitted.', 201));
   sec('get', '/legs/:id/handover-code', async (req, res) => { await H.driverOf(req); ok(res, await A.driverHandoverCode(req.driver.id, req.params.id)); });
   sec('get', '/legs/:id/handover', async (req, res) => { await H.driverOf(req); ok(res, await A.driverHandoverGet(req.driver.id, req.params.id)); });
   sec('post', '/legs/:id/handover', async (req, res) => { await H.driverOf(req); ok(res, await A.driverHandoverPost(req.driver.id, req.params.id, body(req)), 'Handover recorded.'); });
 }
 /** Gate: delivery proof is refused on a cross-border trip until customs release is saved. Returns an ApiError to throw, or null. */
-async function podGate(H, req) { const a = await H.asg(req); if (a.shipment_id && await A.isCrossBorder(a.shipment_id) && !(await A.customsReleased(a.shipment_id))) return new ApiError(409, 'Save the customs release before submitting proof of delivery.', {}, 'CUSTOMS_RELEASE_REQUIRED'); return null; }
+async function podGate(H, req) { const a = await H.asg(req); if (a.shipment_id && await A.isCrossBorder(a.shipment_id) && !(await A.customsReleased(a.shipment_id))) return new ApiError(409, 'Proof of delivery is blocked until the office verifies the customs release.', {}, 'CUSTOMS_RELEASE_REQUIRED'); return null; }
 
 module.exports = { lookups, customer, partner, driver, podGate };

@@ -32,7 +32,7 @@ test.before(async () => {
   const r = await api('POST', '/auth/register', { body: { name: 'Push Cust', phone: `+23766${stamp}7`, email: `push${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'individual' } });
   assert.equal(r.status, 201, JSON.stringify(r.body)); tok = r.body.data.access_token;
   await api('GET', '/customer/profile', { t: tok });   // customer row is created lazily on first customer call
-  cust = (await models.sequelize.query('SELECT c.id FROM customers c JOIN users u ON u.id=c.user_id WHERE u.email=:e', { replacements: { e: `push${stamp}@example.com` }, type: 'SELECT' }))[0].id;
+  cust = (await models.sequelize.query('SELECT c.id FROM customers c JOIN app_accounts u ON u.id=c.user_id WHERE u.email=:e', { replacements: { e: `push${stamp}@example.com` }, type: 'SELECT' }))[0].id;
 });
 test.after(async () => { server.close(); fcm.close(); delete process.env.FCM_SERVICE_ACCOUNT_JSON; });
 const notify = (...a) => require('../../src/services/Notifier').notify(cust, ...a);

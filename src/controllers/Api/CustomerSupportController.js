@@ -109,7 +109,12 @@ module.exports = {
   // ── claims (damage / loss) ──
   claims: wrap(async (req, res, c) => ok(res, await run(() => Cases.claims.appList(c, req.query)))),
   claimEvidence: wrap(async (req, res, c) => ok(res, await run(() => Cases.claims.appEvidence(c, idOf(req), req.files, str((req.body || {}).kind) || 'evidence', str((req.body || {}).note))), 'Evidence received.', 201)),
-  refunds: wrap(async (req, res, c) => ok(res, await run(() => Cases.refunds.appList(c, req.query)))),
+  refunds: wrap(async (req, res, c) => {
+    const data = await run(() => Cases.refunds.appList(c, req.query));
+    // refunds decided on a booking cancellation or change live in booking_changes, not in the support refund register
+    const rows = await require('../../models').sequelize.query("SELECT bc.id, b.number booking, bc.change_type, bc.reason, bc.fee, bc.refund, bc.status, bc.updated_at FROM booking_changes bc JOIN bookings b ON b.id=bc.booking_id WHERE b.customer_id=:c AND bc.deleted_at IS NULL AND (bc.refund > 0 OR bc.status='Refunded') ORDER BY bc.id DESC", { replacements: { c: c.id }, type: 'SELECT' });
+    ok(res, { ...data, cancellation_refunds: rows.map((r) => ({ ...r, fee: Number(r.fee) || 0, refund: Number(r.refund) || 0 })) });
+  }),
   getRefund: wrap(async (req, res, c) => ok(res, await run(() => Cases.refunds.appGet(c, idOf(req))))),
 
   submitClaim: wrap(async (req, res, c) => ok(res, await run(() => Cases.claims.create(req.body || {}, who(c), { customer: c, app: true, source: 'App', files: req.files })), 'Claim submitted.', 201)),

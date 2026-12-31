@@ -280,6 +280,10 @@ v1.get('/customer/bookings', authApi, wrap(CA.bookings));
 v1.post('/customer/bookings', authApi, wrap(CA.createBooking));
 v1.get('/customer/bookings/drafts', authApi, wrap(BF.listDrafts)); // must precede /:id
 v1.get('/customer/bookings/:id', authApi, wrap(CA.booking));
+require('./sharedTrips').customer(v1, authApi, wrap, async (req, id) => {
+  const c = await CA.customerOf(req.apiUser); const [b] = /^\d+$/.test(id) ? await require('../models').sequelize.query('SELECT id FROM bookings WHERE id = :i AND customer_id = :c AND deleted_at IS NULL', { replacements: { i: id, c: c.id }, type: 'SELECT' }) : [];
+  if (!b) throw new ApiError(404, 'Booking not found.'); return b;
+});
 v1.get('/customer/bookings/:id/shipment', authApi, wrap(CA.bookingShipment));
 v1.get('/customer/shipments', authApi, wrap(CA.shipments));
 v1.get('/customer/shipments/:id', authApi, wrap(CA.shipment));
@@ -455,9 +459,11 @@ v1.post('/routes/international', wrap(EX.international));
 v1.post('/service-availability', wrap(BF.availability));
 // Finance & Accounting: own-records endpoints for the three apps + payment webhook (same database as the admin portal)
 const FM = require('./financeMobile');
+require('./airFreight').customer(v1, authApi);
 v1.use('/customer/finance', FM.customer(authApi)); v1.use('/driver/finance', FM.driver(authApi)); v1.use('/partner/finance', FM.partner(authApi)); v1.use('/finance/webhooks', FM.webhook());
 v1.use('/driver', require('./driver')(authApi, limit));
 v1.use(require('./partner')(authApi, limit));
+require('./parcel')(v1, authApi, limit);
 // Bare base paths return an API index instead of 404.
 const apiIndex = (req, res) => res.json({ success: true, data: { name: 'ASHIA Logistics API', version: 'v1', apps: { driver: '/api/v1/driver', customer: '/api/v1/customer', partner: '/api/v1/partner' } }, message: 'OK' });
 router.all(['/', '/v1', '/v1/', '/v1/customer', '/v1/transporter', '/v1/partner'], apiIndex);

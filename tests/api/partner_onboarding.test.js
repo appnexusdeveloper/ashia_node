@@ -95,7 +95,10 @@ test('A26/A28/A30: documents, KYC submit sync, admin verify/reject/purge, approv
   await models.sequelize.query("UPDATE countries SET operating_registration=:v WHERE iso2='IN'", { replacements: { v: true } }); await MC.refresh(true);
   assert.equal((await (await fetch(`${base}/api/v1/master/countries`)).json()).data.find((c) => c.code === 'IN').operating, true);
   const rs = await api('GET', '/partner/review-status'); assert.equal(rs.body.data.registration, 'pending_review'); assert.equal(rs.body.data.kyc, 'pending_review'); assert.equal(rs.body.data.kyc_status, 'Pending Verification');
-  const rd = await api('GET', '/partner/dashboard/readiness'); assert.deepEqual(rd.body.data.missing_documents, []);
+  const rd = await api('GET', '/partner/dashboard/readiness'); assert.equal(rd.status, 403); assert.equal(rd.body.error.code, 'PARTNER_NOT_ACTIVE');   // locked until approval (item 72); compliance stays open
+  const cp = await api('GET', '/partner/compliance'); assert.deepEqual(cp.body.data.items.filter((x) => x.required && x.status === 'missing').map((x) => x.type), ['gst_certificate', 'pan_card', 'goods_carriage_permit', 'incorporation_certificate']);   // the address is now in India, so India's extra documents are asked for
+  assert.equal((await api('PUT', '/partner/onboarding/address', { body: { city: 'N\'Djamena', state: 'Test State', country: 'TD', phone: '+23566123456' } })).status, 200);   // back to Chad: the five uploaded documents are the required set
+  const cpTd = await api('GET', '/partner/compliance'); assert.deepEqual(cpTd.body.data.items.filter((x) => x.required && x.status === 'missing').map((x) => x.type), []);
   const k = await adm('GET', `/transporters/${tid}/kyc`); assert.equal(k.d.transporter.kyc_status, 'Pending Verification'); assert.equal(k.d.appDocuments.length, 5); const subRow = k.d.history.find((h) => h.action === 'submitted'); assert.ok(subRow); assert.equal(subRow.actor, 'Partner (app)'); assert.equal(subRow.to_status, 'Pending Verification');
   assert.ok(k.d.appDocuments[0].file_url);
   const kl = await adm('GET', '/kyc'); assert.ok(kl.d.rows.some((x) => x.id === tid));

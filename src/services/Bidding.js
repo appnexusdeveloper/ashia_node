@@ -146,7 +146,8 @@ function deadlineOf(b, c) {
 async function createBid(bookingId, b, ctx) {
   b = b || {}; const c = await cfg(); if (!c.required) throw err(409, 'Transporter bidding is switched off.');
   const st = await bookingState(bookingId); if (!st.can_create_bid) throw err(409, st.reason);
-  const radius = b.radius_km === undefined || b.radius_km === '' ? c.radius_km : num(b.radius_km); if (!(radius > 0 && radius <= 2000)) throw err(422, 'Radius must be between 1 and 2000 km.', { radius_km: 'Invalid.' });
+  const local = (await require('./LocalMoves').moveType(bookingId)) === 'intracity';
+  const radius = b.radius_km === undefined || b.radius_km === '' ? (local ? (await require('./LocalMoves').settings()).local_radius_1_km : c.radius_km) : num(b.radius_km); if (!(radius > 0 && radius <= 2000)) throw err(422, 'Radius must be between 1 and 2000 km.', { radius_km: 'Invalid.' });
   const deadline = deadlineOf(b, c); if (deadline.getTime() <= Date.now()) throw err(422, 'The bid deadline must be in the future.', { quote_deadline: 'Must be in the future.' });
   const d = await defaultsFromBooking(bookingId); const cq = st.customer_quotation.accepted_version;
   const seq = ((await one('SELECT MAX(seq) m FROM transporter_bids WHERE booking_id = :b', { b: bookingId })) || {}).m || 0;
@@ -235,12 +236,38 @@ async function republishPass() {
       if (/^cancel/i.test(String(bk.status || ''))) continue;
       if (bk.pickup_date && new Date(bk.pickup_date).toISOString().slice(0, 10) < today) continue;   // too late to move it
       // checked without writing, so an empty search adds no distribution and no admin alert every minute
-      if (!(await SA.hasEligible(bid.booking_id, Number(bid.radius_km), vehicleReq(bid, bk)))) continue;
+      if (!(await SA.hasEligible(bid.booking_id, Number(bid.radius_km)))) continue;
       const res = await publish(bid.id, {}, null);
       if (!res.zero_matches) out.push({ bid_id: bid.id, booking_id: bid.booking_id });
     } catch (e) { console.error('[bidding] automatic republish failed', bid.booking_id, e.message); }
   }
   return out;
+}
+
+/** Local moves with no quotation after the waiting time: alert a wider circle (15 -> 30 -> 90 km by default). Run by the scheduler. */
+let widening = false;
+async function widenLocal() {
+  if (widening) return [];
+  widening = true;
+  try {
+    if (!(await cfg()).required) return [];
+    const LM = require('./LocalMoves'); const s = await LM.settings(); const out = [];
+    const rows = await q("SELECT tb.* FROM transporter_bids tb JOIN bookings b ON b.id = tb.booking_id WHERE tb.status IN ('BID_OPEN','NO_ELIGIBLE_TRANSPORTERS') AND b.move_type = 'intracity' AND b.deleted_at IS NULL AND LOWER(b.status) NOT LIKE 'cancel%'");
+    for (const bid of rows) {
+      try {
+        if (Number((await latestBid(bid.booking_id)).id) !== Number(bid.id)) continue;
+        const next = [s.local_radius_2_km, s.local_radius_3_km].find((r) => r > Number(bid.radius_km));
+        if (!next || (bid.quote_deadline && new Date(bid.quote_deadline).getTime() <= Date.now())) continue;
+        const since = await one('SELECT started_at FROM booking_distributions WHERE booking_id = :b AND radius_km = :r ORDER BY seq LIMIT 1', { b: bid.booking_id, r: bid.radius_km });
+        const from = new Date((since && since.started_at) || bid.published_at || bid.created_at).getTime();
+        if (Date.now() - from < s.local_widen_minutes * 60000) continue;
+        if (Number((await one('SELECT COUNT(*) n FROM smart_quotations WHERE booking_id = :b', { b: bid.booking_id })).n)) continue;
+        await publish(bid.id, { radius_km: next }, null);
+        out.push({ bid_id: bid.id, booking_id: bid.booking_id, radius_km: next });
+      } catch (e) { console.error('[bidding] local radius widening failed', bid.booking_id, e.message); }
+    }
+    return out;
+  } finally { widening = false; }
 }
 
 // ── transporter quotations
@@ -319,6 +346,7 @@ async function alertStatus(transporterId, bookingId, status) {
 }
 /** Transporter-safe view of a bid: own quotation only, never competitors' prices or the customer's price. */
 async function bidInfoFor(transporterId, bookingId) {
+  const serviceType = await require('./LocalMoves').moveType(bookingId);
   const r = await one('SELECT r.distance_km, d.bid_id FROM booking_distribution_recipients r JOIN booking_distributions d ON d.id = r.distribution_id WHERE r.booking_id = :b AND r.transporter_id = :t AND r.eligible = :y AND d.bid_id IS NOT NULL ORDER BY r.id DESC LIMIT 1', { b: bookingId, t: transporterId, y: true });
   if (!r) throw err(404, 'Bid not found.');
   const bid = await bidRow(r.bid_id); const c = await cfg(); const mine = await one('SELECT * FROM smart_quotations WHERE (bid_id = :i OR (bid_id IS NULL AND booking_id = :bk)) AND transporter_id = :t ORDER BY id DESC', { i: bid.id, t: transporterId, bk: bookingId });
@@ -326,7 +354,7 @@ async function bidInfoFor(transporterId, bookingId) {
   const sel = bid.status === BID.SELECTED ? (Number(bid.selected_transporter_id) === Number(transporterId) ? 'SELECTED' : 'NOT_SELECTED') : null;
   const dl = bid.quote_deadline; const myq = mine ? { id: mine.id, status: mine.status, amount: Number(mine.amount), additional_charges: Number(mine.additional_charges || 0), total: Number(mine.total == null ? Number(mine.amount) : mine.total), currency: mine.currency, version: mine.version, earliest_pickup_at: mine.earliest_pickup_at, earliest_pickup: mine.earliest_pickup_at, delivery_hours: mine.delivery_hours, eta_days: mine.eta_days != null ? mine.eta_days : (mine.delivery_hours ? Math.ceil(mine.delivery_hours / 24) : null), vehicle_details: mine.vehicle_details, vehicle_capacity: mine.vehicle_capacity || null, comments: mine.comments || mine.terms, terms: mine.comments || mine.terms, submitted_at: mine.submitted_at || mine.created_at } : null;
   const fit = await SA.eligibleVehicles(transporterId, bookingId);
-  return { eligible_vehicles: fit, ...(await require('./VehicleClasses').bookingView(Number(bookingId))), bid_id: bid.id, booking_id: Number(bookingId), bid_status: bid.status, deadline: dl, bid_deadline: dl, distance_km: r.distance_km == null ? null : Math.round(Number(r.distance_km) * 10) / 10, status: bid.status, result: sel, radius_km: Number(bid.radius_km), quote_deadline: bid.quote_deadline, vehicle_type: bid.vehicle_type, min_capacity_kg: bid.min_capacity_kg == null ? null : Number(bid.min_capacity_kg), special_requirements: bid.special_requirements, notes: bid.notes, pickup_distance_km: r.distance_km == null ? null : Math.round(Number(r.distance_km) * 10) / 10,
+  return { service_type: serviceType, eligible_vehicles: fit, ...(await require('./VehicleClasses').bookingView(Number(bookingId))), bid_id: bid.id, booking_id: Number(bookingId), bid_status: bid.status, deadline: dl, bid_deadline: dl, distance_km: r.distance_km == null ? null : Math.round(Number(r.distance_km) * 10) / 10, status: bid.status, result: sel, radius_km: Number(bid.radius_km), quote_deadline: bid.quote_deadline, vehicle_type: bid.vehicle_type, min_capacity_kg: bid.min_capacity_kg == null ? null : Number(bid.min_capacity_kg), special_requirements: bid.special_requirements, notes: bid.notes, pickup_distance_km: r.distance_km == null ? null : Math.round(Number(r.distance_km) * 10) / 10,
     can_submit: open, can_edit: open && c.allow_edit, can_withdraw: open && c.allow_withdraw && !!mine && LIVE_QUOTE.includes(mine.status), my_quotation: myq };
 }
 
@@ -392,7 +420,7 @@ async function select(bidId, b, ctx) {
   const off0 = await one('SELECT * FROM booking_offers WHERE booking_id = :b', { b: bid.booking_id }); if (off0 && Number(off0.transporter_id) > 0) throw err(409, 'A transporter is already assigned to this booking.');
   const tr = await one('SELECT * FROM transporters WHERE id = :i AND deleted_at IS NULL', { i: sq.transporter_id });
   if (!tr || tr.status !== 'Active' || (tr.kyc_status && tr.kyc_status !== 'Approved')) throw err(409, 'This transporter is no longer active and verified.');
-  const why = await SA.vehicleGate(tr.id, vehicleReq(bid, bk)); if (why) throw err(409, `This transporter no longer has a suitable available vehicle (${why.replace(/_/g, ' ')}).`);
+  const why = await SA.vehicleGateDetail(tr.id, vehicleReq(bid, bk)); if (why) throw err(409, `This transporter has no suitable available vehicle (${why.code.replace(/_/g, ' ')}). ${why.detail}`);
   const payout = r2(Number(sq.total == null ? Number(sq.amount) + Number(sq.additional_charges || 0) : sq.total)); const price = direct ? payout : r2(Number(cq.quotation.amount));
   const pr = await one('SELECT tax_rate, currency FROM booking_pricing WHERE booking_id = :b AND is_current = :c', { b: bid.booking_id, c: true }); const rate = !direct && pr ? Number(pr.tax_rate || 0) : 0; const tax = rate > 0 ? r2(price - price / (1 + rate / 100)) : 0;
   const net = price - tax; const margin = r2(net - payout); const mpct = net > 0 ? r2((margin / net) * 100) : 0; const cf = await SA.settings();
@@ -535,4 +563,4 @@ async function rejectAssignment(transporterId, bookingId, reason) {
   return { booking_id: Number(bookingId), rejected: true };
 }
 
-module.exports = { republishUnalerted, usesCustomerSelection, autoPublish, customerQuotes, customerSelect, confirmAssignment, rejectAssignment, revisionFor, alertStatus, BID, TRANSITIONS, isRequired, cfg, saveConfig, customerAcceptance, customerQuotations, lifecycle, bookingState, createBid, publish, cancelBid, onBookingCancelled, expireBids, preSubmit, postSubmit, preWithdraw, bidInfoFor, comparison, select, rebid, list, detail, history, latestBid };
+module.exports = { widenLocal, latestBid, vehicleReq, republishUnalerted, usesCustomerSelection, autoPublish, customerQuotes, customerSelect, confirmAssignment, rejectAssignment, revisionFor, alertStatus, BID, TRANSITIONS, isRequired, cfg, saveConfig, customerAcceptance, customerQuotations, lifecycle, bookingState, createBid, publish, cancelBid, onBookingCancelled, expireBids, preSubmit, postSubmit, preWithdraw, bidInfoFor, comparison, select, rebid, list, detail, history, latestBid };

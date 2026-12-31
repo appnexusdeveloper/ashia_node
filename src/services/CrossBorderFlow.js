@@ -61,7 +61,7 @@ async function buildPlan(shipmentId) {
   }
   const party = bk.customs_responsibility || 'broker';
   await require('./CrossBorderOps').saveFiling(shipmentId, { type: 'export', responsible_party: party, border_post_id: first ? first.id : null });
-  if (c.transit_countries) await require('./CrossBorderOps').saveFiling(shipmentId, { type: 'transit', responsible_party: 'broker' });
+  for (const country of String(c.transit_countries || '').split(',').map((x) => x.trim()).filter(Boolean)) await require('./CrossBorderOps').saveFiling(shipmentId, { type: 'transit', country, responsible_party: 'broker' });
   await require('./CrossBorderOps').saveFiling(shipmentId, { type: 'import', responsible_party: party, border_post_id: last ? last.id : null });
   await run("INSERT INTO xb_booking_documents (booking_id, shipment_id, doc_code, version, file_ref, uploaded_by, status, customer_visible, created_at, updated_at) VALUES (:b,:s,'CONSIGNMENT_NOTE',1,:f,'system','approved',:t,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", { b: bk.id, s: shipmentId, f: `generated:CN-${sh.number}`, t: true });
   await require('./CrossBorderExceptions').recomputeEta(shipmentId).catch(() => {});
@@ -97,7 +97,7 @@ async function raiseInvoice(bookingId, kind, amount, currency, refId, dueDays = 
   await run('INSERT INTO invoices (number, customer_id, booking_id, issued_on, due_on, amount, paid, currency, subtotal, tax_total, created_at, updated_at) VALUES (:n,:c,:b,:d,:due,:a,0,:cur,:a,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)', { n: number, c: bk.customer_id, b: bk.id, d: today.toISOString().slice(0, 10), due: due.toISOString().slice(0, 10), a: amount, cur: currency });
   const [inv] = await q('SELECT id FROM invoices WHERE number = :n', { n: number });
   await run('INSERT INTO xb_invoice_links (booking_id, invoice_id, kind, ref_id, created_at, updated_at) VALUES (:b,:i,:k,:r,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)', { b: bk.id, i: inv.id, k: kind, r: refId || null });
-  await toCustomer(bk.customer_id, kind === 'duty' ? 'Duty or tax invoice issued' : 'Invoice ready', kind === 'duty' ? 'Import duties are ready for payment.' : `Invoice ${number} for ${amount} ${currency} is ready.`, { booking_id: bk.id, invoice_id: inv.id, screen: 'payment', type: 'booking' });
+  await toCustomer(bk.customer_id, kind === 'duty' ? 'Duty or tax invoice issued' : 'Invoice ready', kind === 'duty' ? 'Import duties are ready for payment.' : `Invoice ${number} for ${amount} ${currency} is ready.`, { code: kind === 'duty' ? 'duty_invoice' : 'invoice_ready', booking_id: bk.id, invoice_id: inv.id, screen: 'payment', type: 'booking' });
   return { id: inv.id, number, amount, currency };
 }
 /** At quote acceptance: advance invoice (XB_ADVANCE_PCT, default 100) and, when less than 100%, a balance invoice due before destination release. */
@@ -143,8 +143,9 @@ function signUrl(docId, ttlSec = 300) { const exp = Math.floor(Date.now() / 1000
 async function serveSigned(docId, exp, sig, res) {
   const ok = exp && Number(exp) > Date.now() / 1000 && crypto.timingSafeEqual(Buffer.from(String(sig || '').padEnd(64, '0').slice(0, 64)), Buffer.from(crypto.createHmac('sha256', secret()).update(`${docId}.${exp}`).digest('hex')));
   if (!ok) return res.status(403).json({ success: false, message: 'This link is invalid or has expired.' });
-  const [d] = await q('SELECT file_ref FROM xb_booking_documents WHERE id = :i', { i: docId }); if (!d || !String(d.file_ref).startsWith('xbp:')) return res.status(404).json({ success: false, message: 'No stored file.' });
-  const f = path.join(DIR, path.basename(d.file_ref.slice(4))); if (!fs.existsSync(f)) return res.status(404).json({ success: false, message: 'File not found.' }); return res.sendFile(f);
+  const [d] = await q('SELECT file_ref FROM xb_booking_documents WHERE id = :i', { i: docId }); const app = !!d && /^xb\/[a-z]+\/[0-9a-f]{24}\.(pdf|png|jpg|webp)$/.test(String(d.file_ref));   // multipart uploads from the apps
+  if (!app && (!d || !String(d.file_ref).startsWith('xbp:'))) return res.status(404).json({ success: false, message: 'No stored file.' });
+  const f = app ? path.join(require('../config').paths.storage, 'app', 'private', ...d.file_ref.split('/')) : path.join(DIR, path.basename(d.file_ref.slice(4))); if (!fs.existsSync(f)) return res.status(404).json({ success: false, message: 'File not found.' }); return res.sendFile(f);
 }
 
 module.exports = { onPayment, SYSTEM, toCustomer, toPartner, toAdmins, once, audit, PERMS, hasPerm, needPerm, afterShipmentCreated, buildPlan, consignmentNote, syncShipment, closeBookingStatus, raiseInvoice, invoiceForAcceptedQuote, balanceBlock, encrypt, decrypt, mask, logAccess, storeFile, signUrl, serveSigned };

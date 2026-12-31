@@ -76,8 +76,9 @@ test('bookings: load type, handling and offer codes; cancellations flow through'
   assert.ok(Number(await require('../../src/support/MetricSpecs')['bookings/domestic-freight'].FTL()) >= 1, 'FTL count (KPI definition)');
   assert.equal((await req('/admin/bookings/domestic-freight', { headers: { accept: 'text/html' } })).status, 200);
   assert.ok(Number(await require('../../src/support/DatasetMetrics').KPI['bookings/special-cargo']['Escort Needed']()) >= 1, 'escort KPI uses saved booking handling data');
-  assert.ok(Number(kpi(await html('/admin/crm/offers'), 'Redemptions (30d)').replace(/,/g, '')) >= 1);
-  assert.ok((await html('/admin/crm/offers')).includes('OFF' + u));
+  // CRM screens are a single-page module now (own tables, see crm.test.js): check the figure at its source and that the screen loads
+  assert.ok(Number((await require('../../src/support/DatasetMetrics').KPI['crm/offers']['Redemptions (30d)']()).replace(/,/g, '')) >= 1);
+  assert.match(await html('/admin/crm/offers'), /id="cr-root"/);
 
   // Legacy cancellation records still cancel an already-linked pending shipment.
   const sh = await models.Shipment.create({ number: `TRP-C${u}`, booking_id: rows[1].id, customer_id: c.id, service: 'Road Freight', origin: 'Douala', destination: 'Kribi', value: 50000, status: 'Pending' });
@@ -139,6 +140,6 @@ test('SMS campaigns send through the configured gateway and every attempt is log
   for (let i = 0; i < 40 && got.length < 2; i++) await sleep(100);
   gw.close(); delete process.env.SMS_GATEWAY_URL; delete process.env.SMS_GATEWAY_TOKEN;
   assert.equal(got.length, 2, 'audience limited to 2 recipients'); assert.equal(got[0].auth, 'Bearer tok123'); assert.ok(got[0].body.text.startsWith('Second wave http'), 'message carries a tracking link');
-  const page = await html('/admin/crm/channels');
-  assert.ok(Number(kpi(page, 'SMS Sent')) >= 2); assert.match(kpi(page, 'Delivery Rate'), /%$/);
+  const channels = require('../../src/support/DatasetMetrics').KPI['crm/channels'];
+  assert.ok(Number(await channels['SMS Sent']()) >= 2); assert.match(await channels['Delivery Rate'](), /%$/);
 });

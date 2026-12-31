@@ -173,7 +173,7 @@ test('9. security, dashboard and reports/exports', async () => {
 test('10. web portal screens render and web API requires login', async () => {
   for (const s of ['warehouse-dashboard', 'warehouse-registration', 'stock-receiving', 'warehouse-settings']) { const r = await fetch(`${base}/admin/smart-wms/${s}`, { redirect: 'manual' }); assert.ok([302, 200].includes(r.status)); }
   const r = await fetch(`${base}/admin/wms/api/meta`, { redirect: 'manual' }); assert.ok([302, 401].includes(r.status), 'unauthenticated web API is refused');
-  const { Portal } = { Portal: require('../../src/support/Portal') }; assert.equal(Object.keys(Portal.module('smart-wms').screens).length, 19);
+  const { Portal } = { Portal: require('../../src/support/Portal') }; assert.equal(Object.keys(Portal.module('smart-wms').screens).length, 20);
 });
 
 test('11. product image upload, per-field permissions, scheduled billing', async () => {

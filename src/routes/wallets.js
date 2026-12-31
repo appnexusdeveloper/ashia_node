@@ -23,6 +23,7 @@ r.get('/admin/payments/wallets', auth, view, async (req, res) => {
   const m = await Portal.module('payments'); const s = await Portal.screen('payments', 'wallets');
   res.render('screens/wallets', { module: 'payments', mod: m, slug: 'wallets', screen: s, dash: null, payment_mode: require('../support/PaymentMode').mode() });
 });
+r.get('/admin/wallets-api/transactions', auth, view, h((req) => W.testTransactions({ page: req.query.page, per: req.query.per_page })));
 r.get('/admin/wallets-api/list', auth, view, h((req) => W.list(req.query)));
 r.get('/admin/wallets-api/:type/:id', auth, view, typeOk, h(async (req) => { const o = await W.ownerRow(req.params.type, req.params.id); return { owner: o, wallet: W.view(await W.get(req.params.type, req.params.id)) }; }));
 r.get('/admin/wallets-api/:type/:id/transactions', auth, view, typeOk, h((req) => W.transactions(req.params.type, req.params.id, { page: req.query.page, per: req.query.per_page })));

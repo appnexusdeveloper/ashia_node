@@ -339,12 +339,12 @@ const SORT = { number: 'b.number', booking_date: S.DATE_SQL, customer: 'c.name',
 const BASE = 'FROM bookings b LEFT JOIN customers c ON c.id = b.customer_id LEFT JOIN users u ON u.id = b.created_by';
 const COLS = `b.id, b.number, b.booking_reference, b.customer_id, c.code customer_code, c.name customer_name, COALESCE(b.customer_type, 'Individual') customer_type, ${S.DATE_SQL} booking_date, ${S.TYPE_SQL} booking_type,
   b.cargo_category, b.origin pickup_location, b.destination, CASE WHEN b.service IN ('Project & Heavy Lift', 'Specialised & Hazardous', 'Bulk Cargo') THEN NULL ELSE b.weight_kg END total_weight, ${S.MODE_SQL} transport_mode, ${S.LABEL_SQL} service_label, b.amount quoted_amount, b.currency, b.payment_status, ${S.STATUS_SQL} status, b.approval_status, b.priority,
-  b.pickup_date, b.expected_delivery_date, COALESCE(u.name, CASE WHEN b.source = 'customer_app' OR b.created_by IS NULL THEN 'Customer / System' END) created_by_name, b.created_at`;
+  b.pickup_date, b.expected_delivery_date, b.move_type, COALESCE(u.name, CASE WHEN b.source = 'customer_app' OR b.created_by IS NULL THEN 'Customer / System' END) created_by_name, b.created_at`;
 S.list = async (qs = {}) => {
   const w = ['b.deleted_at IS NULL']; const r = {};
   if (qs.q) { r.q = like(qs.q); w.push('(LOWER(b.number) LIKE :q OR LOWER(c.name) LIKE :q OR LOWER(c.code) LIKE :q OR LOWER(b.booking_reference) LIKE :q)'); }
   const multi = (v, sql, key) => { const a = String(v).split(',').map((x) => x.trim()).filter(Boolean); if (!a.length) return; w.push(`${sql} IN (${a.map((x, i) => { r[key + i] = x; return ':' + key + i; }).join(',')})`); };
-  if (qs.booking_type) multi(qs.booking_type, S.TYPE_SQL, 'bt'); if (qs.status) multi(qs.status, S.STATUS_SQL, 'st');
+  if (qs.move_type) multi(qs.move_type, 'b.move_type', 'mt'); if (qs.booking_type) multi(qs.booking_type, S.TYPE_SQL, 'bt'); if (qs.status) multi(qs.status, S.STATUS_SQL, 'st');
   if (qs.approval_status) { r.as = qs.approval_status; w.push('b.approval_status = :as'); } if (qs.payment_status) { r.ps = qs.payment_status; w.push('b.payment_status = :ps'); }
   if (qs.category) { const m = { domestic: ['Domestic Freight'], international: ['International Freight'], special: ['Special Cargo', 'Heavy Transport'] }[qs.category]; if (m) multi(m.join(','), S.TYPE_SQL, 'cat'); }
   if (qs.customer_id) { r.cid = qs.customer_id; w.push('b.customer_id = :cid'); } if (qs.pending_approval) w.push("b.status = 'Pending Approval'");
@@ -449,7 +449,7 @@ S.get = async (id, c) => {
   const kind = kindOf(b.service); const curPrice = await one('SELECT total FROM booking_pricing WHERE booking_id = :id AND is_current = :c', { id, c: true });
   const docsAll = await allDocuments(id, b); const FSY = require('./FreightAdminSync');
   if (lq) b.quotation_status_text = FSY.quoteLabel(lq.status);
-  { const cs = FSY.customerStatus({ ...b, awaiting_transporter: (await FSY.awaitingTransporter([id])).has(Number(id)) }, lq); b.customer_status = cs.label; b.customer_status_key = cs.key; b.customer_status_text = cs.text; }
+  { const cs = FSY.customerStatus((await FSY.stageFlags([id]))(b), lq); b.customer_status = cs.label; b.customer_status_key = cs.key; b.customer_status_text = cs.text; }
   const qo = QUOTE_ONLY_SERVICES.includes(b.service);   // project / hazardous / bulk: the kg and package count are server-derived, so staff do not see them
   const autoFlow = await require('./AutoFlow').isAuto(id);
   const detail = {
@@ -477,6 +477,8 @@ S.get = async (id, c) => {
       return L[o.booking_status] || null; })(),   // separate from bookings.status
     approval_level: level, level2_required: level >= 2, ...(await (async () => { const g = await require('./Wallets').gate(id); return { payment_required: g.required, balance_due: g.balance_due, on_credit: g.on_credit, payment_gate_reason: g.blocked ? g.reason : null, payment_gate_enforced: require('./Wallets').enforced() }; })()),
   };
+  // the customer-facing stage on the admin page shows the current trip stage
+  if (detail.trip_stage && ['confirmed', 'in_transit', 'delivered'].includes(b.customer_status_key)) b.customer_status = detail.trip_stage;
   // 119/120: automatic road bookings have no review, approval, pricing or manual actions here (they are under "Admin override")
   if (autoFlow) for (const k of ['edit', 'review', 'requestInfo', 'override', 'sendForApproval', 'approve', 'reject', 'confirm', 'generateReference', 'createShipment', 'modify', 'cancel', 'close']) detail.actions[k] = false;
   // one wording for a delivered booking: the lifecycle status stays as is, the label shown to staff follows the trip
@@ -519,6 +521,7 @@ async function writeChildren(t, id, b) {
     if (ex) await run('UPDATE booking_addresses SET latitude=COALESCE(:la, latitude), longitude=COALESCE(:lo, longitude), geo_source=COALESCE(:gs, geo_source), name=:name, company=:co, phone=:ph, email=:em, country=:country, state=:state, city=:city, address=:addr, postal_code=:pc, scheduled_date=:sd, scheduled_time=:st, instructions=:ins, tax_id=:tax, port=:port, warehouse_id=:wh, updated_at=:at WHERE id=:eid', { ...v, eid: ex.id }, t);
     else await run('INSERT INTO booking_addresses (booking_id, type, name, company, phone, email, country, state, city, address, postal_code, scheduled_date, scheduled_time, instructions, tax_id, port, warehouse_id, latitude, longitude, geo_source, created_at, updated_at) VALUES (:id,:type,:name,:co,:ph,:em,:country,:state,:city,:addr,:pc,:sd,:st,:ins,:tax,:port,:wh,:la,:lo,:gs,:at,:at)', v, t);
   }
+  await require('./LocalMoves').setMoveType(id, t);
   const g = b.cargo || {}; const cv = { id, d: str(g.description), cat: str(g.category || b.cargo_category, 60), pk: Math.max(1, Math.round(num(g.packages, 1))), w: num(g.weight), wu: ['kg', 't', 'lb'].includes(g.weight_unit) ? g.weight_unit : 'kg', l: g.length === '' ? null : g.length ?? null, wd: g.width === '' ? null : g.width ?? null, h: g.height === '' ? null : g.height ?? null, du: ['cm', 'm', 'in'].includes(g.dim_unit) ? g.dim_unit : 'cm',
     vol: g.volume === '' ? null : g.volume ?? null, pack: str(g.packaging, 60), dv: num(g.declared_value), fr: !!bool(g.fragile), hz: !!bool(g.hazardous) || g.special_category === 'Hazardous Cargo', hc: str(g.hazard_class, 60), tmp: str(g.temperature, 60), lr: str(g.loading_requirements, 500), ur: str(g.unloading_requirements, 500),
     sc: str(g.special_category, 40), pr: !!bool(g.permit_required), rr: str(g.route_restrictions, 500), ins: !!bool(g.insurance_required), ex: g.extra ? JSON.stringify(g.extra) : null, at };
@@ -960,12 +963,18 @@ S.decideCancellation = async (id, decision, b, c) => {
 /** Finance confirms the refund was actually paid through the payment channel (no payment rows are invented here). */
 S.settleRefund = async (id, b, c) => {
   const user = needWrite(c); b = b || {}; if (!isApprover(user) && user.role !== 'finance_manager') throw err(403, 'Only finance or an approver can settle refunds.'); if (!String(b.reference || '').trim()) throw err(422, 'Enter the refund transaction reference.', { reference: 'Reference is required.' });
+  // the refund is in the booking's currency, the wallet may not be: check the rate exists before anything is marked refunded
+  const bkCur = String(((await one('SELECT currency FROM bookings WHERE id = :id', { id })) || {}).currency || '').toUpperCase();
+  const owner = (await one('SELECT customer_id FROM bookings WHERE id = :id', { id })) || {};
+  const walCur = owner.customer_id ? String((await require('./Wallets').get('customer', owner.customer_id)).currency || 'XAF').toUpperCase() : 'XAF';
+  const wal = require('../support/PaymentMode').mode() === 'test' || (b.to_wallet === true || b.to_wallet === 'true') || (await rows("SELECT p.id FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.booking_id = :id AND p.method = 'Wallet' AND p.status = 'Success'", { id })).length > 0;
+  if (wal && bkCur && bkCur !== walCur) await require('./Currencies').convert(1, bkCur, walCur);
   return sq.transaction(async (t) => { const x = await one("SELECT * FROM booking_cancellations WHERE booking_id = :id AND status = 'Approved' AND refund_status = 'Review Required' ORDER BY id DESC", { id }, t); if (!x) throw err(404, 'No refund awaiting settlement for this booking.');
     await run("UPDATE booking_cancellations SET refund_status='Refunded', refund_reference=:r, updated_at=:at WHERE id=:id", { r: String(b.reference).slice(0, 80), at: now(), id: x.id }, t); await run("UPDATE bookings SET payment_status='Refunded', updated_at=:at WHERE id=:id", { at: now(), id }, t);
     await hist(t, id, c, { kind: 'status', action: 'Refund settled', remarks: `${x.refund_amount} (ref ${b.reference})` }); return { id, refund_status: 'Refunded', _refund: num(x.refund_amount), _customer: (await mustBook(id, t)).customer_id }; }).then(async (r) => {
-    const wal = (b.to_wallet === true || b.to_wallet === 'true') || (await rows("SELECT p.id FROM payments p JOIN invoices i ON i.id = p.invoice_id WHERE i.booking_id = :id AND p.method = 'Wallet' AND p.status = 'Success'", { id })).length > 0;
     const out = { id: r.id, refund_status: r.refund_status };
-    if (wal && r._refund > 0) { const w = await require('./Wallets').move('customer', r._customer, 'credit', r._refund, { bookingId: id, source: 'refund', reference: String(b.reference).slice(0, 80), actor: { id: user.id, name: user.name, role: user.role }, note: 'Refund of cancelled booking' }); out.wallet_credited = r._refund; out.wallet_balance = w.wallet.balance; }
+    if (wal && r._refund > 0) { const credit = bkCur && bkCur !== walCur ? await require('./Wallets').refundValue('customer', r._customer, id, r._refund, bkCur, walCur) : r._refund;
+      const w = await require('./Wallets').move('customer', r._customer, 'credit', credit, { bookingId: id, source: 'refund', original: credit !== r._refund ? { amount: r._refund, currency: bkCur } : null, reference: String(b.reference).slice(0, 80), actor: { id: user.id, name: user.name, role: user.role }, note: `Refund of cancelled booking${credit !== r._refund ? ` (converted ${r._refund} ${bkCur} to ${walCur})` : ''}` }); out.wallet_credited = credit; out.wallet_balance = w.wallet.balance; }
     return out;
   });
 };

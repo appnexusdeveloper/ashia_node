@@ -81,7 +81,7 @@ async function estimate(raw, opt = {}) {
   if (!(km > 0)) return finish(o, POR('The road distance for this lane is not available yet.', { currency, route, chargeable_weight_kg: chargeable }), opt);
 
   // ── 2. vehicle class (smallest that fits; several vehicles if the biggest is not enough)
-  const classes = (await q('SELECT * FROM rp_vehicle_classes WHERE country=:c AND active=:a ORDER BY capacity_kg', { c: o.country, a: true }));
+  const classes = (await q('SELECT * FROM rp_vehicle_classes WHERE country=:c AND active=:a ORDER BY capacity_kg', { c: o.country, a: true })).filter((c) => !c.local_only || Number(c.local_only) === 0);
   if (!classes.length) return finish(o, POR('No vehicle classes are configured.', { currency, route }), opt);
   const fits = (c) => o.weight_kg <= Number(c.capacity_kg) && (!volume || volume <= Number(c.capacity_m3)) && (!longest || longest <= Number(c.max_length_m));
   let vc = classes.find(fits); let qty = 1;
@@ -272,6 +272,7 @@ async function saveBookingExtras(tx, bookingId, snap) {
     if (a.state) await sequelize.query("UPDATE booking_addresses SET state=:c WHERE booking_id=:b AND type=:t AND (state IS NULL OR state='')", { transaction: tx, replacements: { ...rep, c: a.state } });
     if (a.lat != null && a.lng != null && Number.isFinite(Number(a.lat)) && Number.isFinite(Number(a.lng))) await sequelize.query("UPDATE booking_addresses SET latitude=:la, longitude=:lo, geo_source='device' WHERE booking_id=:b AND type=:t AND (latitude IS NULL OR longitude IS NULL)", { transaction: tx, replacements: { ...rep, la: Number(a.lat), lo: Number(a.lng) } });
   }
+  await require('./LocalMoves').setMoveType(bookingId, tx);
   // The vehicle class ASHIA priced with is the booking's required vehicle (the customer does not choose one).
   const vc = o.vehicle; if (vc && vc.name) {
     const vt = `${vc.name}${vc.quantity > 1 ? ` x ${vc.quantity}` : ''}`.slice(0, 60); const lt = o.load_type === 'ltl' ? 'LTL' : 'FTL';

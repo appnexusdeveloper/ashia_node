@@ -110,7 +110,8 @@ async function applyQuotePrice(quotation, t, anyBooking) {
 /** Booking history entry written by the system / customer (staff actions go through BookingOps.hist). */
 async function logEvent(bookingId, action, remarks, actor, t) {
   const b = await one('SELECT status FROM bookings WHERE id=:i', { i: bookingId }, t); if (!b) return;
-  await run("INSERT INTO booking_status_history (booking_id, kind, from_status, to_status, action, remarks, performed_by, user_name, user_role, created_at) VALUES (:b,:k,:s,:s,:a,:r,:u,:un,:ur,:t)",
+  await run("INSERT INTO booking_status_history (booking_id, kind, from_status, to_status, action, remarks, performed_by, user_name, user_role, created_at) VALUES (:b,:k,:s,:s,:a,:r,(SELECT id FROM users WHERE id = :u),:un,:ur,:t)",   // app customers have no users row: keep the name/role, not an id that breaks the FK
+   
     { b: bookingId, k: (actor && actor.kind) || 'event', s: b.status, a: action, r: remarks ? String(remarks).slice(0, 500) : null, u: (actor && actor.id) || null, un: (actor && actor.name) || 'System', ur: (actor && actor.role) || 'system', t: new Date() }, t);
 }
 
@@ -167,6 +168,8 @@ const STEPS = {
   awaiting_payment: ['Awaiting payment', 'Quote accepted. Pay now to move your booking forward.'],
   approved: ['Approved', 'Booking approved. Pay the invoice to confirm it.'],
   paid: ['Paid — awaiting approval', 'Payment received. Your booking is waiting for the required approval.'],
+  awaiting_quotations: ['Waiting for quotations', 'Transporters have been asked for quotations. They will appear here as they arrive.'],
+  quotations_received: ['Quotations received', 'Quotations received. Choose the transporter you want.'],
   awaiting_transporter: ['Waiting for transporter to confirm', 'You can pay as soon as your transporter confirms.'],
   confirmed: ['Confirmed', 'Booking confirmed.'],
   in_transit: ['In transit', 'Your shipment is on its way.'],
@@ -186,6 +189,17 @@ async function awaitingTransporter(ids) {
 async function assertTransporterConfirmed(bookingId) {
   if ((await awaitingTransporter([bookingId])).size) throw Object.assign(new Error('The transporter has not confirmed this booking yet.'), { status: 409, code: 'TRANSPORTER_NOT_CONFIRMED' });
 }
+/** Returns a function adding to a booking row what customerStatus needs: whether transporters are bidding and whether the chosen one has confirmed. */
+async function stageFlags(ids) {
+  const list = ids.map(Number).filter(Boolean); const waiting = await awaitingTransporter(list); const bids = new Map();
+  if (list.length) for (const x of await sequelize.query(`SELECT b.booking_id, (SELECT COUNT(*) FROM smart_quotations sq WHERE sq.bid_id = b.id AND sq.status IN ('SUBMITTED','UNDER_REVIEW','SHORTLISTED')) quotes FROM transporter_bids b WHERE b.status = 'BID_OPEN' AND b.booking_id IN (${list.join(',')})`, { type: 'SELECT' })) bids.set(Number(x.booking_id), Number(x.quotes) > 0 ? 'quotations_received' : 'awaiting_quotations');
+  // bookings.status can stay 'Confirmed' while the truck is moving: the trip (TripControl) says where it really is
+  const trips = new Map();
+  if (list.length) for (const x of await sequelize.query(`SELECT booking_id FROM booking_offers WHERE booking_id IN (${list.join(',')}) AND booking_status IN ('DRIVER_ASSIGNED','PICKED_UP','IN_TRANSIT','DELIVERED','COMPLETED')`, { type: 'SELECT' })) {
+    try { const s = (await require('./TripControl').stageOf(x.booking_id)).stage; const k = s === 'completed' ? 'completed' : s === 'delivered' ? 'delivered' : ['loaded', 'in_transit', 'at_delivery', 'unloading'].includes(s) ? 'in_transit' : null; if (k) trips.set(Number(x.booking_id), k); } catch (e) { /* booking status decides */ }
+  }
+  return (b) => ({ ...b, awaiting_transporter: waiting.has(Number(b.id)), bid_stage: bids.get(Number(b.id)) || null, trip_key: trips.get(Number(b.id)) || null });
+}
 /** `b.awaiting_transporter` (from awaitingTransporter) holds payment back. */
 function customerStatus(b, quote) {
   const st = b.status === 'Submitted' ? 'Pending' : b.status;   // admin "Submitted" and the customer-side "Pending" are the same moment
@@ -202,8 +216,9 @@ function customerStatus(b, quote) {
     if (quote) return 'quote_under_review';
     return st === 'Under Review' ? 'quote_under_review' : 'submitted';
   })();
-  const shown = b.awaiting_transporter && (key === 'awaiting_payment' || key === 'approved') ? 'awaiting_transporter' : key;
-  return { key: shown, label: STEPS[shown][0], text: STEPS[shown][1] };
+  const shown = b.awaiting_transporter && (key === 'awaiting_payment' || key === 'approved') ? 'awaiting_transporter' : (b.bid_stage && (key === 'submitted' || key === 'quote_under_review') ? b.bid_stage : key);
+  const now = b.trip_key && ['confirmed', 'paid', 'in_transit', 'delivered'].includes(shown) ? b.trip_key : shown;
+  return { key: now, label: STEPS[now][0], text: STEPS[now][1] };
 }
 /** Fields every customer booking endpoint adds. `quote` = latest quotation row (or null). */
 function stageFields(b, quote) {
@@ -266,4 +281,4 @@ async function fillInvoice(invoiceId, t) {
 }
 
 module.exports = {
-  STEPS, fillInvoice, infoRequestFields, syncDetails, ensureRecords, applyQuotePrice, raiseInvoiceIfReady, raiseInvoiceForPriced, customerStatus, awaitingTransporter, assertTransporterConfirmed, stageFields, customerTimeline, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };
+  STEPS, fillInvoice, infoRequestFields, syncDetails, ensureRecords, applyQuotePrice, raiseInvoiceIfReady, raiseInvoiceForPriced, customerStatus, awaitingTransporter, stageFlags, assertTransporterConfirmed, stageFields, customerTimeline, logEvent, defaultVatRate, quoteLabel, STEPS, isFreight };

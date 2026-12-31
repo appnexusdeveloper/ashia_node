@@ -68,11 +68,11 @@ test('A5-A8: generic booking endpoints share one stage, plane icon, creation eve
 
 test('A9: quote accepted -> Awaiting payment on every endpoint', async () => {
   const d = (await staff('GET', `/${bk.id}`)).d; quote = { id: d.booking.quotation_id };
-  assert.equal((await admin(`/admin/quotes/${quote.id}/price`, { base: 300000, fuel: 20000, handling: 10000, vat_rate: 0 })).status, 200);
+  assert.equal((await admin(`/admin/quotes/${quote.id}/price`, { base: 300, fuel: 20, handling: 10, vat_rate: 0 })).status, 200);
   assert.equal((await api('GET', `/customer/bookings/${bk.id}`, { tok: A })).body.data.customer_status, 'Quoted');
   assert.equal((await api('POST', `/quotes/${quote.id}/accept`, { tok: A, body: {} })).status, 200);
   const det = (await api('GET', `/customer/bookings/${bk.id}`, { tok: A })).body.data;
-  assert.equal(det.customer_status, 'Awaiting payment'); assert.equal(det.payment_required, true); assert.equal(det.balance_due, 330000);
+  assert.equal(det.customer_status, 'Awaiting payment'); assert.equal(det.payment_required, true); assert.equal(det.balance_due, 330); assert.equal(det.currency, 'USD');
   assert.equal((await api('GET', '/customer/bookings', { tok: A })).body.data.items.find((x) => x.id === bk.id).customer_status, 'Awaiting payment');
   assert.equal((await staff('GET', `/${bk.id}`)).d.booking.customer_status, 'Awaiting payment');
 });
@@ -98,11 +98,13 @@ test('B1: wallet - balance, ledger, admin credit/debit, test top-up, pay from wa
   assert.equal((await api('GET', '/payments/methods')).body.data.find((x) => x.id === 'wallet').is_enabled, false);
   // pay: booking must be approved for an invoice to exist
   await models.sequelize.query("UPDATE bookings SET status='Approved' WHERE id=:i", { replacements: { i: bk.id } });
-  let p = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'wallet', amount: 100000 } }); assert.equal(p.status, 201, JSON.stringify(p.body)); assert.equal(p.body.data.status, 'succeeded'); assert.equal(p.body.data.wallet_balance, 400000);
-  const det = (await api('GET', `/customer/bookings/${bk.id}`, { tok: A })).body.data; assert.equal(det.payment_status, 'partially_paid'); assert.equal(det.balance_due, 230000);
-  p = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'wallet' } }); assert.equal(p.status, 201); assert.equal(p.body.data.wallet_balance, 170000);
+  let p = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'wallet', amount: 100 } }); assert.equal(p.status, 201, JSON.stringify(p.body)); assert.equal(p.body.data.status, 'succeeded');
+  const toXaf = (usd) => require('../../src/services/Currencies').convert(usd, 'USD', 'XAF'); const part = await toXaf(100); const rest = await toXaf(230);
+  assert.equal(p.body.data.wallet_balance, 500000 - part, 'USD amount converted before debiting the XAF wallet');
+  const det = (await api('GET', `/customer/bookings/${bk.id}`, { tok: A })).body.data; assert.equal(det.payment_status, 'PARTIALLY_PAID'); assert.equal(det.balance_due, 230);
+  p = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'wallet' } }); assert.equal(p.status, 201); assert.equal(p.body.data.wallet_balance, 500000 - part - rest);
   assert.equal((await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'wallet' } })).status, 409, 'already paid');
-  const done = (await api('GET', `/customer/bookings/${bk.id}`, { tok: A })).body.data; assert.equal(done.payment_status, 'paid'); assert.equal(done.balance_due, 0); assert.equal(done.payments.some((x) => x.method === 'Wallet'), true);
+  const done = (await api('GET', `/customer/bookings/${bk.id}`, { tok: A })).body.data; assert.equal(done.payment_status, 'FULLY_PAID'); assert.equal(done.balance_due, 0); assert.equal(done.payments.some((x) => x.method === 'Wallet'), true);
   assert.ok((await staff('GET', `/${bk.id}`)).d.history.some((h) => h.action === 'Wallet payment'));
   const low = await api('POST', '/payments/intents', { tok: A, body: { booking_id: bk.id, method: 'wallet', amount: 1 } }); assert.equal(low.status, 409);
   assert.equal((await wadmin('GET', '/admin/wallets-api/list?search=freight')).d.items.some((x) => x.owner_type === 'customer' && x.owner_id === Number(custId)), true);
@@ -115,19 +117,24 @@ test('B1: payment gate blocks approve / shipment until paid or on credit', async
   let r = await api('POST', '/customer/freight/bookings', { tok: A, body: { ...air(), cargo_description: 'Gate test cargo' } }); assert.equal(r.status, 201, JSON.stringify(r.body)); const b2 = r.body.data;
   await models.sequelize.query("UPDATE bookings SET amount=50000, status='Pending Approval' WHERE id=:i", { replacements: { i: b2.id } });
   let g = await G.gate(b2.id); assert.equal(g.blocked, true); assert.equal(g.balance_due, 50000);
-  const a1 = await staff('POST', `/${b2.id}/approve`, { remarks: 'ok' }); assert.equal(a1.s, 409, JSON.stringify(a1.j)); assert.match(a1.j.message, /Payment required/);
+  // approval is not payment-gated without an accepted offer (it only sends the booking out); confirming and creating the shipment are
+  assert.notEqual((await staff('POST', `/${b2.id}/approve`, { remarks: 'ok' })).s, 409);
+  const a1 = await staff('POST', `/${b2.id}/confirm`, { remarks: 'ok' }); assert.equal(a1.s, 409, JSON.stringify(a1.j)); assert.match(a1.j.message, /Payment required/);
+  const s1 = await staff('POST', `/${b2.id}/shipment`, {}); assert.equal(s1.s, 409, JSON.stringify(s1.j)); assert.match(s1.j.message, /Payment required/);
   assert.equal((await staff('GET', `/${b2.id}`)).d.payment_gate_reason !== null, true);
   assert.equal((await staff('POST', `/${b2.id}/on-credit`, {})).s, 422, 'reason required');
   const oc = await staff('POST', `/${b2.id}/on-credit`, { reason: 'Trusted account' }); assert.equal(oc.s, 200, JSON.stringify(oc.j));
   assert.equal((await G.gate(b2.id)).blocked, false); assert.ok((await staff('GET', `/${b2.id}`)).d.history.some((h) => h.action === 'Marked on credit'));
-  assert.notEqual((await staff('POST', `/${b2.id}/approve`, { remarks: 'ok' })).s, 409, 'no longer blocked by payment');
+  assert.notEqual((await staff('POST', `/${b2.id}/confirm`, { remarks: 'ok' })).s, 409, 'no longer blocked by payment');
   process.env.ENFORCE_PAYMENT_GATE = '0'; await models.sequelize.query('UPDATE bookings SET on_credit=:f WHERE id=:i', { replacements: { f: false, i: b2.id } });
   assert.equal((await G.gate(b2.id)).blocked, false, 'gate can be switched off with ENFORCE_PAYMENT_GATE=0');
 });
 
 test('B1: partner wallet, payout credit, refund to wallet', async () => {
   const reg = await api('POST', '/auth/register', { body: { name: `Partner ${stamp}`, phone: `+23767${stamp}9`, email: `pw${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'transporter' } }); assert.equal(reg.status, 201, JSON.stringify(reg.body)); tp = reg.body.data.access_token;
-  const pw = await api('GET', '/partner/wallet', { tok: tp }); assert.equal(pw.status, 200); assert.equal(pw.body.data.owner_type, 'partner'); const pid = pw.body.data.owner_id;
+  assert.equal((await api('GET', '/partner/wallet', { tok: tp })).status, 403, 'locked until KYC approval and activation');
+  await models.sequelize.query("UPDATE transporters SET status='Active', kyc_status='Approved', onboarding_status='Approved' WHERE user_id=:u", { replacements: { u: reg.body.data.user.id } });
+  const pw = await api('GET', '/partner/wallet', { tok: tp }); assert.equal(pw.status, 200, JSON.stringify(pw.body)); assert.equal(pw.body.data.owner_type, 'partner'); const pid = pw.body.data.owner_id;
   assert.equal((await api('GET', '/partner/wallet/transactions', { tok: tp })).status, 200);
   const indiv = (await api('POST', '/auth/register', { body: { name: `Indiv ${stamp}`, phone: `+23766${stamp}8`, email: `iv${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'individual' } })).body.data.access_token;
   assert.equal((await api('GET', '/partner/wallet', { tok: indiv })).status, 403, 'an individual customer is not a partner');
@@ -135,8 +142,8 @@ test('B1: partner wallet, payout credit, refund to wallet', async () => {
   const Wl = require('../../src/services/Wallets'); const e = await Wl.move('partner', pid, 'credit', 5000, { source: 'payout', reference: 'TPY-1' }); assert.equal(e.wallet.balance, 30000);
   // refund settled to the customer wallet when the booking was paid from it
   const before = (await Wl.get('customer', custId)).balance;
-  await models.sequelize.query("INSERT INTO booking_cancellations (booking_id, request_no, status, reason, refund_eligible, charge_pct, charge_amount, paid_amount, refund_amount, refund_status, created_at, updated_at) VALUES (:b,'CXL-T1','Approved','test',1,0,0,330000,330000,'Review Required',:n,:n)", { replacements: { b: bk.id, n: new Date() } });
-  const rf = await staff('POST', `/${bk.id}/cancellation/refund`, { reference: 'RF-1' }); assert.equal(rf.s, 200, JSON.stringify(rf.j)); assert.equal(Number((await Wl.get('customer', custId)).balance), Number(before) + 330000);
+  await models.sequelize.query("INSERT INTO booking_cancellations (booking_id, request_no, status, reason, refund_eligible, charge_pct, charge_amount, paid_amount, refund_amount, refund_status, created_at, updated_at) VALUES (:b,'CXL-T1','Approved','test',1,0,0,330,330,'Review Required',:n,:n)", { replacements: { b: bk.id, n: new Date() } });
+  const rf = await staff('POST', `/${bk.id}/cancellation/refund`, { reference: 'RF-1' }); assert.equal(rf.s, 200, JSON.stringify(rf.j)); assert.equal(Number((await Wl.get('customer', custId)).balance), Number(before) + await require('../../src/services/Currencies').convert(330, 'USD', 'XAF'), 'a USD refund is credited to the XAF wallet in XAF');
 });
 
 test('gate on by default: accept -> invoice exists -> approve blocked -> pay from wallet -> approve allowed', async () => {
@@ -144,16 +151,16 @@ test('gate on by default: accept -> invoice exists -> approve blocked -> pay fro
   const G = require('../../src/services/Wallets');
   let r = await api('POST', '/customer/freight/bookings', { tok: A, body: { ...air(), cargo_description: 'Flow gate cargo' } }); assert.equal(r.status, 201, JSON.stringify(r.body)); const b3 = r.body.data;
   const qid = (await staff('GET', `/${b3.id}`)).d.booking.quotation_id;
-  assert.equal((await admin(`/admin/quotes/${qid}/price`, { base: 100000, vat_rate: 0 })).status, 200);
+  assert.equal((await admin(`/admin/quotes/${qid}/price`, { base: 100, vat_rate: 0 })).status, 200);
   assert.equal((await api('POST', `/quotes/${qid}/accept`, { tok: A, body: {} })).status, 200);
-  const inv = await models.sequelize.query('SELECT id, amount FROM invoices WHERE booking_id=:b', { replacements: { b: b3.id }, type: 'SELECT' }); assert.equal(inv.length, 1, 'invoice raised when the quote is accepted'); assert.equal(Number(inv[0].amount), 100000);
+  const inv = await models.sequelize.query('SELECT id, amount FROM invoices WHERE booking_id=:b', { replacements: { b: b3.id }, type: 'SELECT' }); assert.equal(inv.length, 1, 'invoice raised when the quote is accepted'); assert.equal(Number(inv[0].amount), 100);
   await models.sequelize.query("UPDATE bookings SET status='Pending Approval' WHERE id=:i", { replacements: { i: b3.id } });
-  assert.equal((await staff('POST', `/${b3.id}/approve`, { remarks: 'ok' })).s, 409);
+  const blocked = await staff('POST', `/${b3.id}/confirm`, { remarks: 'ok' }); assert.equal(blocked.s, 409, JSON.stringify(blocked.j)); assert.match(blocked.j.message, /Payment required/);
   assert.equal((await G.gate(b3.id)).blocked, true);
   const cid = (await models.sequelize.query('SELECT customer_id FROM bookings WHERE id=:i', { replacements: { i: b3.id }, type: 'SELECT' }))[0].customer_id;
   await wadmin('POST', `/admin/wallets/customer/${cid}/credit`, { amount: 200000, reason: 'Test money' });
   const p = await api('POST', '/payments/intents', { tok: A, body: { booking_id: b3.id, method: 'wallet' } }); assert.equal(p.status, 201, JSON.stringify(p.body));
-  assert.equal((await G.gate(b3.id)).blocked, false); assert.notEqual((await staff('POST', `/${b3.id}/approve`, { remarks: 'ok' })).s, 409);
+  assert.equal((await G.gate(b3.id)).blocked, false); assert.notEqual((await staff('POST', `/${b3.id}/confirm`, { remarks: 'ok' })).s, 409);
   process.env.ENFORCE_PAYMENT_GATE = '0'; setMode('live');
 });
 

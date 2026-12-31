@@ -15,15 +15,18 @@ test.before(async () => {
   server = app.listen(0); await new Promise((r) => server.once('listening', r)); base = `http://127.0.0.1:${server.address().port}`;
   const r = await api('POST', '/partner/register', { token: null, body: { name: `DT ${stamp}`, phone: `+23768${stamp}1`, email: `dt${stamp}@example.com`, password: 'Passw0rd!x', account_type: 'transporter', country: 'cm' } });
   assert.equal(r.status, 201, JSON.stringify(r.body)); T = r.body.data.access_token || r.body.data.token;
+  // Item 72: fleet, drivers, depots and dashboard are locked until the transporter is Active with KYC + onboarding approved (done in the back-office).
+  const me = await api('GET', '/partner/profile'); assert.equal(me.status, 200, JSON.stringify(me.body));
+  await models.sequelize.query("UPDATE transporters SET status='Active', onboarding_status='Approved', kyc_status='Approved' WHERE id=:i", { replacements: { i: me.body.data.id } });
 });
 test.after(async () => { server.close(); await models.sequelize.close(); });
 
 test('driver_type: validate, store, default, list, and lock against the Driver app', async () => {
-  const bad = await api('POST', '/partner/drivers', { body: { name: 'Bad Type', phone: `+23768${stamp}2`, licence_category: 'C', licence_expiry: '2031-01-01', licence: 'L1', licence_category: 'C', licence_expiry: '2031-01-01', driver_type: 'boss' } });
+  const bad = await api('POST', '/partner/drivers', { body: { name: 'Bad Type', phone: `+23768${stamp}2`, licence_category: 'C', licence_expiry: '2031-01-01', licence: `L1-DT${stamp}`, licence_category: 'C', licence_expiry: '2031-01-01', driver_type: 'boss' } });
   assert.equal(bad.status, 422); assert.ok(bad.body.error.field_errors.driver_type);
-  const a = await api('POST', '/partner/drivers', { body: { name: 'Owner Op', phone: `+23768${stamp}3`, licence_category: 'C', licence: 'L2', licence_category: 'C', licence_expiry: '2031-01-01', driver_type: 'owner_operator' } });
+  const a = await api('POST', '/partner/drivers', { body: { name: 'Owner Op', phone: `+23768${stamp}3`, licence_category: 'C', licence: `L2-DT${stamp}`, licence_category: 'C', licence_expiry: '2031-01-01', driver_type: 'owner_operator' } });
   assert.equal(a.status, 201, JSON.stringify(a.body)); assert.equal(a.body.data.driver_type, 'owner_operator');
-  const d = await api('POST', '/partner/drivers', { body: { name: 'Default', phone: `+23768${stamp}4`, licence_category: 'C', licence_expiry: '2031-01-01', licence: 'L3', licence_category: 'C', licence_expiry: '2031-01-01' } });
+  const d = await api('POST', '/partner/drivers', { body: { name: 'Default', phone: `+23768${stamp}4`, licence_category: 'C', licence_expiry: '2031-01-01', licence: `L3-DT${stamp}`, licence_category: 'C', licence_expiry: '2031-01-01' } });
   assert.equal(d.status, 201); assert.equal(d.body.data.driver_type, 'partner');
   const show = await api('GET', `/partner/drivers/${a.body.data.id}`); assert.equal(show.body.data.driver_type, 'owner_operator');
   // admin profile shows what the app entered: employment type, country (from the transporter), joined date
@@ -56,6 +59,9 @@ test('rules by type, verification queue, push-ready decisions and activation', a
   // activation: driver ID + registered phone -> OTP, invite becomes active
   const inv = await api('POST', `/partner/drivers/${oo.body.data.id}/invite`, { body: {} }); assert.equal(inv.status, 201);
   const act = await api('POST', '/driver/auth/activate/verify-details', { token: null, body: { driver_id: oo.body.data.code, phone: `+23768${stamp}8` } }); assert.equal(act.status, 200, JSON.stringify(act.body)); assert.equal(act.body.data.otp_sent, true);
+  assert.equal((await api('GET', `/partner/drivers/${oo.body.data.id}`)).body.data.invite_status, 'pending', 'not activated before the code is verified');
+  const otp = await api('POST', '/driver/auth/otp/verify', { token: null, body: { login: `+23768${stamp}8`, otp: act.body.data.debug_otp } }); assert.equal(otp.status, 200, JSON.stringify(otp.body));
+  await api('GET', '/driver/profile', { token: otp.body.data.access_token });   // the driver is linked to the account on the first signed-in call
   const after = await api('GET', `/partner/drivers/${oo.body.data.id}`); assert.equal(after.body.data.invite_status, 'active');
   const wrong = await api('POST', '/driver/auth/activate/verify-details', { token: null, body: { driver_id: co.body.data.code, phone: '+237600000000' } }); assert.equal(wrong.status, 404);
 });
@@ -92,15 +98,15 @@ test('fleet map: positions, depots, geofence events, load coordinates', async ()
   const upd = await api('PUT', `/partner/depots/${dep.body.data.id}`, { body: { radius_m: 400 } }); assert.equal(upd.body.data.radius_m, 400); assert.equal(upd.body.data.name, 'Douala Depot');
   assert.equal((await api('GET', '/partner/depots')).body.data.length, 1);
   const veh = await models.Vehicle.create({ plate: `LT-${stamp}-GEO`, type: 'Truck', transporter_id: tid, status: 'Available' });
-  const drv = await models.Driver.create({ code: `DRV-G${stamp}`, name: 'Geo Driver', phone: `+23767${stamp}1`, licence: 'LG', status: 'Available', transporter_id: tid, vehicle_id: veh.id });
+  const drv = await models.Driver.create({ code: `DRV-G${stamp}`, name: 'Geo Driver', phone: `+23767${stamp}1`, licence: `LG-DT${stamp}`, status: 'Available', transporter_id: tid, vehicle_id: veh.id });
   const none = await api('GET', '/partner/fleet/positions'); const v0 = none.body.data.find((x) => x.vehicle_id === veh.id); assert.equal(v0.state, 'offline'); assert.equal(v0.lat, null); assert.equal(v0.driver.name, 'Geo Driver');
   const ping = (lat, lng, speed) => models.DriverRecord.create({ driver_id: drv.id, kind: 'location', status: 'ping', data: { lat, lng, speed } });
   await ping(4.0512, 9.7680, 0); await new Promise((r) => setTimeout(r, 400));
-  let ev = await api('GET', '/partner/geofence-events'); assert.equal(ev.body.data.items[0].event, 'enter'); assert.equal(ev.body.data.items[0].depot_id, dep.body.data.id); assert.equal(ev.body.data.items[0].vehicle_id, veh.id);
+  let ev = await api('GET', '/partner/geofence-events'); assert.equal(ev.body.data.items[0].event, 'entered'); assert.equal(ev.body.data.items[0].depot_id, dep.body.data.id); assert.equal(ev.body.data.items[0].vehicle_id, veh.id);
   const pos = (await api('GET', '/partner/fleet/positions')).body.data.find((x) => x.vehicle_id === veh.id); assert.equal(pos.state, 'idle'); assert.equal(Math.round(pos.lat * 1e4), 40512);
   await ping(4.0512, 9.7681, 0); await new Promise((r) => setTimeout(r, 300)); assert.equal((await api('GET', '/partner/geofence-events')).body.data.meta.total, 1, 'no duplicate enter');
   await ping(4.10, 9.80, 45); await new Promise((r) => setTimeout(r, 400));
-  ev = await api('GET', '/partner/geofence-events'); assert.equal(ev.body.data.items[0].event, 'exit'); assert.equal(ev.body.data.meta.total, 2);
+  ev = await api('GET', '/partner/geofence-events'); assert.equal(ev.body.data.items[0].event, 'left'); assert.equal(ev.body.data.meta.total, 2);
   assert.equal((await api('GET', '/partner/fleet/positions')).body.data.find((x) => x.vehicle_id === veh.id).state, 'moving');
   const notes = await models.PartnerRecord.findAll({ where: { transporter_id: tid, kind: 'notification' } }); assert.ok(notes.some((n) => JSON.stringify(n.data).includes('"type":"geofence"') && JSON.stringify(n.data).includes(`"depot_id":"${dep.body.data.id}"`)));
   assert.equal((await api('DELETE', `/partner/depots/${dep.body.data.id}`)).status, 200); assert.equal((await api('GET', `/partner/depots/${dep.body.data.id}`)).status, 404);

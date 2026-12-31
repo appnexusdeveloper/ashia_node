@@ -76,6 +76,7 @@ async function resolveSide(customerId, { lat, lng, addressId }, keys) {
 /** Store a point on booking_addresses (Pickup / Delivery) for a booking. */
 async function saveBookingPoint(bookingId, type, pt, t, tx) {
   if (!pt) return; await ex('UPDATE booking_addresses SET latitude=:la, longitude=:lo, geo_source=:s, updated_at=:t WHERE booking_id=:b AND type=:ty', { la: pt.lat, lo: pt.lng, s: pt.source || 'device', t: t || new Date(), b: bookingId, ty: type });
+  await require('./LocalMoves').setMoveType(bookingId, tx);
 }
 
 /** Points of a booking: { pickup_point, delivery_point } from its Pickup/Delivery address rows (null when unknown). */

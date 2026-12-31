@@ -11,15 +11,17 @@ const q = (sql, r = {}, t) => sequelize.query(sql, { replacements: r, type: 'SEL
 const tariffClass = (kg) => Object.keys(LEGACY).find((k) => LEGACY[k][1] >= kg) || 'extra_heavy';
 const lower = (v) => String(v || '').trim().toLowerCase();
 
-const view = (c) => ({ id: c.code, code: c.code, name: c.name, capacity_tonnes: Number(c.capacity_kg) / 1000, volume_m3: c.capacity_m3 == null ? null : Number(c.capacity_m3), image_url: c.image_url || null, sort_order: Number(c.sort_order || 0) });
+const on = (v) => v === true || v === 1 || v === '1' || v === 't';
+const view = (c) => ({ local_suitable: on(c.local_suitable), id: c.code, code: c.code, name: c.name, capacity_tonnes: Number(c.capacity_kg) / 1000, volume_m3: c.capacity_m3 == null ? null : Number(c.capacity_m3), image_url: c.image_url || null, sort_order: Number(c.sort_order || 0) });
 
 async function rows(t) { return q('SELECT * FROM rp_vehicle_classes WHERE active = :a ORDER BY sort_order, capacity_kg, id', { a: true }, t); }
 
 /** Active classes, optionally for one country (all of them when that country has none). */
-async function list(country) {
-  const all = await rows();
-  const local = all.filter((c) => lower(c.country) === lower(country));
-  return (country && local.length ? local : all).map(view);
+async function list(country, { local = false } = {}) {
+  const all = (await rows()).filter((c) => local || !on(c.local_only));   // a local move lists its own vehicles first; larger ones stay available
+  const inCountry = all.filter((c) => lower(c.country) === lower(country));
+  const out = (country && inCountry.length ? inCountry : all).map(view);
+  return local ? out.sort((a, b) => Number(b.local_suitable) - Number(a.local_suitable)) : out;
 }
 
 /** An active class by code (or a legacy id); null when unknown. */

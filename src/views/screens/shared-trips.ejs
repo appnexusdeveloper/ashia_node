@@ -1,0 +1,32 @@
+<% layout('layouts/admin') %>
+<% begin('title', __output) %><%= screen.title %><% __output = end(__output) %>
+<% begin('content', __output) %>
+<section class="st-page">
+  <h1>Shared Trips</h1>
+  <p>Trips carrying several customer bookings. Monitoring only: the transporter builds the trip and the driver moves the stops.</p>
+  <div id="st-msg" role="alert"></div>
+  <div class="st-card"><table><thead><tr><th>Trip</th><th>Date</th><th>Transporter</th><th>Vehicle</th><th>Driver</th><th>Bookings</th><th>Status</th><th></th></tr></thead>
+    <tbody id="st-rows"><tr><td colspan="8">Loading…</td></tr></tbody></table></div>
+  <div id="st-detail"></div>
+</section>
+<style>
+.st-page h1{font-size:25px;margin:8px 0 4px}.st-card{background:#fff;border-radius:14px;box-shadow:0 2px 12px rgba(16,24,40,.08);overflow:auto;margin:0 0 16px;padding:6px 14px}
+.st-card table{width:100%;border-collapse:collapse;font-size:13px}.st-card th,.st-card td{text-align:left;padding:10px 8px;border-top:1px solid #e9edf3}.st-card th{border-top:0;color:#667085}
+.st-card button{border:0;border-radius:8px;background:#1765c0;color:#fff;font-weight:700;padding:6px 12px}#st-msg{color:#b42318;font-weight:600}
+</style>
+<script>
+(()=>{
+const $=id=>document.getElementById(id),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=x=>x?new Date(x).toLocaleString():'—';
+async function get(path){const r=await fetch('/admin/smart-alert-api/shared-trips'+path,{credentials:'same-origin',headers:{Accept:'application/json'}});const j=await r.json().catch(()=>({}));if(!r.ok||!j.success)throw new Error(j.message||'Could not load.');return j.data}
+const table=(title,head,rows)=>'<div class="st-card"><h3>'+title+'</h3><table><thead><tr>'+head.map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+(rows.length?rows.map(r=>'<tr>'+r.map(c=>'<td>'+esc(c)+'</td>').join('')+'</tr>').join(''):'<tr><td colspan="'+head.length+'">Nothing yet.</td></tr>')+'</tbody></table></div>';
+async function open(id){try{const d=await get('/'+id),s=d.space;$('st-msg').textContent='';
+ $('st-detail').innerHTML='<h2>Trip '+esc(d.trip_id)+' · '+esc(d.status)+'</h2><p>Space used at the fullest point: '+esc(s.peak_weight_kg)+' of '+esc(s.max_weight_kg)+' kg, '+esc(s.peak_volume_m3)+' of '+esc(s.max_volume_m3)+' m³ · '+esc(s.bookings)+' of '+esc(s.max_bookings)+' bookings</p>'
+ +table('Bookings',['Booking','Weight (kg)','Volume (m³)','Packages','Goods'],d.bookings.map(b=>[b.booking_number,b.weight_kg,b.volume_m3,b.packages,b.cargo_description]))
+ +table('Stops',['#','Type','Booking','Address','Packages','Status','Arrived','Done'],d.stops.map(x=>[x.seq,x.type,x.booking_id,x.address,x.package_count,x.status,fmt(x.arrived_at),fmt(x.done_at)]))
+ +table('Timeline',['Time','Booking','What happened','By'],d.timeline.map(e=>[fmt(e.created_at),e.booking_number||'—',e.action,e.actor]))}catch(e){$('st-msg').textContent=e.message}}
+get('').then(rows=>{$('st-rows').innerHTML=rows.length?rows.map(t=>'<tr>'+[t.id,String(t.trip_date).slice(0,10),t.transporter,t.plate,t.driver,t.bookings,t.status].map(c=>'<td>'+esc(c)+'</td>').join('')+'<td><button type="button" data-id="'+esc(t.id)+'">Open</button></td></tr>').join(''):'<tr><td colspan="8">No shared trips yet.</td></tr>'}).catch(e=>{$('st-msg').textContent=e.message;$('st-rows').innerHTML=''});
+$('st-rows').addEventListener('click',e=>{const b=e.target.closest('button[data-id]');if(b)open(b.dataset.id)});
+})();
+</script>
+<% __output = end(__output) %>

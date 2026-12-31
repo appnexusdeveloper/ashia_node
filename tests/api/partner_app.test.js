@@ -21,7 +21,7 @@ async function api(method, path, { body, token = T, form, headers } = {}) {
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), Buffer.alloc(32)]); const PDF = Buffer.from('%PDF-1.4\n%%EOF');
 const up = (path, fields = {}, buf = PNG, name = 'a.png', field = 'file', token = T, method = 'POST') => { const fd = new FormData(); for (const [k, v] of Object.entries(fields)) fd.append(k, v); fd.append(field, new Blob([buf]), name); return api(method, path, { form: fd, token }); };
 const ok = (r, s = 200) => assert.equal(r.status, s, JSON.stringify(r.body));
-const reg = async (n, type = 'transporter') => { const r = await api('POST', '/auth/register', { body: { name: `Partner ${n} ${stamp}`, phone: `+23767${stamp}${n}`, email: `p${n}${stamp}@example.com`, password: 'Passw0rd!x', account_type: type }, token: null }); ok(r, 201); await models.sequelize.query('UPDATE users SET phone_verified_at=CURRENT_TIMESTAMP WHERE id=:i', { replacements: { i: r.body.data.user.id } }); return r.body.data.access_token; };
+const reg = async (n, type = 'transporter') => { const r = await api('POST', '/auth/register', { body: { name: `Partner ${n} ${stamp}`, phone: `+23767${stamp}${n}`, email: `p${n}${stamp}@example.com`, password: 'Passw0rd!x', account_type: type }, token: null }); ok(r, 201); await models.sequelize.query('UPDATE app_accounts SET phone_verified_at=CURRENT_TIMESTAMP WHERE id=:i', { replacements: { i: r.body.data.user.id } }); return r.body.data.access_token; };
 
 test.before(async () => {
   server = app.listen(0); await new Promise((r) => server.once('listening', r)); base = `http://127.0.0.1:${server.address().port}`;
@@ -77,7 +77,7 @@ test('auth rules, onboarding, KYC, payout accounts', async () => {
   const bIN = (await (await fetch(`${base}/api/v1/master/banks?country=IN`)).json()).data.map((x) => x.code); assert.ok(bIN.includes('sbi') && bIN.includes('other') && !bIN.includes('cbc'));
   const bTD = (await (await fetch(`${base}/api/v1/master/banks?country=TD`)).json()).data.map((x) => x.code); assert.ok(bTD.includes('cbc') && bTD.includes('other') && !bTD.includes('sbi'));
   assert.equal((await api('POST', '/partner/payout-accounts/bank', { body: { bank: 'other', account_name: 'Sahel Fleet', account_number: '30000111222333' } })).status, 422);   // free-text name required
-  const ownCountry = partner.country; await partner.update({ country: 'IN' }); const inb = await api('POST', '/partner/payout-accounts/bank', { body: { bank: 'other', bank_name: 'Local Co-op Bank', account_name: 'Sahel Fleet', account_number: '30000111222333' } }); ok(inb, 201); assert.equal(inb.body.data.currency, 'INR'); assert.equal(inb.body.data.bank_name, 'Local Co-op Bank');
+  const ownCountry = partner.country; await partner.update({ country: 'IN' }); const inb = await api('POST', '/partner/payout-accounts/bank', { body: { bank: 'other', bank_name: 'Local Co-op Bank', ifsc: 'HDFC0001234', account_name: 'Sahel Fleet', account_number: '30000111222333' } }); ok(inb, 201); assert.equal(inb.body.data.currency, 'INR'); assert.equal(inb.body.data.bank_name, 'Local Co-op Bank');
   await partner.update({ country: ownCountry }); const xb = await api('POST', '/partner/payout-accounts/bank', { body: { bank: 'afriland', account_name: 'Sahel Fleet', account_number: '30000111222444' } }); ok(xb, 201); assert.equal(xb.body.data.currency, require('../../src/support/CountryCurrency').currency(ownCountry) || 'XAF');
   const ba = await api('POST', '/partner/payout-accounts/bank', { body: { bank: 'afriland', account_name: 'Sahel Fleet', account_number: '10005000123456' } }); ok(ba, 201); assert.equal(ba.body.data.account_number, '****3456');
   assert.equal((await api('POST', '/partner/payout-accounts/bank', { body: { bank: 'afriland', account_name: 'Sahel Fleet', account_number: '10005000123456' } })).status, 409);
@@ -89,7 +89,11 @@ test('auth rules, onboarding, KYC, payout accounts', async () => {
   await partner.update({ status: 'Active', onboarding_status: 'Approved', kyc_status: 'Approved' });                                                                     // admin approval (done in the back-office)
 });
 
+// item 72: /partner fleet and job endpoints are locked until the transporter is Active with KYC + onboarding approved. T2 needs that to prove ownership isolation (404).
+const setT2 = async (active) => { ok(await api('GET', '/partner/profile', { token: T2 })); await models.sequelize.query('UPDATE transporters SET status=:s, onboarding_status=:o, kyc_status=:k WHERE name=:n', { replacements: { s: active ? 'Active' : 'Pending', o: active ? 'Approved' : 'Pending', k: active ? 'Approved' : 'Not Submitted', n: `Partner 2 ${stamp}` } }); };
+
 test('fleet and drivers', async () => {
+  await setT2(true);
   assert.equal((await api('POST', '/partner/vehicles', { body: { plate: 'x', type: 'Rigid truck' } })).status, 422); assert.equal((await api('POST', '/partner/vehicles', { body: { plate: `LT-${stamp}-AB`, type: 'Hoverboard' } })).status, 422);
   const v = await api('POST', '/partner/vehicles', { body: { plate: `lt-${stamp}-ab`, type: 'rigid_truck', capacity: '30t', make: 'Mercedes', year: 2019 } }); ok(v, 201); veh = v.body.data; assert.equal(veh.make, 'Mercedes');
   assert.equal((await api('POST', '/partner/vehicles', { body: { plate: `LT-${stamp}-AB`, type: 'Rigid truck' } })).status, 422);          // duplicate plate
@@ -121,7 +125,7 @@ test('marketplace: browse, watch, bid, negotiate, award', async () => {
   const q = await api('POST', `/partner/opportunities/${load.id}/quotes`, { body: { amount: 850000, eta_days: 2, vehicle_id: veh.id, note: 'Reefer not needed', validity_days: 30 } }); ok(q, 201); bid = q.body.data; assert.ok(bid.valid_until); assert.ok(Date.parse(bid.valid_until) > Date.now() + 29 * 86400000);
   assert.equal((await api('POST', `/partner/opportunities/${load.id}/quotes`, { body: { amount: 800000 } })).status, 409);
   ok(await api('PUT', `/partner/quotes/${bid.id}/revision`, { body: { amount: 820000 } })); assert.equal((await api('GET', `/partner/quotes/${bid.id}`, { token: T2 })).status, 404);
-  assert.equal((await api('POST', `/partner/opportunities/${load.id}/quotes`, { body: { amount: 700000 }, token: T2 })).status, 403);   // second partner is not approved yet
+  await setT2(false); assert.equal((await api('POST', `/partner/opportunities/${load.id}/quotes`, { body: { amount: 700000 }, token: T2 })).status, 403); await setT2(true);   // second partner is not approved yet
   await models.MarketplaceBid.findByPk(bid.id).then((b) => Marketplace.counter(b, 800000));                                    // customer side counters
   const neg = await api('GET', `/partner/quotes/${bid.id}`); assert.equal(neg.body.data.status, 'Negotiating'); assert.equal(neg.body.data.counter_amount, 800000);
   ok(await api('POST', `/partner/quotes/${bid.id}/messages`, { body: { body: 'Can do 810k' } }), 201); assert.equal((await api('POST', `/partner/quotes/${bid.id}/messages`, { body: { body: '' } })).status, 422);
@@ -134,16 +138,22 @@ test('marketplace: browse, watch, bid, negotiate, award', async () => {
   assert.equal((await api('GET', `/partner/opportunities/${load.id}`)).status, 200); assert.equal((await api('GET', `/partner/jobs/${load.id}`, { token: T2 })).status, 404);
 });
 
+let bookingId;
 test('awarded job lifecycle with state guards', async () => {
   await load.reload(); const J = `/partner/jobs/${load.id}`;
   const aw = await api('GET', '/partner/awards'); ok(aw); assert.equal(aw.body.data.items[0].agreed_price, 800000); const jd = await api('GET', J); ok(jd); assert.equal(jd.body.data.contract.commission_percent, 5);
   assert.equal((await api('POST', `${J}/resources`, { body: { vehicle_id: veh.id, driver_id: drv.id } })).status, 409);       // must accept first
+  // a job that belongs to a booking is moved by the driver only
+  for (const step of ['start-trip', 'arrive-pickup', 'pickup', 'arrive-delivery', 'pod', 'deliver']) { const x = await api('POST', `${J}/${step}`, { body: {} }); assert.equal(x.status, 403, step); assert.equal(x.body.error.code, 'DRIVER_ONLY', JSON.stringify(x.body)); }
+  // the remaining lifecycle guards apply to jobs without a booking, so detach it for this walk-through
+  const [linked] = await models.sequelize.query('SELECT booking_id FROM shipments WHERE id = :i', { replacements: { i: load.shipment_id }, type: 'SELECT' }); bookingId = linked.booking_id;
+  await models.sequelize.query('UPDATE shipments SET booking_id = NULL WHERE id = :i', { replacements: { i: load.shipment_id } }); await load.update({ booking_id: null });
   assert.equal((await api('POST', `${J}/start-trip`, { body: { location_consent: true } })).status, 409); assert.equal((await api('POST', `${J}/reject`, { body: {} })).status, 422);
   ok(await api('POST', `${J}/accept`)); assert.equal((await api('POST', `${J}/accept`)).status, 409);
   const ar = await api('GET', `${J}/available-resources`); ok(ar); assert.equal(ar.body.data.vehicles.length, 1);
   assert.equal((await api('POST', `${J}/resources`, { body: { vehicle_id: 99999, driver_id: drv.id } })).status, 422); assert.equal((await api('POST', `${J}/resources`, { body: { vehicle_id: veh.id } })).status, 422);
   const res = await api('POST', `${J}/resources`, { body: { vehicle_id: veh.id, driver_id: drv.id } }); ok(res, 201); assert.equal((await models.Dispatch.findByPk(res.body.data.dispatch_id)).transporter_id, partner.id);
-  assert.equal((await models.Vehicle.findByPk(veh.id)).status, 'In Service'); assert.equal((await api('PUT', `/partner/vehicles/${veh.id}/status`, { body: { status: 'Inactive' } })).status, 409); assert.equal((await api('DELETE', `/partner/drivers/${drv.id}`)).status, 409);
+  assert.equal((await models.Vehicle.findByPk(veh.id)).status, 'On Trip'); assert.equal((await api('PUT', `/partner/vehicles/${veh.id}/status`, { body: { status: 'Inactive' } })).status, 409); assert.equal((await api('DELETE', `/partner/drivers/${drv.id}`)).status, 409);
   const rd = await api('GET', `${J}/readiness`); ok(rd); assert.equal(rd.body.data.ready, false); assert.ok(rd.body.data.blockers.includes('pre_trip_checklist'));
   assert.equal((await api('POST', `${J}/pre-trip-checklist`, { body: { items: [{ item: 'Brakes', result: 'fail' }], declaration: true } })).status, 422);
   const blocked = await api('POST', `${J}/pre-trip-checklist`, { body: { items: [{ item: 'Brakes', result: 'fail', comment: 'Pads worn' }], declaration: true } }); ok(blocked, 201); assert.equal(blocked.body.data.blocked, true);
@@ -164,7 +174,7 @@ test('awarded job lifecycle with state guards', async () => {
   ok(await api('GET', `/partner/trips/${load.id}`)); ok(await api('GET', `/partner/trips/${load.id}/live-location`)); ok(await api('GET', `/partner/trips/${load.id}/eta`)); const dc = await api('GET', `/partner/trips/${load.id}/driver-contact`); assert.equal(dc.body.data.name, 'Jean Mbarga');
   ok(await api('POST', `/partner/trips/${load.id}/share-location`), 201); assert.equal((await api('GET', '/partner/trips')).body.data.summary.in_transit, 1);
   const bd = await api('POST', `${J}/breakdown`, { body: { description: 'Gearbox failure', lat: 4.2, lng: 9.8 } }); ok(bd, 201); ok(await up(`/partner/exceptions/${bd.body.data.id}/evidence`)); ok(await api('GET', `/partner/exceptions/${bd.body.data.id}`)); assert.equal((await api('GET', `/partner/exceptions/${bd.body.data.id}`, { token: T2 })).status, 404);
-  assert.equal((await api('POST', `${J}/delivery-evidence`, {})).status, 409); ok(await api('POST', `${J}/arrive-delivery`, { body: { lat: 3.86, lng: 11.5 } }), 201);
+  assert.equal((await up(`${J}/delivery-evidence`)).status, 409); ok(await api('POST', `${J}/arrive-delivery`, { body: { lat: 3.86, lng: 11.5 } }), 201);
   assert.equal((await api('POST', `${J}/pod`, { body: {} })).status, 422); assert.equal((await api('POST', `${J}/pod`, { body: { receiver_name: 'Mr R' } })).status, 422);                  // needs evidence
   ok(await up(`${J}/delivery-evidence`), 201); ok(await api('POST', `${J}/delivery-exception`, { body: { type: 'partial', description: '2 bags torn' } }), 201);
   assert.equal((await api('POST', `${J}/deliver`)).status, 409); const pod = await up(`${J}/pod`, { receiver_name: 'Mr Receiver', condition: 'good' }, PNG, 's.png', 'signature'); ok(pod, 201);
@@ -229,6 +239,6 @@ test('Apple sign-in verifies the identity token signature, issuer, audience and 
 // Assignment now needs an approved partner and a vehicle with back-office-verified documents.
 async function approveFleet() {
   await models.sequelize.query("UPDATE transporters SET status='Active', onboarding_status='Approved', kyc_status='Approved' WHERE id=:i", { replacements: { i: partner.id } });
-  await models.sequelize.query("UPDATE vehicles SET verification_status='Verified' WHERE id=:i", { replacements: { i: veh.id } });
+  await models.sequelize.query("UPDATE vehicles SET verification_status='Verified', status='Available' WHERE id=:i", { replacements: { i: veh.id } });
   await models.PartnerRecord.create({ transporter_id: partner.id, kind: 'vehicle_document', scope: 'vehicle', ref_id: veh.id, ref: String(veh.id), status: 'approved', data: JSON.stringify({ type: 'insurance', expiry_date: '2027-01-01' }) });
 }

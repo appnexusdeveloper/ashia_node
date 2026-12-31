@@ -26,13 +26,14 @@ test('Noida to Chandigarh: lines, IGST, vehicle class, totals add up', async () 
 test('customer view hides the rule ids', async () => { const r = RP.publicView(await RP.estimate(NC, { persist: false })); assert.ok(r.lines.every((l) => !('rule' in l))); });
 
 test('declared value adds insurance; facilities and express add lines', async () => {
-  const r = await RP.estimate({ ...NC, declared_value: 200000, facilities: ['loading_help', 'packing'], express: true });
+  assert.ok(!line(await RP.estimate({ ...NC, declared_value: 200000 }, { persist: false }), 'insurance'), 'insurance is only charged when ticked (or compulsory for the category)');
+  const r = await RP.estimate({ ...NC, declared_value: 200000, facilities: ['loading_help', 'packing', 'insurance'], express: true });
   assert.equal(line(r, 'insurance').amount, '300.00'); assert.ok(line(r, 'facility_loading_help')); assert.equal(line(r, 'facility_packing').amount, '261.12'); assert.equal(line(r, 'surcharge_express').amount, '1305.60');
 });
 
 test('same-state booking gets CGST + SGST', async () => {
   const r = await RP.estimate({ pickup: { city: 'Noida', state: 'Uttar Pradesh', country: 'India', lat: 28.5, lng: 77.4 }, delivery: { city: 'Lucknow', state: 'Uttar Pradesh', country: 'India', lat: 26.85, lng: 80.95 }, weight_kg: 500, volume_m3: 1 });
-  assert.equal(r.price_on_request, false); assert.deepEqual(r.taxes.map((t) => t.code), ['cgst', 'sgst']); assert.equal(r.route.source, 'estimated'); assert.equal(r.is_firm, false);
+  assert.equal(r.price_on_request, false); assert.deepEqual(r.taxes.map((t) => t.code), ['cgst', 'sgst']); assert.ok(['route', 'estimated'].includes(r.route.source), r.route.source); assert.equal(r.is_firm, false);   // 'route' when a maps key is configured, else straight line x road factor
 });
 
 test('night pickup adds the surcharge', async () => { const r = await RP.estimate({ ...NC, pickup_at: '2027-03-01T23:30:00' }); assert.ok(line(r, 'surcharge_night')); });

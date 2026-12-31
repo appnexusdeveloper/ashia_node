@@ -42,7 +42,7 @@ test('admin sees the quote request with its booking and prices it', async () => 
   const [qt] = await sql("SELECT id FROM quotations WHERE number='QT-QPA1'");
 
   const page = await req('/admin/pricing/quotation-approval'); const text = await page.text();
-  assert.equal(page.status, 200); assert.match(text, /QT-QPA1/); assert.match(text, /BKG-QPA1/); assert.match(text, /data-qp-open/);
+  assert.equal(page.status, 200); assert.match(text, /BKG-QPA1/); assert.ok(text.includes(`/admin/pricing/quote-request/${qt.id}`), 'links to the Price & Send form');   // the list is keyed by booking ref; the request number is no longer a column
   const csrf = token(text) || (/name="_token" value="([^"]+)"/.exec(text) || [])[1];
   const res = await req(`/admin/quotes/${qt.id}/price`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf, accept: 'application/json' }, body: JSON.stringify({ base: 200000, fuel: 20000, handling: 10000, valid_days: 7 }) });
   const j = await res.json(); assert.equal(res.status, 200, JSON.stringify(j)); assert.equal(j.customer_status, 'Quoted'); assert.equal(j.amount, 230000 + Math.round(230000 * 0.1925));
@@ -73,7 +73,7 @@ test('admin notification bell lists quote requests, parcel and warehouse booking
   const html = await (await req('/admin/dashboard/enterprise-overview')).text();
   const bell = html.slice(html.indexOf('aria-label="Notifications"'), html.indexOf('aria-label="Help"'));
   for (const s of ['Quote Requests Awaiting a Price', 'Parcel &amp; Express Bookings to Approve', 'Warehousing Bookings to Approve', 'Customer Payments Received']) assert.ok(bell.includes(s), s);
-  assert.ok(bell.includes('m=pricing&s=quotation-approval'), 'quote alert links to Quotation Approval');
+  assert.ok(bell.replace(/&amp;/g, '&').includes('m=pricing&s=quotation-approval'), 'quote alert links to Quotation Approval');
 });
 
 test('ADMIN_2FA_BYPASS=true skips the 2FA code in local dev only', async () => {

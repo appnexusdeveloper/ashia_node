@@ -98,6 +98,8 @@ class Billing {
     } catch (e) { /* the booking link is optional */ }
     const settle = () => Billing.recordMarketplacePayments(inv.id).catch((e) => console.error('[earnings] payment not recorded', inv.id, e.message));
     if (t) t.afterCommit(settle); else await settle();
+    const air = () => require('./AirFreight').onInvoice(inv.id).catch((e) => console.error('[air] payment sync:', inv.id, e.message));
+    if (t) t.afterCommit(() => { air(); }); else await air();
   }
 
   /** Customer-selected bookings: every successful payment (app, back office or bank transfer) reaches the marketplace ledger. Idempotent on the payment number. */

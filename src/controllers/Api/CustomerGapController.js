@@ -9,6 +9,7 @@ const QP = require('./QuotePaymentController');
 const AC = require('./CustomerAccountController');
 const SC = require('./ServiceCatalogueController');
 const R = require('../../support/MobileReference');
+const LM = require('../../services/LocalMoves');
 
 const q = (sql, r = {}) => sequelize.query(sql, { replacements: r, type: 'SELECT' });
 const str = (v) => (v == null ? '' : String(v).trim());
@@ -30,9 +31,20 @@ module.exports = {
     const M = BF.META; ok(res, { categories: M['cargo-categories'], natures: M['cargo-natures'], special_handling: M['special-handling'] });
   },
 
+  /** GET /schedule/available-dates?month=YYYY-MM&days=&pickup_lat=&pickup_lng= — same query as /schedule/slots. Starts today while a slot is open. */
   async availableDates(req, res) {
-    const days = Math.min(60, Math.max(1, parseInt(req.query.days, 10) || 14)); const out = []; const d = new Date();
-    for (let i = 1; out.length < days && i < 120; i++) { const x = new Date(d.getTime() + i * 86400000); if (x.getUTCDay() !== 0) out.push({ date: x.toISOString().slice(0, 10), available: true }); }   // no Sunday pickups
+    const month = str(req.query.month);
+    if (month && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) throw new ApiError(422, 'The given data was invalid.', { month: ['The month must be in YYYY-MM format.'] });
+    const { from, type } = await BF.scheduleQuery(req.query);
+    const now = LM.localNow(LM.timezoneFor(from));   // "today" at the pickup location
+    const days = Math.min(60, Math.max(1, parseInt(req.query.days, 10) || (month ? 31 : 14)));
+    const first = month && `${month}-01` > now.date ? `${month}-01` : now.date;
+    const out = [];
+    for (let i = 0; out.length < days && i < 120; i++) {
+      const x = new Date(Date.parse(first) + i * 86400000); const date = x.toISOString().slice(0, 10);
+      if (month && !date.startsWith(month)) break;   // past month: nothing
+      if (x.getUTCDay() !== 0 && LM.openSlots(date, type, now).length) out.push({ date, available: true });   // no Sunday pickups
+    }
     ok(res, out);
   },
 

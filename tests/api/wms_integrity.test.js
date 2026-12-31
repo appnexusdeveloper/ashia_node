@@ -24,7 +24,7 @@ test.before(async () => {
   ctx.admin = await mk('admin', 'super_admin'); await mk('mgr', 'warehouse_manager'); await mk('sec', 'security_personnel'); await mk('fin', 'finance_billing');
   const cu1 = await mk('cust1', 'customer'); const cu2 = await mk('cust2', 'customer');
   const q = (sql, r) => models.sequelize.query(sql, { replacements: r });
-  for (const [k, u, n] of [['c1', cu1, 'Int Cust One'], ['c2', cu2, 'Int Cust Two']]) { await q("INSERT INTO customers (code,name,status,kyc_status,user_id,created_at,updated_at) VALUES (:c,:n,'Active','Verified',:u,datetime('now'),datetime('now'))", { c: 'WI' + k, n, u: u.id }); ctx[k] = (await models.Customer.findOne({ where: { code: 'WT' + k } })).id; }
+  for (const [k, u, n] of [['c1', cu1, 'Int Cust One'], ['c2', cu2, 'Int Cust Two']]) { await q("INSERT INTO customers (code,name,status,kyc_status,user_id,created_at,updated_at) VALUES (:c,:n,'Active','Verified',:u,datetime('now'),datetime('now'))", { c: 'WI' + k, n, u: u.id }); ctx[k] = (await models.Customer.findOne({ where: { code: 'WI' + k } })).id; }
 });
 test.after(async () => { server.close(); await models.sequelize.close(); });
 

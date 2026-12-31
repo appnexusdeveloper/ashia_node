@@ -46,6 +46,8 @@ class Part1 extends Presets {
             ], 'Real-time vehicle and shipment positions', ['Filters|filter', 'Full Screen|maximize|primary']),
             // Rendered by views/screens/active-trips.ejs (/admin/smart-alert-api/trip-control): move any active road trip stage by stage; every app follows.
             'active-trips' : Part1.s('Active Trips', [], 'Move any active road trip to its next stage, hold or resume it, set the vehicle position and handle the proof of delivery', []),
+            // Rendered by views/screens/shared-trips.ejs (/admin/smart-alert-api/shared-trips): monitoring only.
+            'shared-trips' : Part1.s('Shared Trips', [], 'Trips carrying several customer bookings: stops, space used and timeline', []),
             'delayed-at-risk' : Part1.s('Delayed & At-Risk Shipments', [
                 {'t' : 'delayboard', 'title' : 'Shipments Needing Attention', 'span' : 12},
             ], 'Live from shipments on the road: past their expected delivery date, due soon, on hold or with a tracking exception'),
@@ -63,6 +65,7 @@ class Part1 extends Presets {
             'shipment-details' : Part1.s('Shipment Details & Lifecycle', [], 'Complete lifecycle of a single shipment'),
             'cancelled-failed' : Part1.s('Cancelled & Failed Shipments', [], 'Analyse why shipments were cancelled or failed'),
             'activity-audit' : Part1.s('Shipment Activity & Audit Timeline', [], 'Full audit trail of every action on every shipment'),
+            'parcel-express' : Part1.s('Parcel & Express', [], 'Parcel queue, hubs and rules'),   // rendered by routes/parcelAdmin.js (screens/parcel.ejs)
         });
     }
 

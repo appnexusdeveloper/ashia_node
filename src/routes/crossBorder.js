@@ -48,9 +48,13 @@ r.post('/shipments/:id/legs', wrap((req) => O.addLeg(req.params.id, req.body || 
 r.get('/shipments/:id/customs-filings', wrap((req) => O.filings(req.params.id)));
 r.post('/shipments/:id/customs-filings', P('customs'), wrap((req) => O.saveFiling(req.params.id, req.body || {}, req.user), 201));
 r.patch('/shipments/:id/customs-filings/:fid', P('customs'), wrap((req) => O.saveFiling(req.params.id, req.body || {}, req.user, req.params.fid)));
+const IM = require('../services/CrossBorderImmigration');
+r.get('/shipments/:id/immigration', P('customs'), wrap((req) => IM.list(req.params.id)));
+r.post('/shipments/:id/immigration', P('customs'), wrap((req) => IM.record(req.params.id, req.body || {}, 'admin'), 201));
+r.post('/immigration/:id/review', P('customs'), wrap((req) => IM.review(req.params.id, req.body || {}, req.user)));
 r.get('/shipments/:id/events', wrap((req) => O.events(req.params.id)));
 r.get('/shipments/:id/rejected-events', wrap((req) => O.rejected(req.params.id)));
-r.post('/shipments/:id/events', (req, res, next) => FL.needPerm(['EXPORT_CLEARED', 'TRANSIT_CLEARED', 'IMPORT_CLEARED', 'POD_APPROVED'].includes(String((req.body || {}).type || '').toUpperCase()) ? 'customs' : 'border')(req, res, next), wrap(async (req) => (await O.recordEvent(req.params.id, req.body || {}, 'admin')).event, 201));
+r.post('/shipments/:id/events', (req, res, next) => ((req.body || {}).admin_override && req.user.role !== 'super_admin' ? res.status(403).json({ success: false, message: 'Only a Super Admin can override a cross-border check.' }) : next()), (req, res, next) => FL.needPerm(['EXPORT_CLEARED', 'TRANSIT_CLEARED', 'IMPORT_CLEARED', 'POD_APPROVED'].includes(String((req.body || {}).type || '').toUpperCase()) ? 'customs' : 'border')(req, res, next), wrap(async (req) => (await O.recordEvent(req.params.id, req.body || {}, 'admin')).event, 201));
 r.get('/shipments/:id/handover', wrap((req) => O.handoverOf(req.params.id)));
 r.post('/shipments/:id/handover', P('border'), wrap((req) => O.planHandover(req.params.id, req.body || {}), 201));
 r.get('/bookings/:id/quotes', wrap((req) => Q.versions(req.params.id)));

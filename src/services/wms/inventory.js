@@ -44,9 +44,19 @@ async function setWarehouseStatus(id, to, user) {
   const w = await C.get('warehouses', id);
   if (!S.REG.includes(to)) throw bad('Unknown status.');
   if (!(TRANSITIONS[w.reg_status] || []).includes(to)) throw conflict(`Cannot move a warehouse from ${w.reg_status} to ${to}.`);
+  if (to === 'Inactive') await assertClosable(id);
   await update('warehouses', id, { reg_status: to, status: to === 'Active' ? 'Operational' : to, approved_by: to === 'Approved' ? user?.id : w.approved_by });
   await audit(user, 'status', 'warehouses', id, { from: w.reg_status, to });
   return C.get('warehouses', id);
+}
+/** Closure is blocked while stock, bookings, claims or money are outstanding (suspension for safety is always allowed). */
+async function assertClosable(id) {
+  const n = async (sql) => Number(await val(sql, { i: id })) || 0; const open = [];
+  if (await n('SELECT COALESCE(SUM(quantity),0) FROM wms_stock WHERE warehouse_id=:i AND deleted_at IS NULL')) open.push('stock on hand');
+  if (await n("SELECT COUNT(*) FROM wms_bookings WHERE warehouse_id=:i AND status IN ('AWAITING_PAYMENT','CONFIRMED','ACTIVE','CLOSING') AND deleted_at IS NULL")) open.push('open bookings');
+  if (await n("SELECT COUNT(*) FROM wms_claims WHERE warehouse_id=:i AND status != 'RESOLVED' AND deleted_at IS NULL")) open.push('unresolved claims');
+  if (await n("SELECT COUNT(*) FROM wms_invoices WHERE warehouse_id=:i AND status IN ('Unpaid','Partial') AND deleted_at IS NULL")) open.push('unpaid invoices');
+  if (open.length) throw conflict(`The warehouse cannot be closed while it has ${open.join(', ')}.`);
 }
 async function activeWarehouse(id, t) {
   const w = await one('SELECT * FROM warehouses WHERE id=:i AND deleted_at IS NULL', { i: id }, t);
@@ -163,28 +173,47 @@ async function addStock(t, p) {
 C.hooks.wms_stock = { before() { throw bad('Stock is created through receiving and changed through adjustments, transfers and dispatch.'); } };
 C.tbl('wms_stock').noCreate = true;
 
+const HELD = ['On Hold', 'Quarantined', 'Damaged', 'Expired'];
+/** Applies a validated quantity change as a ledger movement. */
+async function applyDelta(t, id, d, reason, user) {
+  const s = await one('SELECT * FROM wms_stock WHERE id=:i AND deleted_at IS NULL' + LOCK, { i: id }, t);
+  if (!s) throw notFound();
+  if (s.quantity + d < 0) throw conflict('Adjustment would make inventory negative.');
+  if (s.quantity + d < s.reserved_qty) throw conflict('Adjustment would drop stock below reserved quantity.');
+  await bumpLocation(s.location_id, d, t);
+  await run('UPDATE wms_stock SET quantity = quantity + :d, updated_at=:n WHERE id=:i', { d, n: ts(), i: id }, t);
+  await insert('wms_movements', { product_id: s.product_id, stock_id: id, warehouse_id: s.warehouse_id, customer_id: s.customer_id, type: 'adjust', quantity: d, reason, user_id: user.id, balance_after: s.quantity + d }, t);
+  await syncStatus(id, t);
+}
 async function adjustStock(id, { delta, reason, status }, user) {
   await C.need(user, 'inventory', 'w');
+  const threshold = await require('./bookings').setting('dual_approval_units');
   return tx(async (t) => {
     const s = await one('SELECT * FROM wms_stock WHERE id=:i AND deleted_at IS NULL' + LOCK, { i: id }, t);
     if (!s) throw notFound();
-    if (status) {
+    const why = String(reason || '').trim();
+    if (status && status !== s.status) {
       if (!S.STOCK_STATUS.includes(status)) throw bad('Invalid stock status.', { status: 'Invalid.' });
       if (s.reserved_qty > 0 && ['Damaged', 'Quarantined', 'Expired'].includes(status)) throw conflict('Release reservations before changing this stock to ' + status + '.');
-      await update('wms_stock', id, { status }, t);
+      if (HELD.includes(s.status) && !HELD.includes(status)) {          // lifting a hold is a supervisor action
+        await C.need(user, 'inventory', 'a');
+        if (why.length < 3) throw bad('A reason is required to release held stock.', { reason: 'Required.' });
+      }
+      await update('wms_stock', id, { status, hold_reason: HELD.includes(status) ? why || null : null }, t);
     }
     const d = Number(delta || 0);
     if (!Number.isInteger(d)) throw bad('Delta must be a whole number.', { delta: 'Invalid.' });
+    let pending = null;
     if (d !== 0) {
-      if (!reason || String(reason).trim().length < 3) throw bad('A reason is required for stock adjustments.', { reason: 'Required.' });
+      if (why.length < 3) throw bad('A reason is required for stock adjustments.', { reason: 'Required.' });
       if (s.quantity + d < 0) throw conflict('Adjustment would make inventory negative.');
       if (s.quantity + d < s.reserved_qty) throw conflict('Adjustment would drop stock below reserved quantity.');
-      await bumpLocation(s.location_id, d, t);
-      await run('UPDATE wms_stock SET quantity = quantity + :d, updated_at=:n WHERE id=:i', { d, n: ts(), i: id }, t);
-      await insert('wms_movements', { product_id: s.product_id, stock_id: id, warehouse_id: s.warehouse_id, customer_id: s.customer_id, type: 'adjust', quantity: d, reason, user_id: user.id, balance_after: s.quantity + d }, t);
+      if (threshold > 0 && Math.abs(d) >= threshold) pending = await insert('wms_adjustments', { stock_id: id, delta: d, reason: why, status: 'Pending', requested_by: user.id }, t);
+      else await applyDelta(t, id, d, why, user);
     }
-    await syncStatus(id, t); await audit(user, 'adjust', 'wms_stock', id, { delta: d, reason, status });
-    return one('SELECT * FROM wms_stock WHERE id=:i', { i: id }, t);
+    await syncStatus(id, t); await audit(user, pending ? 'adjust_requested' : 'adjust', 'wms_stock', id, { delta: d, reason: why, status });
+    const row = await one('SELECT * FROM wms_stock WHERE id=:i', { i: id }, t);
+    return pending ? { ...row, pending_approval: true, adjustment_id: pending } : row;
   });
 }
 async function transferStock(id, { to_location, quantity }, user) {
@@ -213,8 +242,18 @@ async function createReceipt(body, user) {
   if (!items.length) throw bad('At least one item is required.', { items: 'Required.' });
   return tx(async (t) => {
     const w = await activeWarehouse(head.warehouse_id, t);
+    await require('./controls').assertBond(head.warehouse_id, t);
     if (head.customer_id && !(await one('SELECT id FROM customers WHERE id=:i', { i: head.customer_id }, t))) throw bad('Unknown customer.', { customer_id: 'Invalid.' });
     await L.resolveOrderLinks(head, t); await L.checkFleet(head, t);
+    if (head.storage_booking_id) {                   // inbound against a storage booking
+      const b = await one('SELECT * FROM wms_bookings WHERE id=:i AND deleted_at IS NULL', { i: head.storage_booking_id }, t);
+      if (!b || !['CONFIRMED', 'ACTIVE'].includes(b.status)) throw conflict('Inbound needs a confirmed (paid or credit-approved) storage booking.');
+      if (b.warehouse_id !== head.warehouse_id || (head.customer_id && b.customer_id !== head.customer_id)) throw bad('The booking is for a different warehouse or customer.', { storage_booking_id: 'Mismatch.' });
+      head.customer_id = b.customer_id;
+      const expected = items.reduce((n, i) => n + (Number(i.expected_qty) || 0), 0);
+      const already = Number(await val("SELECT COALESCE(SUM(CASE WHEN status='Completed' THEN received_total ELSE expected_total END),0) FROM wms_receipts WHERE storage_booking_id=:i AND status != 'Rejected' AND deleted_at IS NULL", { i: b.id }, t));
+      if (already + expected > b.quantity) throw conflict(`This exceeds the booked quantity (${b.quantity}; ${already} already inbound).`);
+    }
     head.ref_no = await C.seqNo('RCV', 'wms_receipts'); head.stage = 'ASN Received'; head.status = 'Open'; head.created_by = user?.id;
     head.expected_total = 0;
     const id = await insert('wms_receipts', head, t);
@@ -283,7 +322,9 @@ async function advanceReceipt(id, body, user) {
           }
           await update('wms_receipt_items', it.id, upd, t); rt += rec; dt += dmg;
         }
-        patch.received_total = rt; patch.damaged_total = dt; break; }
+        patch.received_total = rt; patch.damaged_total = dt;
+        await require('./controls').recordDiscrepancies(t, r, await q('SELECT * FROM wms_receipt_items WHERE receipt_id=:i AND deleted_at IS NULL', { i: id }, t));
+        break; }
       case 'Quality Inspected': {
         const res = body.result; if (!['Approved', 'Rejected'].includes(res)) throw bad('Inspection result must be Approved or Rejected.', { result: 'Required.' });
         patch.inspection = res; patch.inspection_notes = body.notes || null;
@@ -320,13 +361,14 @@ async function advanceReceipt(id, body, user) {
           const expired = it.expiry_date && it.expiry_date < today();
           const allocs = await q(`SELECT * FROM wms_allocations WHERE rule = :r AND deleted_at IS NULL AND stock_id IS NULL`, { r: `pending:${it.id}` }, t);
           const serials = it.serial_no ? it.serial_no.split(',') : null; const imeis = it.imei ? it.imei.split(',') : [];
-          let k = 0;
+          let k = 0; let goodLeft = it.expected_qty; const added = [];
           for (const a of allocs) {
             let sid;
-            if (serials) { for (let n = 0; n < a.quantity; n++, k++) { sid = await addStock(t, { ...base, quantity: 1, location_id: a.location_id, serial_no: serials[k], imei: imeis[k] || null, status: expired ? 'Expired' : 'Available' }); } }
-            else sid = await addStock(t, { ...base, quantity: a.quantity, location_id: a.location_id, status: expired ? 'Expired' : it.quality_grade === 'Quarantine' ? 'Quarantined' : 'Available' });
+            if (serials) { for (let n = 0; n < a.quantity; n++, k++) { sid = await addStock(t, { ...base, quantity: 1, location_id: a.location_id, serial_no: serials[k], imei: imeis[k] || null, status: expired ? 'Expired' : 'Available' }); added.push(sid); } }
+            else { sid = await addStock(t, { ...base, quantity: a.quantity, location_id: a.location_id, status: expired ? 'Expired' : it.quality_grade === 'Quarantine' ? 'Quarantined' : 'Available' }); added.push(sid); }
             await run("UPDATE wms_allocations SET stock_id=:s, rule='done', updated_at=:n WHERE id=:i", { s: sid, n: ts(), i: a.id }, t);
           }
+          await holdExcess(t, added, goodLeft, it.id);
           if (it.damaged_qty > 0) await addStock(t, { ...base, quantity: it.damaged_qty, location_id: null, status: 'Damaged', condition: 'Damaged' });
         }
         break; }
@@ -335,13 +377,33 @@ async function advanceReceipt(id, body, user) {
         await insert('wms_documents', { warehouse_id: r.warehouse_id, customer_id: r.customer_id, ref_type: 'receipt', ref_id: id, doc_type: 'GRN', title: `Goods Received Note ${patch.grn_no}`, uploaded_by: user?.id }, t);
         if (r.customer_id) await notify(r.customer_id, 'GRN issued', `Goods received note ${patch.grn_no} for ${r.ref_no}.`, t);
         break; }
-      case 'Completed': patch.status = 'Completed'; patch.received_at = ts(); { const sy = await L.syncShipment(r.shipment_id, 'Arrived at Hub', `Received into warehouse ${r.ref_no} (GRN ${r.grn_no})`, user, t); if (sy) await audit(user, sy.skipped ? 'shipment_sync_skipped' : 'shipment_sync', 'wms_receipts', id, sy); } await L.raiseStockAlerts(r.warehouse_id, t); break;
+      case 'Completed': patch.status = 'Completed'; patch.received_at = ts();
+        if (r.storage_booking_id) {
+          const b = await one('SELECT * FROM wms_bookings WHERE id=:i', { i: r.storage_booking_id }, t);
+          if (b && b.status === 'CONFIRMED') { await update('wms_bookings', b.id, { status: 'ACTIVE' }, t); await insert('wms_booking_events', { booking_id: b.id, from_status: b.status, to_status: 'ACTIVE', note: `Goods received (${r.ref_no})`, user_id: user?.id }, t); }
+        } { const sy = await L.syncShipment(r.shipment_id, 'Arrived at Hub', `Received into warehouse ${r.ref_no} (GRN ${r.grn_no})`, user, t); if (sy) await audit(user, sy.skipped ? 'shipment_sync_skipped' : 'shipment_sync', 'wms_receipts', id, sy); } await L.raiseStockAlerts(r.warehouse_id, t); break;
       default: break;
     }
     await update('wms_receipts', id, patch, t);
     await audit(user, 'advance', 'wms_receipts', id, { to });
     return id;
   }).then((rid) => receiptDetail(rid));
+}
+/** Units beyond the expected quantity stay On Hold until the discrepancy is dispositioned. */
+async function holdExcess(t, stockIds, expected, itemId) {
+  let good = expected;
+  for (const sid of stockIds) {
+    const s = await one('SELECT * FROM wms_stock WHERE id=:i', { i: sid }, t);
+    if (s.quantity <= good) { good -= s.quantity; continue; }
+    const hold = { hold_reason: 'excess:' + itemId, status: 'On Hold' };
+    if (good === 0) await update('wms_stock', sid, hold, t);
+    else {
+      await run('UPDATE wms_stock SET quantity=:q, updated_at=:n WHERE id=:i', { q: good, n: ts(), i: sid }, t);
+      const { id, created_at, updated_at, ...rest } = s; void id; void created_at; void updated_at;
+      await insert('wms_stock', { ...rest, ...hold, quantity: s.quantity - good }, t);
+      good = 0;
+    }
+  }
 }
 async function notify(customer_id, title, body, t) {
   try { await run("INSERT INTO notifications (customer_id, type, title, body, created_at, updated_at) VALUES (:c,'warehouse',:t,:b,:n,:n)", { c: customer_id, t: title, b: String(body).slice(0, 255), n: ts() }, t); } catch (_) { /* notifications optional */ }
@@ -356,6 +418,8 @@ async function createDispatch(body, user) {
     await activeWarehouse(head.warehouse_id, t);
     if (head.customer_id) { const c = await one('SELECT name FROM customers WHERE id=:i', { i: head.customer_id }, t); if (!c) throw bad('Unknown customer.', { customer_id: 'Invalid.' }); head.customer_name = head.customer_name || c.name; }
     await L.resolveOrderLinks(head, t); await L.checkFleet(head, t);
+    delete head.release_code_hash;
+    if (head.collector_id) await require('./controls').assertCollector(head.collector_id, head.customer_id, t);
     head.ref_no = await C.seqNo('DSP', 'wms_dispatches'); head.stage = 'Requested'; head.status = 'Open'; head.created_by = user?.id;
     const id = await insert('wms_dispatches', head, t);
     for (const it of items) {
@@ -426,7 +490,7 @@ async function advanceDispatch(id, body, user) {
       case 'Picked': for (const it of items) { const n = by(it.id).picked_qty === undefined ? it.reserved_qty : Number(by(it.id).picked_qty); if (!Number.isInteger(n) || n < 0 || n > it.reserved_qty) throw bad('Picked quantity must be between 0 and the reserved quantity.', { items: 'Invalid.' }); await update('wms_dispatch_items', it.id, { picked_qty: n }, t); } break;
       case 'Packed': for (const it of items) { const n = by(it.id).packed_qty === undefined ? it.picked_qty : Number(by(it.id).packed_qty); if (!Number.isInteger(n) || n < 0 || n > it.picked_qty) throw bad('Packed quantity must be between 0 and the picked quantity.', { items: 'Invalid.' }); await update('wms_dispatch_items', it.id, { packed_qty: n }, t); } break;
       case 'Quality Verified': if (!body.qc_passed) throw bad('Confirm the quality verification.', { qc_passed: 'Required.' }); break;
-      case 'Dispatch Approved': await C.need(user, 'dispatch', 'w'); break;
+      case 'Dispatch Approved': { const checks = await require('./controls').releaseChecks(d, t); await audit(user, 'release_checks', 'wms_dispatches', id, { checks }); break; }
       case 'Gate Pass Issued': patch.gate_pass_no = await C.seqNo('GP', 'wms_dispatches');
         await insert('wms_documents', { warehouse_id: d.warehouse_id, customer_id: d.customer_id, ref_type: 'dispatch', ref_id: id, doc_type: 'Gate Pass', title: `Gate pass ${patch.gate_pass_no}`, uploaded_by: user?.id }, t); break;
       case 'Vehicle Assigned':
@@ -436,6 +500,8 @@ async function advanceDispatch(id, body, user) {
         Object.assign(patch, { vehicle_no: d.vehicle_no || body.vehicle_no, driver_name: d.driver_name || body.driver_name, driver_phone: d.driver_phone || body.driver_phone }); break;
       case 'Loaded': break;
       case 'Dispatched': {
+        await require('./controls').releaseChecks(d, t);             // holds or customs may have changed since approval
+        require('./controls').assertReleaseCode(d, body.release_code);
         let total = 0;
         for (const it of items) {
           const qty = by(it.id).dispatch_qty === undefined ? it.packed_qty : Number(by(it.id).dispatch_qty);
@@ -444,7 +510,7 @@ async function advanceDispatch(id, body, user) {
           const rs = await q(`SELECT r.*, s.status sstatus, s.expiry_date, s.quantity sq FROM wms_reservations r JOIN wms_stock s ON s.id=r.stock_id WHERE r.dispatch_item_id=:i AND r.status='Active' AND r.deleted_at IS NULL ORDER BY r.id`, { i: it.id }, t);
           for (const r of rs) {
             if (left <= 0) break; const n = Math.min(left, r.quantity);
-            if (['Quarantined', 'Damaged', 'Expired'].includes(r.sstatus) || (r.expiry_date && r.expiry_date < today())) throw conflict('Reserved stock is no longer dispatchable (expired/quarantined/damaged).');
+            if (['On Hold', 'Quarantined', 'Damaged', 'Expired'].includes(r.sstatus) || (r.expiry_date && r.expiry_date < today())) throw conflict('Reserved stock is no longer dispatchable (expired/quarantined/damaged).');
             if (r.sq < n) throw conflict('Inventory would go negative.');
             const s = await one('SELECT * FROM wms_stock WHERE id=:i', { i: r.stock_id }, t);
             await run('UPDATE wms_stock SET quantity = quantity - :n, reserved_qty = reserved_qty - :n, updated_at=:u WHERE id=:i', { n, u: ts(), i: r.stock_id }, t);
@@ -465,12 +531,19 @@ async function advanceDispatch(id, body, user) {
         { const sy = await L.syncShipment(d.shipment_id, 'In Transit', `Dispatched from warehouse ${d.ref_no} (${total} units)`, user, t, { transporter_id: d.transporter_id, vehicle_id: d.vehicle_id, driver_id: d.driver_id }); if (sy) await audit(user, sy.skipped ? 'shipment_sync_skipped' : 'shipment_sync', 'wms_dispatches', id, sy); }
         await L.raiseStockAlerts(d.warehouse_id, t);
         break; }
-      case 'Delivered': patch.delivery_status = 'Delivered'; patch.delivered_at = ts(); patch.status = 'Completed'; break;
+      case 'Delivered': patch.delivered_to = body.delivered_to ? String(body.delivered_to).slice(0, 200) : null; patch.delivery_note = body.delivery_note ? String(body.delivery_note).slice(0, 1000) : d.delivery_note; patch.delivery_status = 'Delivered'; patch.delivered_at = ts(); patch.status = 'Completed'; break;
       default: break;
     }
     await update('wms_dispatches', id, patch, t); await audit(user, 'advance', 'wms_dispatches', id, { to });
     return id;
-  }).then((i) => dispatchDetail(i));
+  }).then((i) => dispatchDetail(i)).catch(async (e) => {
+    if (e.releaseDenied) {                             // logged outside the rolled-back transaction
+      const d = await C.get('wms_dispatches', id);
+      await require('./assets').raise(undefined, { warehouse_id: d.warehouse_id, kind: 'unauthorized_access', severity: 'critical', ref_type: 'dispatch', ref_id: id, message: `Failed release code at gate-out for ${d.ref_no}` });
+      await audit(user, 'release_denied', 'wms_dispatches', id, {});
+    }
+    throw e;
+  });
 }
 async function cancelDispatch(id, reason, user) {
   await C.need(user, 'dispatch', 'w');
@@ -490,4 +563,4 @@ async function pickingList(id) {
 C.hooks.wms_receipts = { before() { throw bad('Use the receiving workflow endpoints.'); } }; C.tbl('wms_receipts').noCreate = true;
 C.hooks.wms_dispatches = { before() { throw bad('Use the dispatch workflow endpoints.'); } }; C.tbl('wms_dispatches').noCreate = true;
 
-module.exports = { setWarehouseStatus, activeWarehouse, planAllocation, manualOverride, bumpLocation, adjustStock, transferStock, createReceipt, receiptDetail, advanceReceipt, createDispatch, dispatchDetail, advanceDispatch, cancelDispatch, pickingList, expireStock, addStock, notify, syncStatus };
+module.exports = { applyDelta, setWarehouseStatus, activeWarehouse, planAllocation, manualOverride, bumpLocation, adjustStock, transferStock, createReceipt, receiptDetail, advanceReceipt, createDispatch, dispatchDetail, advanceDispatch, cancelDispatch, pickingList, expireStock, addStock, notify, syncStatus };

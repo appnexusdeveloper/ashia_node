@@ -15,16 +15,23 @@
     cur = { t: t, id: id, name: name }; $('#w-detail').hidden = false; $('#w-title').textContent = name + ' (' + t + ')'; $('#w-msg').textContent = '';
     api('GET', '/admin/wallets-api/' + t + '/' + id).then(function (j) { var w = j.data.wallet; $('#w-bal').innerHTML = 'Balance: ' + n(w.balance) + ' ' + esc(w.currency) + (w.test_money ? ' <span style="background:#FFF4CC;border:1px solid #F5B800;padding:2px 8px;border-radius:6px;font-size:12px">TEST MONEY</span>' : ''); });
     api('GET', '/admin/wallets-api/' + t + '/' + id + '/transactions?per_page=50').then(function (j) {
-      $('#w-tx').innerHTML = (j.data.items.length ? j.data.items.map(function (x) { return '<tr><td>' + esc((x.created_at || '').slice(0, 16).replace('T', ' ')) + '</td><td>' + esc(x.type) + '</td><td>' + n(x.amount) + '</td><td>' + n(x.balance_after) + '</td><td>' + esc(x.reference || '') + '</td><td>' + esc(x.actor || '') + '</td><td>' + esc(x.note || '') + '</td></tr>'; }).join('') : '<tr><td colspan="7">No transactions yet.</td></tr>');
+      $('#w-tx').innerHTML = (j.data.items.length ? j.data.items.map(function (x) { return '<tr><td>' + esc((x.created_at || '').slice(0, 16).replace('T', ' ')) + '</td><td>' + esc(x.type) + '</td><td>' + n(x.amount) + (x.original_currency ? '<br><small>' + n(x.original_amount) + ' ' + esc(x.original_currency) + '</small>' : '') + '</td><td>' + n(x.balance_after) + '</td><td>' + esc(x.reference || '') + '</td><td>' + esc(x.actor || '') + '</td><td>' + esc(x.note || '') + '</td></tr>'; }).join('') : '<tr><td colspan="7">No transactions yet.</td></tr>');
     });
   }
   function act(kind) {
     if (!cur) return;
     api('POST', '/admin/wallets/' + cur.t + '/' + cur.id + '/' + kind, { amount: $('#w-amt').value, reason: $('#w-reason').value, reference: $('#w-ref').value }).then(function (j) {
       if (!j.success) { var e = j.errors ? Object.keys(j.errors).map(function (k) { return [].concat(j.errors[k]).join(' '); }).join(' ') : ''; $('#w-msg').textContent = (j.message || 'Failed') + ' ' + e; return; }
-      $('#w-msg').textContent = 'Done.'; $('#w-amt').value = ''; $('#w-reason').value = ''; open(cur.t, cur.id, cur.name); list();
+      $('#w-msg').textContent = 'Done.'; $('#w-amt').value = ''; $('#w-reason').value = ''; open(cur.t, cur.id, cur.name); list(); all();
     });
   }
+  function all() {
+    api('GET', '/admin/wallets-api/transactions?per_page=100').then(function (j) {
+      var items = (j.data && j.data.items) || [];
+      $('#w-all').innerHTML = items.length ? items.map(function (x) { return '<tr><td>' + esc((x.at || '').slice(0, 16).replace('T', ' ')) + '</td><td>' + esc(x.owner || '') + '<br><small>' + esc(x.owner_type) + '</small></td><td>' + esc(x.type) + '</td><td>' + n(x.amount) + ' ' + esc(x.currency) + (x.original_currency ? '<br><small>' + n(x.original_amount) + ' ' + esc(x.original_currency) + '</small>' : '') + ' <small>(TEST MONEY)</small></td><td>' + esc(x.source) + '</td><td>' + esc(x.reference || '') + '</td><td>' + esc(x.note || '') + '</td></tr>'; }).join('') : '<tr><td colspan="7">No test transactions yet.</td></tr>';
+    });
+  }
+  all();
   $('#w-go').onclick = list; $('#w-add').onclick = function () { act('credit'); }; $('#w-sub').onclick = function () { act('debit'); };
   list();
 })();

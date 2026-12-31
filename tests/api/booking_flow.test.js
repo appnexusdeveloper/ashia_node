@@ -6,6 +6,7 @@ if (process.env.DB_DIALECT !== 'sqlite' && process.env.ALLOW_WRITE_TESTS !== '1'
   throw new Error('These tests create records. Run them with `npm test` (isolated SQLite) - refusing to write to the configured database.');
 }
 process.env.APP_ENV = process.env.APP_ENV || 'local';
+process.env.BIDDING_FLOW = 'admin';   // fixed tariff / admin quote flow; the default transporter-bidding flow is covered by bidding.test.js and road_auto_flow.test.js
 const app = require('../../src/app');
 const models = require('../../src/models');
 
@@ -61,7 +62,7 @@ test('draft wizard: validation, ownership, review gating, submit creates a Submi
   const base0 = { service: 'domestic_road_freight_ftl', origin: 'Douala', destination: 'Yaoundé', pickup_latitude: 4.05, pickup_longitude: 9.70, pickup_address: 'Bonabéri', delivery_address: 'Mvan' };
   assert.equal((await api('POST', '/customer/bookings/drafts', { token: A, body: {} })).status, 422);
   assert.equal((await api('POST', '/customer/bookings/drafts', { token: A, body: { ...base0, service: 'bogus' } })).status, 422);
-  assert.equal((await api('POST', '/customer/bookings/drafts', { token: A, body: { ...base0, destination: 'douala' } })).status, 422);
+  assert.equal((await api('POST', '/customer/bookings/drafts', { token: A, body: { ...base0, destination: 'douala', delivery_address: base0.pickup_address } })).status, 422);   // same city is allowed for road freight, the same place is not
   const c = await api('POST', '/customer/bookings/drafts', { token: A, body: base0 });
   assert.equal(c.status, 201); const id = c.body.data.id;
   assert.equal((await api('GET', D(id), { token: B })).status, 404);                       // other customer
@@ -185,7 +186,7 @@ test('unsupported routes and zero-price tariffs never create a booking', async (
   const id = c.body.data.id;
   await api('PATCH', D(id), { token: A, body: { origin: 'Mars', destination: 'Douala', pickup_address: 'A', pickup_contact_name: 'Sender', pickup_contact_phone: '1', delivery_address: 'B', delivery_contact_name: 'Receiver', delivery_contact_phone: '2' } });
   await api('PUT', `${D(id)}/cargo`, { token: A, body: { category: 'food', description: 'Rice', weight_kg: 100, quantity: 1 } });
-  assert.equal((await api('PUT', `${D(id)}/vehicle`, { token: A, body: { vehicle_class: 'heavy' } })).status, 422);
+  assert.equal((await api('PUT', `${D(id)}/vehicle`, { token: A, body: { vehicle_class: 'heavy' } })).status, 200);   // road freight keeps the chosen class without a tariff
   await api('PUT', `${D(id)}/schedule`, { token: A, body: { pickup_date: days(2), slot: '08:00-10:00' } });
   await api('PUT', `${D(id)}/handling`, { token: A, body: { loading: 'dock', unloading: 'forklift' } });
   const review = (await api('GET', `${D(id)}/review`, { token: A })).body.data;
@@ -194,7 +195,9 @@ test('unsupported routes and zero-price tariffs never create a booking', async (
   // vehicle is optional: an unpriced route is no longer a 422 on the vehicle, it falls back to the manual-quote path
   assert.ok([201, 422].includes(submit.status));
   assert.equal((await api('POST', '/quotes/calculate', { token: A, body: { origin: 'Mars', destination: 'Douala', vehicle_class: 'heavy' } })).status, 422);
-  if (submit.status === 422) assert.equal(Number((await models.sequelize.query("SELECT COUNT(*) n FROM bookings", { type: "SELECT" }))[0].n), Number(before));
+  const afterQuote = Number((await models.sequelize.query('SELECT COUNT(*) n FROM bookings', { type: 'SELECT' }))[0].n);
+  if (submit.status === 422) assert.equal(afterQuote, Number(before));
+  else { assert.equal(submit.body.data.requires_quote, true, 'an unpriced route is only ever a quote request'); assert.equal(Number(submit.body.data.amount), 0); assert.equal(submit.body.data.invoice, undefined); }
 
   const now = new Date();
   await run("INSERT INTO tariffs (route,distance_km,vehicle_class,base_rate,per_km,valid_from,status,created_at,updated_at) VALUES ('Zero Origin → Zero Destination',10,'Heavy',0,0,:d,'Active',:t,:t)", { d: days(-1), t: now });
@@ -209,5 +212,5 @@ test('unsupported routes and zero-price tariffs never create a booking', async (
   assert.equal(zeroReview.pricing, null); assert.equal(zeroReview.ready_to_submit, false);
   const zeroSubmit = await api('POST', `${D(zeroId)}/submit`, { token: A });
   assert.equal(zeroSubmit.status, 422); assert.ok(zeroSubmit.body.error.field_errors['pricing.total']);
-  assert.equal(Number((await models.sequelize.query('SELECT COUNT(*) n FROM bookings', { type: 'SELECT' }))[0].n), Number(before));
+  assert.equal(Number((await models.sequelize.query('SELECT COUNT(*) n FROM bookings', { type: 'SELECT' }))[0].n), afterQuote, 'a zero-price tariff creates nothing');
 });

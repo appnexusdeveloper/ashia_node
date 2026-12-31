@@ -76,6 +76,9 @@ test('partner registration, address phones and vehicle compliance follow app con
   const invalidPhone = await api('PUT', '/partner/onboarding/address', { token, body: { city: 'N\'Djamena', state: 'Test State', country: 'TD', phone: '+2356612345656' } });
   assert.equal(invalidPhone.status, 422); assert.ok(invalidPhone.body.error.field_errors.phone);
   assert.equal((await api('PUT', '/partner/onboarding/address', { token, body: { city: 'N\'Djamena', state: 'Test State', country: 'TD', phone: '+23566123456' } })).status, 200);
+  // item 72: vehicles are locked until KYC + onboarding are approved and the transporter is Active (done in the back-office)
+  assert.equal((await api('POST', '/partner/vehicles', { token, body: {} })).body.error.code, 'PARTNER_NOT_ACTIVE');
+  await run("UPDATE transporters SET status='Active', onboarding_status='Approved', kyc_status='Approved' WHERE user_id=:u", { u: reg.body.data.user.id });
   const badVehicle = await api('POST', '/partner/vehicles', { token, body: { plate: `TD${stamp}X`, type: 'rigid_truck', capacity: '-5t' } }); assert.equal(badVehicle.status, 422);
   const vehicle = await api('POST', '/partner/vehicles', { token, body: { plate: `TD${stamp}Y`, type: 'rigid_truck', capacity: '5t' } });
   assert.equal(vehicle.status, 201, JSON.stringify(vehicle.body)); assert.equal(vehicle.body.data.verification_status, 'Pending'); assert.equal(vehicle.body.data.assignable, false);
@@ -89,6 +92,8 @@ test('customer: profile, bookings, shipments, invoices are scoped to the caller'
   assert.equal((await api('PATCH', '/customer/profile', { token: a.token, body: {} })).status, 422);
   assert.equal((await api('PATCH', '/customer/profile', { token: a.token, body: { city: 'Douala' } })).body.data.city, 'Douala');
 
+  // Tariff price + invoice at booking time is the quotation-first flow (bid_selection 'admin'); under the default 'customer' flow a road booking has no price until the customer picks a transporter.
+  await run("INSERT INTO smart_alert_settings (name, value, created_at, updated_at) VALUES ('bid_selection','admin',:t,:t)", { t: new Date() });
   // booking validation
   assert.equal((await api('POST', '/customer/bookings', { token: a.token, body: {} })).status, 422);
   assert.equal((await api('POST', '/customer/bookings', { token: a.token, body: { service: 'Road Freight FTL', origin: 'Douala', destination: 'Yaoundé', pickup_date: '2000-01-01' } })).status, 422);

@@ -19,10 +19,14 @@ test.before(async () => {
   assert.equal(r.status, 201, JSON.stringify(r.body)); A = r.body.data.access_token;
 });
 test.after(() => server.close());
+// Test mode takes payment from the test wallet only, so each payment below is funded first.
+const fund = async (amount) => { const r = await api('POST', '/customer/wallet/test-topup', { token: A, body: { amount } }); assert.ok(r.status < 300, JSON.stringify(r.body)); };
 
-test('methods expose code/label/sub_label/icon/is_enabled plus id/name', async () => {
-  const m = (await api('GET', '/payments/methods')).body.data.find((x) => x.code === 'mobile_money');
-  assert.deepEqual([m.id, m.name, m.label, m.sub_label, m.icon, m.is_enabled], ['mobile_money', 'Mobile Money', 'Mobile Money', 'Airtel / Moov', 'phone', true]);
+test('methods expose code/label/sub_label/icon/is_enabled plus id/name; test mode offers only the wallet', async () => {
+  const anon = (await api('GET', '/payments/methods')).body.data; assert.deepEqual(anon.map((x) => x.code), ['wallet']); assert.equal(anon[0].is_enabled, false);
+  await fund(1000);
+  const m = (await api('GET', '/payments/methods', { token: A })).body.data[0];
+  assert.deepEqual([m.id, m.name, m.label, m.icon, m.is_enabled, m.mode], ['wallet', 'Wallet', 'Wallet', 'wallet', true, 'test']);
 });
 
 test('approved booking without invoice: declaration, then fake payment settles it', async () => {
@@ -33,15 +37,17 @@ test('approved booking without invoice: declaration, then fake payment settles i
   const [bk] = await sql('SELECT id FROM bookings WHERE number=:n', { n: `BKG-FP${stamp}` });
   assert.equal((await api('POST', `/customer/bookings/${bk.id}/declarations`, { token: A, body: { accepted: false } })).status, 422);
   const d = await api('POST', `/customer/bookings/${bk.id}/declarations`, { token: A, body: { accepted: true } }); assert.equal(d.status, 201, JSON.stringify(d.body));
-  const p = await api('POST', '/payments/intents', { token: A, body: { booking_id: String(bk.id), method: 'mobile_money' } });
-  assert.equal(p.status, 201, JSON.stringify(p.body)); assert.equal(p.body.data.status, 'Paid'); assert.equal(p.body.data.test_payment, true);
+  assert.equal((await api('POST', '/payments/intents', { token: A, body: { booking_id: String(bk.id), method: 'mobile_money' } })).status, 422, 'test mode: wallet only');
+  await fund(1000);
+  const p = await api('POST', '/payments/intents', { token: A, body: { booking_id: String(bk.id), method: 'wallet' } });
+  assert.equal(p.status, 201, JSON.stringify(p.body)); assert.equal(p.body.data.status, 'succeeded'); assert.equal(p.body.data.payment_status, 'Paid'); assert.equal(p.body.data.test_payment, true);
   const [inv] = await sql('SELECT amount, paid FROM invoices WHERE booking_id=:b', { b: bk.id }); assert.equal(Number(inv.paid), Number(inv.amount));
   assert.equal(p.body.data.currency, 'XAF'); assert.equal(p.body.data.booking_id, bk.id);
   const g = await api('GET', `/payments/${p.body.data.id}`, { token: A }); assert.equal(g.body.data.currency, 'XAF'); assert.equal(g.body.data.booking_id, bk.id);
   const b = await api('GET', `/customer/bookings/${bk.id}`, { token: A }); assert.equal(b.body.data.payment_status, 'FULLY_PAID'); assert.equal(b.body.data.status, 'Confirmed');
   assert.equal(b.body.data.amount_paid, 5); assert.equal(b.body.data.balance_due, 0); assert.ok(b.body.data.last_paid_at); assert.equal(b.body.data.payments.length, 1); assert.equal(b.body.data.payments[0].number, p.body.data.number); assert.equal(b.body.data.payments[0].currency, 'XAF');
   const [row] = await sql('SELECT payment_status FROM bookings WHERE id=:b', { b: bk.id }); assert.equal(row.payment_status, 'Paid');
-  assert.equal((await api('POST', '/payments/intents', { token: A, body: { booking_id: String(bk.id), method: 'card' } })).status, 409, 'already paid');
+  assert.equal((await api('POST', '/payments/intents', { token: A, body: { booking_id: String(bk.id), method: 'wallet' } })).status, 409, 'already paid');
 });
 
 test('quoted quote: GET shape, accept raises invoice + approves booking, decline stores reason', async () => {
@@ -81,7 +87,8 @@ test('confirmation endpoint, paid_at timestamps and vehicle fallback', async () 
   const [cu] = await sql('SELECT id c FROM customers ORDER BY id DESC LIMIT 1'); const t = new Date();
   await models.sequelize.query("INSERT INTO bookings (number, customer_id, pickup_date, service, origin, destination, status, amount, currency, load_type, created_at, updated_at) VALUES (:n,:c,:t,'Road','Douala','Kribi','Approved',2000,'XAF','FTL',:t,:t)", { replacements: { n: `BKG-CF${stamp}`, c: cu.c, t } });
   const [bk] = await sql('SELECT id FROM bookings WHERE number=:n', { n: `BKG-CF${stamp}` });
-  const p = await api('POST', '/payments/intents', { token: A, body: { booking_id: String(bk.id), method: 'mobile_money' } }); assert.equal(p.status, 201);
+  await fund(5000);
+  const p = await api('POST', '/payments/intents', { token: A, body: { booking_id: String(bk.id), method: 'wallet' } }); assert.equal(p.status, 201, JSON.stringify(p.body));
   assert.match(p.body.data.paid_at, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
   const c = await api('GET', `/customer/bookings/${bk.id}/confirmation`, { token: A }); assert.equal(c.status, 200, JSON.stringify(c.body));
   const d = c.body.data; assert.equal(d.booking_number, `BKG-CF${stamp}`); assert.equal(d.status, 'Confirmed'); assert.equal(d.total, 2000); assert.equal(d.amount_paid, 2000); assert.equal(d.balance_due, 0);

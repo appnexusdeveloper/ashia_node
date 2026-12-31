@@ -74,11 +74,15 @@ async function onPayment(bookingId, gatewayRef, amount) {
 /** Delivery verified: pending becomes available to the transporter and commission becomes revenue. Idempotent. */
 async function release(bookingId, userId) {
   const s = await snapshotOf(bookingId); if (!s) return;
+  let earned = 0;
   await sequelize.transaction(async (t) => {
     const net = await bal('TRANSPORTER_PENDING', 'AND booking_id = :b', { b: bookingId }, t); const com = await bal('COMMISSION_PENDING', 'AND booking_id = :b', { b: bookingId }, t);
     if (net <= 0 && com <= 0) return;
-    await post(`release:${bookingId}`, bookingId, s.currency, [['TRANSPORTER_PENDING', net, 0, s.transporter_id], ['TRANSPORTER_AVAILABLE', 0, net, s.transporter_id], ['COMMISSION_PENDING', com, 0], ['PLATFORM_COMMISSION', 0, com]], 'Delivery verified', t, userId);
+    if (await post(`release:${bookingId}`, bookingId, s.currency, [['TRANSPORTER_PENDING', net, 0, s.transporter_id], ['TRANSPORTER_AVAILABLE', 0, net, s.transporter_id], ['COMMISSION_PENDING', com, 0], ['PLATFORM_COMMISSION', 0, com]], 'Delivery verified', t, userId)) earned = net;
   });
+  // the reverse order: a finance settlement already marked Paid for this trip has credited the wallet
+  if (earned && await one("SELECT p.id FROM dispatches d JOIN shipments sh ON sh.id = d.shipment_id JOIN transporter_payouts p ON p.id = d.payout_id WHERE sh.booking_id = :b AND p.status = 'Paid' LIMIT 1", { b: bookingId })) earned = 0;
+  await require('./Wallets').testMove('partner', s.transporter_id, 'credit', earned, s.currency, { bookingId, source: 'earning', reference: `EARN-${bookingId}`, note: 'Trip earning (fare minus commission)' }).catch((e) => console.error('[earnings] test wallet credit failed', bookingId, e.message));
 }
 const isReleased = async (bookingId) => !!(await one('SELECT id FROM marketplace_ledger WHERE txn_key = :k LIMIT 1', { k: `release:${bookingId}` }));
 
@@ -89,7 +93,7 @@ async function refund(bookingId, b, user) {
   if (!(amt > 0)) e.amount = 'Must be greater than zero.'; if (!ref) e.reference = 'The provider refund reference is required.'; if (!reason) e.reason = 'Required.';
   if (Object.keys(e).length) throw err(422, 'Invalid refund.', e);
   if (await isReleased(bookingId)) throw err(409, 'Earnings were already released to the transporter; handle this as a dispute.');
-  return sequelize.transaction(async (t) => {
+  const out = await sequelize.transaction(async (t) => {
     if (sequelize.getDialect() === 'postgres') await q('SELECT id FROM booking_offers WHERE booking_id = :b FOR UPDATE', { b: bookingId }, t);
     if (await one('SELECT id FROM marketplace_ledger WHERE txn_key = :k LIMIT 1', { k: `refund:${ref}` }, t)) return { duplicate: true };
     const sums = await one("SELECT COALESCE(SUM(CASE WHEN account='GATEWAY_CLEARING' THEN debit - credit ELSE 0 END),0) v FROM marketplace_ledger WHERE booking_id = :b", { b: bookingId }, t);
@@ -102,6 +106,8 @@ async function refund(bookingId, b, user) {
     await run('UPDATE booking_offers SET payment_status = :s, updated_at = :n WHERE booking_id = :b', { s: amt >= held ? 'REFUNDED' : 'PARTIALLY_REFUNDED', n: now(), b: bookingId }, t);
     return { booking_id: Number(bookingId), refunded: amt, currency: s.currency };
   });
+  if (!out.duplicate) { const bk = await one('SELECT customer_id FROM bookings WHERE id = :b', { b: bookingId }); await require('./Wallets').testMove('customer', bk && bk.customer_id, 'credit', amt, s.currency, { bookingId, source: 'refund', reference: ref, note: `Refund: ${reason}` }); }
+  return out;
 }
 
 // ── transporter wallet
@@ -159,6 +165,7 @@ async function decideWithdrawal(id, action, b, user) {
     if (to === 'REJECTED' || to === 'FAILED') await post(`wdrev:${w.id}`, null, w.currency, [['PAYOUT_CLEARING', a, 0, tr], ['TRANSPORTER_AVAILABLE', 0, a, tr]], `Withdrawal ${to.toLowerCase()}: ${reason}`, t, user.id);
     if (to === 'PAID') await post(`wdpaid:${w.id}`, null, w.currency, [['PAYOUT_CLEARING', a, 0, tr], ['GATEWAY_CLEARING', 0, a]], `Payout ${ref}`, t, user.id);
   });
+  if (to === 'PAID') await require('./Wallets').testMove('partner', w.transporter_id, 'debit', Number(w.amount), w.currency, { source: 'withdrawal', reference: `WD-${w.id}`, note: 'Simulated withdrawal' }).catch((e) => console.error('[earnings] test withdrawal debit failed', w.id, e.message));
   require('./SmartAlert').notifyPartner(w.transporter_id, `Withdrawal ${to.toLowerCase()}`, `Your withdrawal of ${w.amount} ${w.currency} is ${to.toLowerCase()}${reason ? ': ' + reason : ''}.`, { notification_type: 'payout', booking_id: 0 });
   return one('SELECT * FROM withdrawal_requests WHERE id = :i', { i: id });
 }

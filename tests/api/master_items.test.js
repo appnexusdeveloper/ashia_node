@@ -31,7 +31,7 @@ test('vehicle type: capacity validation + kg lookup; service category list; syst
 });
 
 test('tax rules: effective-date lookup, overlap rejected, document rules scoped', async () => {
-  const base = { country: 'CM', tax_type: 'VAT', rate: '15', calc_method: 'On subtotal', effective_from: '2030-01-01', effective_until: '2030-12-31' };
+  const base = { country: 'CM', tax_type: 'VAT', amount_type: 'Percentage', rate: '15', calc_method: 'On subtotal', effective_from: '2030-01-01', effective_until: '2030-12-31' };
   const t = await M.save('tax-vat', { name: 'Test VAT 2030', ...base }, 1);
   await assert.rejects(() => M.save('tax-vat', { name: 'Test VAT Overlap', ...base, effective_from: '2030-06-01', effective_until: '' }), /Overlaps/);
   await assert.rejects(() => M.save('tax-vat', { name: 'Bad Rate', ...base, rate: '150', effective_from: '2031-01-01' }), /valid number/);

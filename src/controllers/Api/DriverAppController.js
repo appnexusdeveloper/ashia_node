@@ -67,7 +67,7 @@ async function places(a, s) {
           const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 4000);
           const j = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(text)}&key=${encodeURIComponent(key)}`, { signal: ctl.signal }).then((x) => x.json()).finally(() => clearTimeout(to));
           const loc = j && j.status === 'OK' && j.results && j.results[0] && j.results[0].geometry && j.results[0].geometry.location;
-          if (loc) { await sequelize.query('UPDATE booking_addresses SET latitude = :la, longitude = :lo WHERE id = :i', { replacements: { la: loc.lat, lo: loc.lng, i: r.id } }); r.latitude = loc.lat; r.longitude = loc.lng; }
+          if (loc) { await sequelize.query('UPDATE booking_addresses SET latitude = :la, longitude = :lo WHERE id = :i', { replacements: { la: loc.lat, lo: loc.lng, i: r.id } }); r.latitude = loc.lat; r.longitude = loc.lng; await require('../../services/LocalMoves').setMoveType(s.booking_id); }
         } catch (e) { /* leave null */ }
       }
       const mk = (r, fb) => ({ name: (r && (r.company || r.name)) || fb || null, address: (r && [r.address, r.city, r.country].filter(Boolean).join(', ')) || fb || null, lat: r && r.latitude != null ? Number(r.latitude) : null, lng: r && r.longitude != null ? Number(r.longitude) : null });
@@ -126,14 +126,32 @@ async function asg(req) {
   const a = await Dispatch.findOne({ where: { id: parseInt(req.params.id, 10) || 0, driver_id: req.driver.id } });
   if (a && a.shipment_id && req.method !== 'GET') { try { const [u] = await sequelize.query("SELECT id FROM dispatch_jobs WHERE shipment_id = :s AND driver_id = :d AND acceptance_status IS NOT NULL AND acceptance_status <> 'accepted' LIMIT 1", { replacements: { s: a.shipment_id, d: req.driver.id }, type: 'SELECT' }); if (u) throw new ApiError(409, 'This job has not been accepted by the transporter yet.', {}, 'job_not_accepted'); } catch (e) { if (e instanceof ApiError) throw e; } }
   if (!a || !(await jobBacked(a, req.driver.id))) throw new ApiError(404, 'Assignment not found.');
+  // a booking on a shared trip is moved stop by stop (/driver/shared-stops); location, SOS, incident and message calls stay per assignment
+  if (req.method !== 'GET' && a.shipment_id && !/location|track|ping|sos|incident|breakdown|message|chat|call/i.test(req.path)) {
+    const [s] = await sequelize.query("SELECT m.trip_id FROM shipments x JOIN shared_trip_bookings m ON m.booking_id = x.booking_id AND m.status = 'active' JOIN shared_trips t ON t.id = m.trip_id AND t.status IN ('planned','in_progress') WHERE x.id = :s LIMIT 1", { replacements: { s: a.shipment_id }, type: 'SELECT' });
+    if (s) throw new ApiError(409, 'This booking is on a shared trip. Use the shared trip stop list.', { shared_trip_id: Number(s.trip_id) }, 'USE_SHARED_STOPS');
+  }
   return a;
 }
 const STATE_LABEL = { assigned: 'Assigned', accepted: 'Accepted', inspected: 'Inspection done', at_pickup: 'At pickup', loading: 'Loading', loaded: 'Loaded', in_transit: 'In transit', at_delivery: 'At delivery', delivered: 'Delivered', closed: 'Closed', cancelled: 'Cancelled', rejected: 'Rejected', reassigned: 'Reassigned' };
 const STATE_ORDER = ['assigned', 'accepted', 'inspected', 'at_pickup', 'loading', 'loaded', 'in_transit', 'at_delivery', 'delivered', 'closed'];
 const stateLabel = (st) => STATE_LABEL[st] || String(st || '').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
 const PCT = { assigned: 0, accepted: 5, inspected: 10, at_pickup: 15, loading: 20, loaded: 30, in_transit: 60, at_delivery: 90, delivered: 95, closed: 100 };   // trip progress ring (percent) by trip state
+/** Delivered on the booking but no proof of delivery yet (e.g. moved by the office or, earlier, by the transporter): the trip stays open for its driver. */
+async function podPending(a) {
+  if (!a.shipment_id || a.status === 'Cancelled') return false;
+  const [x] = await sequelize.query(`SELECT o.booking_id FROM shipments s JOIN booking_offers o ON o.booking_id = s.booking_id WHERE s.id = :s AND o.booking_status = 'DELIVERED' AND o.driver_id = :d AND COALESCE(s.pod_path, '') = ''
+    AND NOT EXISTS (SELECT 1 FROM driver_records r WHERE r.dispatch_id = :a AND r.kind = 'pod' AND r.status <> 'rejected')`, { replacements: { s: a.shipment_id, d: a.driver_id, a: a.id }, type: 'SELECT' });
+  if (!x) return false;
+  const [t] = await sequelize.query("SELECT pod_status FROM trip_state WHERE booking_id = :b", { replacements: { b: x.booking_id }, type: 'SELECT' }).catch(() => []);
+  return !(t && ['approved', 'uploaded'].includes(t.pod_status));
+}
 async function stateOf(a) {
   if (a.status === 'Cancelled') return 'cancelled';
+  if (await podPending(a)) {   // the driver still has to arrive (unless already recorded) and file the proof
+    const arrived = await R.findOne({ where: { dispatch_id: a.id, [Op.or]: [{ kind: 'delivery_arrival' }, { kind: 'state', status: 'at_delivery' }] } });
+    return arrived ? 'at_delivery' : 'in_transit';
+  }
   if (a.status === 'Completed') return 'closed';
   const s = await R.findOne({ where: { dispatch_id: a.id, kind: 'state' }, order: [['id', 'DESC']] });
   return s ? s.status : 'assigned';
@@ -295,13 +313,15 @@ async function tripView(req, a) {
   const adm = await adminIds(a);
   const [s, v, state] = await Promise.all([a.shipment_id ? Shipment.findByPk(a.shipment_id) : null, a.vehicle_id ? Vehicle.findByPk(a.vehicle_id) : null, stateOf(a)]);
   const ack = await R.findOne({ where: { dispatch_id: a.id, kind: 'state', status: 'accepted' } });
+  const open = await podPending(a);
   const bi = await bookingInfo(s); const tc = a.shipment_id ? await require('../../services/TripControl').driverStatus(a.shipment_id) : null;   // the trip's one stage, as the Driver app reads it (confirmed ... completed, on_hold)
   // a driver must never see the customer's price: shipment.value is the booking amount, so send the declared goods value (or nothing) as cargo_value instead
   let declared = null; try { if (s && s.booking_id) { const cg = await sequelize.query('SELECT declared_value FROM booking_cargo_details WHERE booking_id = :b', { replacements: { b: s.booking_id }, type: 'SELECT' }); if (cg[0] && Number(cg[0].declared_value) > 0) declared = Number(cg[0].declared_value); } } catch (e) { /* none */ }
   const xbCorridor = await require('../../services/CrossBorderApp').corridorOfShipment(a.shipment_id).catch(() => null); const teta = s ? await require('../../services/TripEta').forShipment(s) : null;   /* the same ETA the customer and transporter see */
   const load = await require('../../services/Household').view(s && s.booking_id);
+  const xbTrip = xbCorridor ? await require('../../services/CrossBorderView').tripFields(a.shipment_id, a.driver_id) : {};
   return {
-    ...load, id: a.id, assignment_id: adm.assignment_id, job_id: adm.job_id, job_number: adm.job_number, reference: s ? s.number : `TRIP-${a.id}`, trip_reference: s ? s.number : `TRIP-${a.id}`, border_steps_enabled: bi.cross_border === true || !!xbCorridor, relay_handover_enabled: bi.cross_border === true || !!xbCorridor, status: tc ? tc.status : state, status_label: tc ? tc.status_label : stateLabel(state), internal_status: state, ...(tc ? { stage: tc.stage, stage_label: tc.stage_label, on_hold: tc.on_hold, hold_reason: tc.hold_reason, pod_status: tc.pod_status, booking_id: tc.booking_id } : {}), progress: PCT[state] || 0, progress_percent: PCT[state] || 0, cross_border: bi.cross_border === true || !!xbCorridor, is_cross_border: bi.cross_border === true || !!xbCorridor, corridor: xbCorridor, dispatch_status: a.status, dispatched_at: a.dispatched_at, completed_at: a.completed_at, accepted_at: ack ? ack.created_at : null,
+    ...load, ...xbTrip, id: a.id, assignment_id: adm.assignment_id, job_id: adm.job_id, job_number: adm.job_number, reference: s ? s.number : `TRIP-${a.id}`, trip_reference: s ? s.number : `TRIP-${a.id}`, border_steps_enabled: bi.cross_border === true || !!xbCorridor, relay_handover_enabled: bi.cross_border === true || !!xbCorridor, status: tc ? tc.status : state, status_label: tc ? tc.status_label : stateLabel(state), pod_pending: open, internal_status: state, ...(tc ? { stage: tc.stage, stage_label: tc.stage_label, on_hold: tc.on_hold, hold_reason: tc.hold_reason, pod_status: tc.pod_status, booking_id: tc.booking_id } : {}), progress: PCT[state] || 0, progress_percent: PCT[state] || 0, cross_border: bi.cross_border === true || !!xbCorridor, is_cross_border: bi.cross_border === true || !!xbCorridor, corridor: xbCorridor, dispatch_status: a.status, dispatched_at: a.dispatched_at, completed_at: a.completed_at, accepted_at: ack ? ack.created_at : null,
     service: s && s.service, origin: s && s.origin, destination: s && s.destination, eta: teta && teta.eta_at ? teta.eta_at : (s && s.eta), scheduled_eta: teta ? teta.scheduled_eta : null, eta_remaining_minutes: teta ? teta.remaining_minutes : null, eta_basis: teta ? teta.basis : null, containers: (s && s.containers) || bi.container_qty || null, cargo_value: declared, cargo_weight_kg: bi.weight_kg, requested_vehicle_type: bi.vehicle_type, pickup_date: bi.pickup_date || (s && s.pickup_date) || null, pickup_time: bi.pickup && bi.pickup.time, pickup_contact: bi.pickup ? { name: bi.pickup.name, company: bi.pickup.company || null, phone: bi.pickup.phone } : null, pickup_instructions: bi.pickup && bi.pickup.instructions, shipment_status: s && s.status,
     vehicle: v ? { id: v.id, plate: v.plate, type: v.type, capacity: v.capacity, ...capInfo(v.capacity) } : null, receiver: (s && (s.receiver_name || s.receiver_phone)) || bi.delivery ? { name: (s && s.receiver_name) || (bi.delivery && bi.delivery.name) || null, phone: (s && s.receiver_phone) || (bi.delivery && bi.delivery.phone) || null } : null,
   };
@@ -309,7 +329,7 @@ async function tripView(req, a) {
 const TAB = { upcoming: ['assigned', 'accepted', 'inspected'], active: ['at_pickup', 'loading', 'loaded', 'in_transit', 'at_delivery'], completed: ['delivered', 'closed'], cancelled: ['cancelled'], rejected: ['rejected'], reassigned: ['reassigned'] };
 /** A trip is under way from "trip started" up to unloading, by the driver's own state OR the booking's one trip stage (Unloading has no state of its own in the driver app, so the status alone missed it). */
 const ACTIVE_STAGES = ['trip_started', 'at_pickup', 'loading', 'loaded', 'in_transit', 'at_delivery', 'unloading'];
-const isActiveTrip = (t) => !!t && t.stage !== 'completed' && t.stage !== 'delivered' && !['delivered', 'closed', 'cancelled', 'rejected', 'reassigned'].includes(t.internal_status) && (TAB.active.includes(t.internal_status || t.status) || ACTIVE_STAGES.includes(t.stage));
+const isActiveTrip = (t) => !!t && (!!t.pod_pending || t.stage !== 'completed' && t.stage !== 'delivered' && !['delivered', 'closed', 'cancelled', 'rejected', 'reassigned'].includes(t.internal_status) && (TAB.active.includes(t.internal_status || t.status) || ACTIVE_STAGES.includes(t.stage)));
 /** Item 100: a trip is real only when Admin's dispatch_jobs holds a job for that shipment with this driver on it (i.e. it was assigned via Admin / the transporter).
  *  Rows that exist only in the legacy `dispatches` table (seed/test data, stray inserts) are never shown to the driver. */
 async function jobBacked(a, driverId) {
@@ -322,6 +342,18 @@ async function jobBacked(a, driverId) {
 async function allTrips(req) {
   await driverOf(req); const rows = await Dispatch.findAll({ where: { driver_id: req.driver.id }, order: [['id', 'DESC']] });
   const ok = await Promise.all(rows.map((a) => jobBacked(a, req.driver.id))); return rows.filter((_, i) => ok[i]);
+}
+/** Trips the driver rejected or was moved off. They are no longer theirs, so only the reference, route, date and reason are returned. */
+async function leftTrips(req, mine) {
+  const rows = await sequelize.query(`SELECT e.shipment_id, e.event, e.detail, e.created_at, s.number, b.origin, b.destination FROM driver_assignment_events e JOIN shipments s ON s.id = e.shipment_id LEFT JOIN bookings b ON b.id = s.booking_id WHERE e.driver_id = :d AND e.event IN ('Rejected','Reassigned') ORDER BY e.id DESC`, { replacements: { d: req.driver.id }, type: 'SELECT' });
+  const own = await sequelize.query(`SELECT p.shipment_id, 'Rejected' event, NULL detail, r.created_at, s.number, b.origin, b.destination FROM driver_records r JOIN dispatches p ON p.id = r.dispatch_id JOIN shipments s ON s.id = p.shipment_id LEFT JOIN bookings b ON b.id = s.booking_id WHERE r.driver_id = :d AND r.kind = 'rejection' ORDER BY r.id DESC`, { replacements: { d: req.driver.id }, type: 'SELECT' });
+  const seen = new Set(mine.map((x) => String(x.reference))); const out = [];
+  for (const r of [...rows, ...own]) {
+    if (seen.has(String(r.number))) continue; seen.add(String(r.number));
+    const status = r.event.toLowerCase();
+    out.push({ id: null, reference: r.number, trip_reference: r.number, status, internal_status: status, status_label: r.event, pickup_city: r.origin, destination_city: r.destination, reason: r.detail ? String(r.detail).replace(/ \[a\d+\]$/, '') : null, changed_at: r.created_at });
+  }
+  return out;
 }
 async function tripsByStatus(req) {
   const rows = await allTrips(req); const views = await Promise.all(rows.map((a) => tripView(req, a)));
@@ -569,7 +601,7 @@ const H = {
     const d = await driverOf(req); const trips = await tripsByStatus(req); const av = { online: false, ...(await kv(req, 'availability')) };
     const unread = await R.count({ where: { driver_id: d.id, kind: 'notification', status: 'unread' } }); const sec = await kv(req, 'activation');
     const active = trips.find((t) => isActiveTrip(t)) || null;
-    return ok(res, { driver: { name: d.name, code: d.code, rating: d.rating, status: d.status }, availability: av, current_trip: active, stats: { upcoming: trips.filter((t) => TAB.upcoming.includes(t.status)).length, active: trips.filter((t) => isActiveTrip(t)).length, completed: trips.filter((t) => TAB.completed.includes(t.status)).length }, unread_notifications: unread, account_state: { activated: !!sec.confirmed_at, status: d.status }, quick_actions: el.eligible ? M.quickActions : [], restricted: !el.eligible, restriction_reasons: el.reasons });
+    return ok(res, { driver: { name: d.name, code: d.code, rating: d.rating, status: d.status }, availability: av, current_trip: active, stats: { upcoming: trips.filter((t) => TAB.upcoming.includes(t.internal_status || t.status)).length, active: trips.filter((t) => isActiveTrip(t)).length, completed: trips.filter((t) => TAB.completed.includes(t.internal_status || t.status)).length }, unread_notifications: unread, account_state: { activated: !!sec.confirmed_at, status: d.status }, quick_actions: el.eligible ? M.quickActions : [], restricted: !el.eligible, restriction_reasons: el.reasons });
   },
   async briefing(req, res) { await driverOf(req); return ok(res, { date: new Date().toISOString().slice(0, 10), items: M.briefing, announcements: (await R.findAll({ where: { kind: 'announcement' }, order: [['id', 'DESC']], limit: 5 })).map(out) }); },
     async availabilitySet(req, res) {
@@ -590,7 +622,7 @@ const H = {
     },
   async autoAccept(req, res) { await driverOf(req); const v = (req.body || {}).enabled; if (typeof v !== 'boolean') throw E('enabled', 'The enabled field must be true or false.'); return ok(res, await kv(req, 'availability', { auto_accept: v }), 'Updated.'); },
   async schedule(req, res) { const date = req.query.date; const t = (await tripsByStatus(req)).filter((x) => !date || String(x.eta || x.dispatched_at || '').slice(0, 10) === date); return ok(res, t); },
-  async duty(req, res) { await driverOf(req); await reconcile(req, await eligibility(req)); const t = await tripsByStatus(req); const av = await kv(req, 'availability'); return ok(res, { date: new Date().toISOString().slice(0, 10), online: !!av.online, trips_today: t.filter((x) => TAB.active.includes(x.status) || TAB.upcoming.includes(x.status)).length, completed: t.filter((x) => TAB.completed.includes(x.status)).length, hours_driven: 0, rest_required: false }); },
+  async duty(req, res) { await driverOf(req); await reconcile(req, await eligibility(req)); const t = await tripsByStatus(req); const av = await kv(req, 'availability'); return ok(res, { date: new Date().toISOString().slice(0, 10), online: !!av.online, trips_today: t.filter((x) => TAB.active.includes(x.internal_status || x.status) || TAB.upcoming.includes(x.internal_status || x.status)).length, completed: t.filter((x) => TAB.completed.includes(x.internal_status || x.status)).length, hours_driven: 0, rest_required: false }); },
   // ── notifications ──
   async notifications(req, res) { await driverOf(req); const t = req.query.type; const rows = (await list(req, 'notification', {})).map(out).filter((n) => !t || t === 'all' || n.type === t); return ok(res, pager(req, rows)); },
   async unread(req, res) { await driverOf(req); return ok(res, { count: await R.count({ where: { driver_id: req.driver.id, kind: 'notification', status: 'unread' } }) }); },
@@ -619,7 +651,7 @@ const H = {
   async instructions(req, res) { const a = await asg(req); const ins = await R.findAll({ where: { dispatch_id: a.id, kind: 'instruction' } }); return ok(res, { instructions: [...(await customerNotes(a.shipment_id)), ...(ins.length ? ins.map(out) : M.defaultInstructions)], acknowledged: !!(await R.findOne({ where: { dispatch_id: a.id, kind: 'instructions_ack' } })) }); },
   async jobDocs(req, res) { const a = await asg(req); const rows = await R.findAll({ where: { dispatch_id: a.id, kind: { [Op.in]: ['job_document', 'loading_document'] } }, order: [['id', 'DESC']] }); return ok(res, rows.map((r) => withLink(req, r))); },
   async jobDocDownload(req, res) { const a = await asg(req); const r = await R.findOne({ where: { id: parseInt(req.params.docId, 10) || 0, dispatch_id: a.id, kind: { [Op.in]: ['job_document', 'loading_document'] } } }); const f = r && (J(r.data).files || [])[0]; if (!f) throw new ApiError(404, 'Document not found.'); return ok(res, link(req, f.path)); },
-  async accept(req, res) { const a = await asg(req); { const cur = await stateOf(a); if (cur !== 'assigned' && TAB.upcoming.concat(TAB.active, TAB.completed).includes(cur)) return ok(res, { trip_state: cur }, 'Trip already accepted.'); } await step(req, a, ['assigned'], 'accepted'); await require('../../services/driver/ops').driverResponded(req.driver.id, a.shipment_id, 'accept').catch(() => {}); if (['Available', 'Off Duty', 'Active', 'Unavailable'].includes(req.driver.status)) await req.driver.update({ status: 'Assigned' }); await notify(req, 'Trip accepted', `Trip ${a.id} accepted.`, 'trips', a); return ok(res, { trip_state: 'accepted' }, 'Trip accepted.'); },
+  async accept(req, res) { const a = await asg(req); { const cur = await stateOf(a); if (cur !== 'assigned' && TAB.upcoming.concat(TAB.active, TAB.completed).includes(cur)) return ok(res, { trip_state: cur }, 'Trip already accepted.'); } await step(req, a, ['assigned'], 'accepted'); await H.driverAccepted(req, a).catch((e) => console.error('[driver] accept notice failed', e.message)); await require('../../services/driver/ops').driverResponded(req.driver.id, a.shipment_id, 'accept').catch(() => {}); if (['Available', 'Off Duty', 'Active', 'Unavailable'].includes(req.driver.status)) await req.driver.update({ status: 'Assigned' }); await notify(req, 'Trip accepted', `Trip ${a.id} accepted.`, 'trips', a); return ok(res, { trip_state: 'accepted' }, 'Trip accepted.'); },
   async reject(req, res) { const a = await asg(req); const b = req.body || {}; need(b, ['reason']); if (!M.rejectionReasons.some((r) => r.code === b.reason)) throw E('reason', 'Choose a valid rejection reason.'); await step(req, a, ['assigned', 'accepted'], 'rejected', b.comment); await require('../../services/driver/ops').driverResponded(req.driver.id, a.shipment_id, 'reject', b.comment || b.reason).catch(() => {}); await add(req, 'rejection', { reason: b.reason, comment: b.comment || null }, { a, status: 'rejected' }); return ok(res, { trip_state: 'rejected' }, 'Trip rejected. Dispatch has been notified.'); },
   async readiness(req, res) {
     const a = await asg(req); const insp = await R.findOne({ where: { dispatch_id: a.id, kind: 'inspection', status: { [Op.in]: ['submitted', 'approved'] } } });
@@ -722,7 +754,14 @@ const H = {
     const sh = await Shipment.findAll({ where: { id: { [Op.in]: done.map((d) => d.shipment_id).filter(Boolean) } } }); const rated = sh.filter((s) => s.customer_rating);
     return ok(res, { trips_completed: done.length, trips_total: rows.length, rating: rated.length ? +(rated.reduce((s, x) => s + x.customer_rating, 0) / rated.length).toFixed(1) : Number(req.driver.rating) || 0, incidents: inc });
   },
-  async history(req, res) { const t = await tripsByStatus({ ...req, query: { ...req.query, status: undefined } }); const tab = req.query.tab || 'all'; return ok(res, pager(req, t.filter((x) => tab === 'all' || (tab === 'completed' ? TAB.completed.includes(x.status) : TAB.active.includes(x.status))))); },
+  async history(req, res) {
+    const tab = String(req.query.tab || 'all'); await driverOf(req);
+    const mine = await tripsByStatus({ driver: req.driver, apiUser: req.apiUser, protocol: req.protocol, get: (h) => req.get(h), params: req.params, method: req.method, query: {} });
+    if (tab === 'rejected' || tab === 'reassigned') return ok(res, pager(req, (await leftTrips(req, mine)).filter((x) => x.status === tab)));
+    if (tab === 'all') return ok(res, pager(req, [...mine, ...(await leftTrips(req, mine))]));
+    const states = TAB[tab] || [];
+    return ok(res, pager(req, mine.filter((x) => states.includes(x.internal_status || x.status))));
+  },
   // ── earnings ──
   async earningsRows(req) {
     await driverOf(req); const trips = (await allTrips(req)).filter((a) => a.status === 'Completed'); const pay = await DriverPayout.findAll({ where: { driver_id: req.driver.id } });
@@ -803,6 +842,7 @@ H.isCrossBorder = async (a) => { const s = a && a.shipment_id ? await Shipment.f
 /** Delivery arrival must be at the delivery point: the app's position (or the latest ping) has to be within 500 m, unless the driver gives an override reason (stored on the record for Admin). */
 H.deliveryProximity = async (b, a) => {
   try {
+    if (require('../../services/FleetGeo').deliveryCheckSkipped()) return;
     if (b && String(b.override_reason || '').trim().length >= 3) return;   // the reason is recorded after the arrival is accepted (H.bookingNote in the route's `after`)
     const s = a && a.shipment_id ? await Shipment.findByPk(a.shipment_id) : null; const de = (await places(a, s)).delivery; if (!de || de.lat == null || de.lng == null) return;
     let pos = b && b.lat != null && b.lng != null ? { lat: Number(b.lat), lng: Number(b.lng) } : null;
@@ -817,6 +857,15 @@ H.deliveryProximity = async (b, a) => {
 H.bookingNote = async (a, action, remarks) => {
   const s = a && a.shipment_id ? await Shipment.findByPk(a.shipment_id) : null; if (!s || !s.booking_id) return;
   await sequelize.query("INSERT INTO booking_status_history (booking_id, kind, from_status, to_status, action, remarks, user_name, user_role, created_at) VALUES (:b,'trip',NULL,NULL,:a,:r,'Driver app','driver',:n)", { replacements: { b: s.booking_id, a: action, r: remarks || null, n: new Date() } });
+};
+/** Acceptance is not a trip stage, so it is put on the booking timeline and told to the customer and transporter here. */
+H.driverAccepted = async (req, a) => {
+  const s = a.shipment_id ? await Shipment.findByPk(a.shipment_id) : null; if (!s || !s.booking_id) return;
+  await H.bookingNote(a, 'Driver accepted the trip', req.driver.name ? `Driver: ${req.driver.name}` : null);
+  const [o] = await sequelize.query('SELECT o.transporter_id, b.customer_id, b.number FROM booking_offers o JOIN bookings b ON b.id = o.booking_id WHERE o.booking_id = :b', { replacements: { b: s.booking_id }, type: 'SELECT' }); if (!o) return;
+  const text = `The driver accepted the trip for booking ${o.number}.`;
+  if (o.customer_id) await require('../../services/Notifier').notify(o.customer_id, 'trip_milestone', 'Driver accepted', text, { booking_id: s.booking_id, type: 'trip_milestone' });
+  if (Number(o.transporter_id) > 0) await require('../../services/SmartAlert').notifyPartner(o.transporter_id, 'Driver accepted', text, { notification_type: 'trip_update', booking_id: s.booking_id });
 };
 /** Keeps the shipment and the booking history in step with a trip that is at the delivery point (also heals trips that arrived before this sync existed). */
 H.syncDeliveryStage = async (a) => {

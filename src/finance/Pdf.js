@@ -34,10 +34,10 @@ const invoice = (inv) => render((doc) => {
   doc.moveDown(0.5); for (const [k, v] of sum) { const bold = ['Grand total', 'Outstanding'].includes(k); doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(bold ? 11 : 9.5).fillColor(bold ? NAVY : INK).text(k, 330, doc.y, { width: 100, continued: false }); doc.text(v, 430, doc.y - (bold ? 13 : 12), { width: 125, align: 'right' }); doc.moveDown(0.15); }
   if (inv.notes) { doc.moveDown().font('Helvetica').fontSize(9).fillColor(GREY).text(`Notes: ${inv.notes}`, 40, doc.y, { width: 300 }); } footer(doc);
 });
-const receipt = (p, inv, customer) => render((doc) => {
-  header(doc, 'PAYMENT RECEIPT', p.number); kv(doc, [['Received from', customer && customer.name], ['Invoice', inv.number], ['Payment date', String(p.paid_on).slice(0, 10)], ['Method', p.method], ['Reference', p.reference || p.number], ['Amount received', money(p.amount, inv.currency)], ['Invoice outstanding', money(inv.outstanding, inv.currency)], ['Status', p.status]]);
+const receipt = async (p, inv, customer) => { const w = await require('../services/Wallets').paymentDebit(p.number); return render((doc) => {
+  header(doc, 'PAYMENT RECEIPT', p.number); kv(doc, [['Received from', customer && customer.name], ['Invoice', inv.number], ['Payment date', String(p.paid_on).slice(0, 10)], ['Method', p.method], ['Reference', p.reference || p.number], ['Amount received', money(p.amount, w.original_currency || p.currency || inv.currency)], ...(w.original_currency ? [['Taken from wallet', `${money(w.wallet_amount, w.wallet_currency)} (1 ${w.original_currency} = ${w.fx_rate} ${w.wallet_currency})`]] : []), ['Invoice outstanding', money(inv.outstanding, inv.currency)], ['Status', p.status]]);
   doc.moveDown(2).font('Helvetica').fontSize(9).fillColor(GREY).text('Thank you for your payment. This receipt is evidence of payment received by ASHIA Logistics.', 40, doc.y, { width: 400 }); footer(doc);
-});
+}); };
 const advice = (kind, s) => render((doc) => {
   header(doc, 'PAYMENT ADVICE', s.number); kv(doc, [[kind === 'driver' ? 'Driver' : 'Transporter', s.payee_name], ['Reference', s.number], ['Trips', s.trip_ref], ['Status', s.display_status || s.status], ['Currency', s.currency]]); doc.moveDown();
   const rows = kind === 'driver' ? [['Base salary', s.base_salary], ['Trip allowance', s.trip_allowance], ['Daily allowance', s.daily_allowance], ['Night allowance', s.night_allowance], ['Food allowance', s.food_allowance], ['Accommodation allowance', s.accommodation_allowance], ['Fuel reimbursement', s.fuel_reimbursement], ['Other allowances', s.other_allowance], ['Deductions', `-${s.deductions}`], ['Advance recovery', `-${s.advance_recovery}`]]

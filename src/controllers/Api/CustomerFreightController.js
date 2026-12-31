@@ -137,7 +137,7 @@ async function bookingView(b) {
   const FS = require('../../services/FreightAdminSync');
   const quote = await one('SELECT id, number, official_number, current_revision, status, amount, currency, valid_until FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: b.id });
   const sentQuote = !!quote && Number(quote.amount) > 0;
-  const cs = FS.stageFields({ ...b, awaiting_transporter: (await FS.awaitingTransporter([b.id])).has(Number(b.id)) }, quote); const ed = await editability(b);
+  const cs = FS.stageFields((await FS.stageFlags([b.id]))(b), quote); const ed = await editability(b);
   return {
     customer_status: cs.customer_status, customer_status_key: cs.customer_status_key, customer_status_text: cs.customer_status_text, payment_required: cs.payment_required,
     pricing_under_review: !!quote && !sentQuote && !['Rejected', 'Cancelled'].includes(b.status), pricing_message: quote && !sentQuote && !['Rejected', 'Cancelled'].includes(b.status) ? 'Your booking request was received. Pricing is under review; your quotation will appear here once it is ready.' : null,
@@ -241,9 +241,9 @@ module.exports = {
     const rows = await q(`SELECT id, number, service, scope, mode, trade_type, origin, destination, pickup_date, status, payment_status, amount, currency, created_at FROM bookings WHERE ${w.join(' AND ')} ORDER BY id DESC LIMIT ${p.per} OFFSET ${p.off}`, r);
     const FS = require('../../services/FreightAdminSync');
     const items = [];
-    const waiting = await FS.awaitingTransporter(rows.map((x) => x.id));
+    const flags = await FS.stageFlags(rows.map((x) => x.id));
     for (const x of rows) {
-      const cs = FS.stageFields({ ...x, awaiting_transporter: waiting.has(Number(x.id)) }, await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: x.id }));
+      const cs = FS.stageFields(flags(x), await one('SELECT id, number, status, amount FROM quotations WHERE booking_id=:i AND deleted_at IS NULL ORDER BY id DESC', { i: x.id }));
       items.push({ ...x, amount: Number(x.amount || 0), ...cs });
     }
     ok(res, { items, meta: meta(Number(n), p) });

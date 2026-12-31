@@ -10,7 +10,7 @@ const WTYPES = {
   fmcg: 'FMCG & Pallet Storage', electronics: 'Electronics Storage', agri: 'Agricultural Commodity Storage', cold: 'Temperature-Controlled Storage',
 };
 const REG = ['Pending Approval', 'Approved', 'Active', 'Inactive', 'Suspended'];
-const STOCK_STATUS = ['Available', 'Reserved', 'Damaged', 'Quarantined', 'Expired', 'In Transit'];
+const STOCK_STATUS = ['Available', 'Reserved', 'On Hold', 'Damaged', 'Quarantined', 'Expired', 'In Transit'];
 const CONTAINER_STATUS = ['Expected', 'Arrived', 'In Yard', 'Loaded', 'Unloaded', 'Ready for Dispatch', 'Dispatched', 'Released'];
 const RECEIPT_STAGES = ['ASN Received', 'Inbound Requested', 'Vehicle Arrived', 'Gate Entry', 'Documents Verified', 'Goods Unloaded', 'Quantity Verified', 'Quality Inspected', 'Scanned', 'Storage Allocated', 'Inventory Updated', 'GRN Issued', 'Completed'];
 const DISPATCH_STAGES = ['Requested', 'Order Verified', 'Stock Checked', 'Reserved', 'Picking List Generated', 'Picked', 'Packed', 'Quality Verified', 'Dispatch Approved', 'Gate Pass Issued', 'Vehicle Assigned', 'Loaded', 'Dispatched', 'Delivered'];
@@ -56,10 +56,32 @@ const T = {
   wms_settings: { group: 'settings', cols: 'skey:s!, svalue:t', unique: ['skey'] },
 };
 
+/**
+ * Workflow tables added after the first WMS release (storage bookings, release controls, claims, settlement).
+ * `v2` keeps the original WMS migration from creating them; migration 000157 does.
+ */
+const V2 = {
+  wms_bookings: { group: 'warehouse', search: ['ref_no', 'status', 'goods'], cust: 'customer_id', cols: 'ref_no:s, warehouse_id:@warehouses!, customer_id:@customers!, core_booking_id:@bookings, service_model:s!, goods:t!, quantity:i!, weight:f, declared_value:d, start_date:da!, end_date:da!, needs_cold:b=0, pickup_required:b=0, status:s=SUBMITTED, reasons:t, quote:j, quote_version:i=0, quote_total:d=0, currency:s=XAF, quote_expires_at:dt, hold_expires_at:dt, accepted_at:dt, payment_ref:s, payment_status:s, amount_paid:d=0, amount_applied:d=0, amount_refunded:d=0, confirmed_at:dt, closed_at:dt, created_by:i' },
+  wms_booking_events: { group: 'warehouse', cols: 'booking_id:@wms_bookings!, from_status:s, to_status:s!, note:t, user_id:i' },
+  wms_payments: { group: 'billing', search: ['gateway_ref', 'status'], cust: 'customer_id', cols: 'booking_id:@wms_bookings!, customer_id:@customers, gateway_ref:s!, amount:d!, currency:s=XAF, method:s, status:s=PENDING, source:s, verified_by:i', unique: ['gateway_ref'] },
+  wms_collectors: { group: 'dispatch', search: ['name', 'id_number'], cust: 'customer_id', cols: 'customer_id:@customers!, name:s!, id_number:s!, phone:s, status:s=Pending, verified_by:i' },
+  wms_discrepancies: { group: 'receiving', search: ['kind', 'status'], cust: 'customer_id', cols: 'receipt_id:@wms_receipts!, receipt_item_id:i, warehouse_id:@warehouses, customer_id:@customers, kind:s!, expected_qty:i, actual_qty:i, difference:i, status:s=Open, disposition:s, note:t, acknowledged_at:dt, resolved_by:i' },
+  wms_adjustments: { group: 'inventory', search: ['reason', 'status'], cols: 'stock_id:i!, delta:i!, reason:s!, status:s=Pending, requested_by:i, decided_by:i, decided_at:dt' },
+  wms_claims: { group: 'warehouse', search: ['kind', 'status'], cust: 'customer_id', cols: 'customer_id:@customers!, warehouse_id:@warehouses, booking_id:i, kind:s!, description:t!, amount:d=0, status:s=OPEN, resolution:t, handled_by:i' },
+  wms_settlements: { group: 'billing', search: ['status'], cols: 'warehouse_id:@warehouses!, period_start:da!, period_end:da!, gross:d=0, margin_pct:f!, margin:d=0, payable:d=0, status:s=CALCULATED, calculated_by:i, approved_by:i, note:t' },
+};
+for (const t of Object.values(V2)) t.v2 = true;
+Object.assign(T, V2);
+/** Columns added to first-release tables by migration 000157. */
+const ADDED = { wms_receipts: ['storage_booking_id:i'], wms_dispatches: ['collector_id:i', 'release_code_hash:s'], wms_stock: ['hold_reason:s'] };
+/** Columns added by migration 000158. */
+const ADDED2 = { wms_pricing: ['free_days:i=0', 'min_days:i=0'], wms_invoices: ['credited:d=0', 'dispute_status:s', 'dispute_reason:t'], wms_dispatches: ['delivered_to:s', 'delivery_note:t'] };
+for (const set of [ADDED, ADDED2]) for (const [k, c] of Object.entries(set)) T[k].cols += ', ' + c.join(', ');
+
 /** Warehouse-type specific registration/detail fields (shown only for that type; stored in warehouses.details JSON). */
 const TYPE_FIELDS = {
   normal: [['storage_classes', 'Storage classes'], ['racking_type', 'Racking type']],
-  bonded: [['customs_licence_no', 'Customs licence no.'], ['customs_office', 'Customs office'], ['duty_regime', 'Duty/tax regime'], ['release_authoriser', 'Goods-release authoriser']],
+  bonded: [['customs_licence_no', 'Customs licence no.'], ['customs_office', 'Customs office'], ['duty_regime', 'Duty/tax regime'], ['release_authoriser', 'Goods-release authoriser'], ['bond_expiry', 'Bond licence expiry (YYYY-MM-DD)']],
   container_yard: [['yard_slots', 'Yard slots (TEU)'], ['reefer_plugs', 'Reefer plugs'], ['crane_equipment', 'Handling equipment']],
   vehicle: [['parking_bays', 'Parking bays'], ['heavy_bays', 'Heavy-machinery bays'], ['inspection_bay', 'Condition-inspection bay (yes/no)']],
   fmcg: [['rotation_policy', 'Rotation policy (FIFO/FEFO)'], ['pallet_positions', 'Pallet positions'], ['scanning', 'Barcode/QR scanning']],
@@ -93,4 +115,4 @@ function parse(cols) {
 }
 for (const [k, t] of Object.entries(T)) { t.name = k; t.fields = parse(t.cols); }
 
-module.exports = { T, WTYPES, REG, STOCK_STATUS, CONTAINER_STATUS, RECEIPT_STAGES, DISPATCH_STAGES, LEVELS, TYPE_FIELDS, GROUPS, ROLES };
+module.exports = { ADDED2, ADDED, T, WTYPES, REG, STOCK_STATUS, CONTAINER_STATUS, RECEIPT_STAGES, DISPATCH_STAGES, LEVELS, TYPE_FIELDS, GROUPS, ROLES };

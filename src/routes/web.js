@@ -83,9 +83,11 @@ route('POST', '/admin/block', 'block.save', ...A, ensureAbility('write'), bind(D
 route('POST', '/admin/action', 'action.log', ...A, bind(DataController, 'action'));
 route('POST', '/admin/toggle', 'toggle', ...A, ensureAbility('admin'), bind(DataController, 'toggle'));
 // International Agents JSON API: mounted before the generic /admin/api/{ds} dataset route (its root listing would otherwise be shadowed)
+require('./parcelAdmin')(router, auth, portalAccess);   // before the generic /admin/{module}/{screen}
 router.use('/admin/api/international-agents', require('./intlAgents'));
 router.use('/admin/api/vendors', require('./vendors'));
 router.use('/admin/api/cross-border', require('./crossBorder'));
+router.use('/admin/api/air-freight', require('./airFreight').admin);
 route('GET', '/admin/api/{ds}/options', 'api.options', ...A, bind(DatasetController, 'options'));
 route('GET', '/admin/api/{ds}', 'api.index', ...A, bind(DatasetController, 'index'));
 // Route::prefix('workflow')->name('workflow.')

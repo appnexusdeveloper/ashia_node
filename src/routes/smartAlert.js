@@ -17,6 +17,9 @@ const c = (req) => ({ user: req.user, ip: req.ip }); const B = (req) => req.body
 r.use(auth, portalAccess, (req, res, next) => (Access.can(req.user, 'bookings') ? next() : res.status(403).json({ success: false, message: 'You do not have access to this module.' })));
 r.param('id', (req, res, next, id) => (/^\d+$/.test(id) ? next() : res.status(404).json({ success: false, message: 'Booking not found.' })));
 
+// Shared truck loading: monitoring only
+r.get('/shared-trips', h(() => require('../services/SharedTrips').adminList()));
+r.get('/shared-trips/:id', h((q) => require('../services/SharedTrips').adminDetail(q.params.id)));
 const DA = require('../services/DepotAdmin');
 r.get('/depots', h((q) => DA.list(q.query))); r.put('/depots/:id/status', h((q) => DA.setStatus(q.params.id, B(q), q.user)));
 r.get('/depot-report', h((q) => DA.report(q.query.days)));
@@ -34,7 +37,7 @@ const tcUpload = (req, res, next) => { req.file = (req.files || []).find((f) => 
 const TC = require('../services/TripControl');
 r.get('/trip-control/trips', h((q) => TC.list(c(q), q.query)));
 r.get('/trip-control/:bid', h((q) => TC.detail(q.params.bid, c(q))));
-r.post('/trip-control/:bid/move', h(async (q) => { const b = B(q); const to = b.to || null; const cur = await TC.stageOf(q.params.bid); const target = to || (cur.index < TC.KEY.length - 1 ? TC.KEY[cur.index + 1] : null); if (!target) throw Object.assign(new Error('The trip is already completed.'), { status: 409 }); await TC.applyStage(q.params.bid, target, { actor: 'admin', note: b.note, location: b.location, at: b.at, lat: b.lat, lng: b.lng, skip_pod: b.skip_pod === true || b.skip_pod === 'true' }, c(q)); return TC.detail(q.params.bid, c(q)); }));
+r.post('/trip-control/:bid/move', h(async (q) => { const b = B(q); if (String(b.note || '').trim().length < 3) throw Object.assign(new Error('Enter the reason for moving the trip as Admin.'), { status: 422, errors: { note: 'A reason is required.' } }); const to = b.to || null; const cur = await TC.stageOf(q.params.bid); const target = to || (cur.index < TC.KEY.length - 1 ? TC.KEY[cur.index + 1] : null); if (!target) throw Object.assign(new Error('The trip is already completed.'), { status: 409 }); await TC.applyStage(q.params.bid, target, { actor: 'admin', note: b.note, location: b.location, at: b.at, lat: b.lat, lng: b.lng, skip_pod: b.skip_pod === true || b.skip_pod === 'true' }, c(q)); return TC.detail(q.params.bid, c(q)); }));
 r.post('/trip-control/:bid/hold', h(async (q) => { await TC.hold(q.params.bid, B(q), c(q)); return TC.detail(q.params.bid, c(q)); }));
 r.post('/trip-control/:bid/resume', h(async (q) => { await TC.resume(q.params.bid, B(q), c(q)); return TC.detail(q.params.bid, c(q)); }));
 r.post('/trip-control/:bid/checkpoints', h(async (q) => { await TC.addCheckpoint(q.params.bid, B(q), c(q)); return TC.detail(q.params.bid, c(q)); }));
@@ -70,7 +73,7 @@ r.put('/bookings/:id/payout', h((q) => SA.setPayout(q.params.id, B(q), c(q))));
 r.post('/bookings/:id/reassign', h((q) => SA.reassignTransporter(q.params.id, B(q), c(q))));
 r.get('/bookings/:id/acceptance', h((q) => SA.acceptanceOf(q.params.id)));
 r.post('/bookings/:id/payment', h(async (q) => { await require('../services/FreightAdminSync').assertTransporterConfirmed(q.params.id); return SA.recordVerifiedPayment(q.params.id, B(q).gateway_ref, B(q).amount); }));
-r.post('/bookings/:id/trip', h((q) => SA.advanceTrip(q.params.id, B(q).status, null, B(q))));
+r.post('/bookings/:id/trip', h((q) => { const { source, actor, ...b } = B(q); if (!['VEHICLE_ASSIGNED', 'DRIVER_ASSIGNED'].includes(b.status) && String(b.reason || '').trim().length < 3) throw Object.assign(new Error('Only the driver moves a trip. To override as Admin, enter the reason.'), { status: 422, errors: { reason: 'A reason is required.' } }); return SA.advanceTrip(q.params.id, b.status, null, b); }));
 r.put('/bookings/:id/assignment', h((q) => SA.changeAssignment(null, q.params.id, B(q))));
 r.post('/bookings/:id/payout/:action', h((q) => SA.payoutAction(q.params.id, q.params.action, B(q))));
 // ── Quotation -> transporter bidding workflow (admin only; transporter prices are never sent to customer/transporter endpoints)

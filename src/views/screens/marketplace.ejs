@@ -306,6 +306,8 @@ function bidsScreen() {
     box.querySelectorAll('[data-edit]').forEach((e) => { e.onclick = act(async () => { const d = await call('/bids/' + e.dataset.edit); bidForm(d.bid.load_id, d.bid); }); });
     box.querySelectorAll('[data-wd]').forEach((e) => { e.onclick = act(async () => { const r = prompt('Reason for withdrawing this bid (optional):'); if (r === null) return; await call(`/bids/${e.dataset.wd}/withdraw`, { method: 'POST', body: { reason: r } }); msg('Bid withdrawn.'); run(); }); });
   };
+  $('mp-body').insertAdjacentHTML('beforeend', '<div class="mp-card"><h3>Road booking quotations</h3><div id="road-q">Loading…</div></div>');
+  call('/road-quotations').then((rows) => { $('road-q').innerHTML = table(['Booking', 'Route', 'Transporter', 'Quoted Amount', 'Currency', 'ETA (days)', 'Submitted', 'Validity', 'Status'], rows.map((x) => [`<a href="/admin/bookings/booking-details/${x.booking_id}">${h(x.booking_number)}</a>`, h(`${x.origin} → ${x.destination}`), h(x.transporter_name), money(x.amount), h(x.currency), h(x.eta_days ?? '—'), dt(x.created_at), x.valid_until ? d0(x.valid_until) : '—', pill(x.status)]), 'No road booking quotations yet.'); }).catch((e) => { $('road-q').textContent = e.message; });
   const q = new URLSearchParams(location.search).get('bid'); if (q) bidDetail(q, run);
 }
 function negoPanel(n, bidId, after, bid) {

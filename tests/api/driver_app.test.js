@@ -28,6 +28,8 @@ test.before(async () => {
   const cu = await models.Customer.create({ code: `CUS${stamp}`, name: 'Driver Test Customer' });
   shipment = await Shipment.create({ customer_id: cu.id, number: `SHP${stamp}`, service: 'Domestic Road Freight', origin: 'Douala', destination: 'Yaoundé', status: 'Pending', containers: 3, receiver_name: 'Rec', receiver_phone: '+237670000001' });
   trip = await Dispatch.create({ shipment_id: shipment.id, vehicle_id: veh.id, driver_id: drv.id, status: 'Assigned', dispatched_at: new Date() });
+  // Item 100: a driver only sees a trip that has a dispatch job (assigned by Admin / the transporter); a bare dispatches row is hidden.
+  await models.sequelize.query("INSERT INTO dispatch_jobs (number, shipment_id, customer_id, status, driver_id, vehicle_id, pickup_location, destination, created_at, updated_at) VALUES (:n,:s,:c,'Allocated',:d,:v,'Douala','Yaoundé',:t,:t)", { replacements: { n: `DJ-${stamp}`, s: shipment.id, c: cu.id, d: drv.id, v: veh.id, t: new Date() } });
 });
 test.after(() => server.close());
 
@@ -110,7 +112,7 @@ test('trip lifecycle with state guards', async () => {
   assert.equal((await api('POST', `${A}/start-journey`, { body: {} })).status, 409);
   assert.equal((await api('POST', `${A}/pod`, { body: {} })).status, 422);
   assert.equal((await api('POST', `${A}/reject`, { body: { reason: 'nope' } })).status, 422);
-  ok(await api('POST', `${A}/accept`)); assert.equal((await api('POST', `${A}/accept`)).status, 409);
+  ok(await api('POST', `${A}/accept`)); { const again = await api('POST', `${A}/accept`); ok(again); assert.equal(again.body.data.trip_state, 'accepted'); }   // a repeat is answered, not an error
   ok(await api('GET', `${A}/inspection-template`));
   const ins = await api('POST', `${A}/inspections`); ok(ins, 201); const I = `/inspections/${ins.body.data.id}`;
   assert.equal((await api('PUT', `${I}/checklist`, { body: { items: [{ item: 'Brakes', result: 'fail' }] } })).status, 422);
@@ -121,8 +123,11 @@ test('trip lifecycle with state guards', async () => {
   const sub = await api('POST', `${I}/submit`, { body: { declaration: true } }); ok(sub); assert.equal(sub.body.data.trip_state, 'inspected');
   assert.equal((await api('PUT', `${I}/checklist`, { body: { items: [{ item: 'x', result: 'pass' }] } })).status, 409);
   ok(await api('GET', `${A}/readiness`));
+  // pickup and later steps need Operations to release the dispatch first
+  assert.equal((await api('POST', `${A}/arrival`, { body: { lat: 4.05, lng: 9.7 } })).body.error.code, 'TRIP_NOT_RELEASED');
+  await models.sequelize.query("UPDATE dispatch_jobs SET status = 'Approved' WHERE shipment_id = :s", { replacements: { s: shipment.id } });
   ok(await api('POST', `${A}/arrival`, { body: { lat: 4.05, lng: 9.7 } }), 201);
-  assert.equal((await api('POST', `${A}/arrival`, { body: { lat: 4.05, lng: 9.7 } })).status, 409);
+  { const again = await api('POST', `${A}/arrival`, { body: { lat: 4.05, lng: 9.7 } }); ok(again); assert.equal(again.body.data.already, true); }
   ok(await api('POST', `${A}/loading/start`, { body: {} }), 201);
   assert.equal((await api('POST', `${A}/loading/complete`, { body: {} })).status, 422);
   assert.equal((await api('POST', `${A}/loading/cargo-verification`, { body: { package_count: 0 } })).status, 422);
@@ -160,7 +165,7 @@ test('trip lifecycle with state guards', async () => {
   assert.equal((await api('POST', `${A}/pod`, { body: {} })).status, 409);
   const pg = await api('GET', `${A}/pod`); ok(pg); assert.equal(pg.body.data.submitted, true); ok(await api('GET', `${A}/pod/pdf`));
   assert.equal((await api('POST', `${A}/close-out`, { body: {} })).status, 422); ok(await api('POST', `${A}/close-out`, { body: { declaration: true } }));
-  assert.equal((await api('POST', `${A}/close-out`, { body: { declaration: true } })).status, 409);
+  { const again = await api('POST', `${A}/close-out`, { body: { declaration: true } }); ok(again); assert.equal(again.body.data.already, true); }
   assert.equal((await models.Dispatch.findByPk(trip.id)).status, 'Completed'); assert.equal((await models.Shipment.findByPk(shipment.id)).status, 'Delivered');
   const hist = await api('GET', '/trips/history?tab=completed'); ok(hist); assert.equal(hist.body.data.items.length, 1);
   const perf = await api('GET', '/performance'); ok(perf); assert.equal(perf.body.data.trips_completed, 1);
@@ -219,7 +224,7 @@ test('back-office review: decisions have real effects on the driver', async () =
   assert.equal((await drv.reload()).status, 'Inactive');
   const l = await api('POST', '/auth/login', { body: { login: drv.code, password: 'Drive#2026ok' }, token: null }); assert.equal(l.status, 401);   // deactivated
 });
-async function relog() { const u = await models.User.findByPk((await drv.reload()).user_id); return require('../../src/services/ApiTokens').signAccess(u); }
+async function relog() { const u = await models.AppUser.findByPk((await drv.reload()).user_id); return require('../../src/services/ApiTokens').signAccess(u); }
 
 test('manual payouts: Pending -> Approved -> Paid by finance only, reference required', async () => {
   const Reviews = require('../../src/services/DriverReviews'); const fin = { id: 1, role: 'finance_manager' };

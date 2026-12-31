@@ -54,6 +54,7 @@ async function alerts() {
 
 /** Customer notification after a border event (arrived, hold, cleared, delivered). Never throws. */
 const TEXT = { BORDER_ARRIVED_EXPORT: ['Arrived at border', 'Your shipment arrived at the border post.'], BORDER_ARRIVED_IMPORT: ['Arrived at border', 'Your shipment arrived at the border post.'], CUSTOMS_HOLD: ['Customs hold', 'Your shipment is held for inspection. We will update you.'], EXPORT_CLEARED: ['Cleared at border', 'Your shipment has been cleared and is moving.'], IMPORT_CLEARED: ['Cleared at border', 'Your shipment has been cleared and is moving.'], RELAY_HANDOVER_DONE: ['Relay handover done', 'Your shipment was handed over to the next transporter.'] };
+const CODES = { BORDER_ARRIVED_EXPORT: 'border_arrived', BORDER_ARRIVED_IMPORT: 'border_arrived', CUSTOMS_HOLD: 'customs_hold', EXPORT_CLEARED: 'border_cleared', IMPORT_CLEARED: 'border_cleared', RELAY_HANDOVER_DONE: 'relay_handover_done' };
 async function notifyEvent(shipmentId, type) {
   try {
     const t = TEXT[type];
@@ -62,7 +63,7 @@ async function notifyEvent(shipmentId, type) {
       if (x) { const F = require('./CrossBorderFlow'); const msg = `${x.number}: ${type.replace(/_/g, ' ').toLowerCase()}`; await F.toAdmins('Border update', msg, x.booking_id); if (x.tid) await F.toPartner(x.tid, 'Border update', msg, { booking_id: x.booking_id, shipment_id: shipmentId }); } }
     if (!t) return;
     const [r] = await q('SELECT s.booking_id, s.customer_id FROM shipments s WHERE s.id = :s', { s: shipmentId }); if (!r || !r.customer_id) return;
-    await require('./Notifier').notify(r.customer_id, 'shipment', t[0], t[1], { booking_id: r.booking_id, shipment_id: shipmentId });
+    await require('./Notifier').notify(r.customer_id, 'shipment', t[0], t[1], { code: CODES[type], booking_id: r.booking_id, shipment_id: shipmentId });
   } catch (e) { console.error('[cross-border] notify failed:', e.message); }
 }
 module.exports = { closureBlockers, closeBooking, alerts, notifyEvent };
