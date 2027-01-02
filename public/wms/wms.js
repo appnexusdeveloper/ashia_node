@@ -3,6 +3,7 @@
   'use strict';
   const root = document.getElementById('wms-root'); const PANELS = JSON.parse(root.dataset.panels); const TOKEN = root.dataset.token; const API = '/admin/wms/api';
   let META = null; const OPT = {};
+  const P = {}; // panel renderers; declared first because assignments appear throughout the file
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const el = (html) => { const d = document.createElement('div'); d.innerHTML = html.trim(); return d.firstElementChild; };
   const label = (n) => n.replace(/_id$/, '').replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase());
@@ -165,7 +166,6 @@
   const CH = []; const mk = (host, cfg, h = 220) => { const box = el('<div style="position:relative;height:' + h + 'px"><canvas></canvas></div>'); host.appendChild(box); if (!window.Chart) { box.innerHTML = '<p class="wms-muted">Chart library unavailable.</p>'; return; } CH.push(new Chart(box.querySelector('canvas'), { ...cfg, options: { responsive: true, maintainAspectRatio: false, ...(cfg.options || {}) } })); };
   const PAL = ['#1765C0', '#F5B800', '#2E9E5B', '#7B4BC1', '#E0556B', '#2AA7D8'];
   // ── panels
-  const P = {};
   P.dashboard = async (host) => {
     const sel = el('<select style="margin-bottom:8px"><option value="">All warehouses</option></select>'); host.appendChild(sel); const box = el('<div></div>'); host.appendChild(box);
     const draw = async () => {
